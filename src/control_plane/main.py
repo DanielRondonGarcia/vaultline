@@ -44,6 +44,7 @@ from src.control_plane.application.services.scheduler_service import (
     SchedulerService,
 )
 from src.control_plane.application.services.job_log_maintenance import JobLogMaintenanceService
+from src.control_plane.application.services.worker_nonce_maintenance import WorkerNonceMaintenanceService
 from src.control_plane.application.services.control_plane_service import SETTINGS_UNSET
 from src.control_plane.domain.models import JobLogPruneConflict, JobStatus
 from src.control_plane.infrastructure.repositories.in_memory import (
@@ -457,6 +458,7 @@ class ControlPlaneApplication:
     filesystem_size_estimates: dict | None = None
     dashboard_read_service: "DashboardReadService | None" = None
     job_log_maintenance: "JobLogMaintenanceService | None" = None
+    worker_nonce_maintenance: "WorkerNonceMaintenanceService | None" = None
 
 
 class ControlPlaneHTTPServer(ThreadingHTTPServer):
@@ -2404,6 +2406,7 @@ def build_application() -> ControlPlaneApplication:
         read_model_interval = 5.0
     dashboard_read_service = _build_dashboard_read_service(control_plane_service, scheduler, read_model_interval)
     job_log_maintenance = JobLogMaintenanceService(control_plane_service)
+    worker_nonce_maintenance = WorkerNonceMaintenanceService(control_plane_service.worker_auth)
     app = ControlPlaneApplication(
         auth_service=AuthService.from_runtime(),
         control_plane_service=control_plane_service,
@@ -2413,6 +2416,7 @@ def build_application() -> ControlPlaneApplication:
         live_lane=LiveWorkerLane(),
         dashboard_read_service=dashboard_read_service,
         job_log_maintenance=job_log_maintenance,
+        worker_nonce_maintenance=worker_nonce_maintenance,
     )
     return app
 
@@ -2428,9 +2432,12 @@ def run_control_plane(
     The dashboard read-model lane starts (hydrated snapshots already loaded)
     together with an asynchronous first refresh of the targets key and the
     default stats offset, before serving; the finally block stops the lane,
-    the job-log maintenance lane and the backup scheduler without changing
-    any cron evaluation semantics. The job-log lane stays idle until job-log
-    maintenance is enabled in Global Settings.
+    the worker-nonce retention lane, the job-log maintenance lane and the
+    backup scheduler without changing any cron evaluation semantics. The
+    nonce lane starts only after the server socket is bound and its first
+    pass waits one full interval, so startup performs no scan or backfill;
+    the job-log lane stays idle until job-log maintenance is enabled in
+    Global Settings.
     """
     if application.scheduler is not None:
         application.scheduler.start()
@@ -2448,6 +2455,8 @@ def run_control_plane(
         server = ControlPlaneHTTPServer((host, port), ControlPlaneRequestHandler, application=application)
         logger.warning("Control Plane HTTP is non-confidential; use HTTPS for remote or confidential deployments")
     application.server = server
+    if application.worker_nonce_maintenance is not None:
+        application.worker_nonce_maintenance.start()
     read_service = application.dashboard_read_service
     try:
         if read_service is not None:
@@ -2460,6 +2469,8 @@ def run_control_plane(
     finally:
         if read_service is not None:
             read_service.stop()
+        if application.worker_nonce_maintenance is not None:
+            application.worker_nonce_maintenance.stop()
         if application.job_log_maintenance is not None:
             application.job_log_maintenance.stop()
         if application.scheduler is not None:

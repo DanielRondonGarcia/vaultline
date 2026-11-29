@@ -158,6 +158,34 @@ $env:CONTROL_PLANE_PUBLIC_URL="https://backups.miempresa.com"
 docker compose -f deploy/control-plane/docker-compose.yml up -d --build
 ```
 
+## Retención de nonces de worker
+
+El Control Plane retira automáticamente los nonces de workers con más de
+**una hora** en el backend SQLite. Esa retención cubre toda la ventana de
+validación de solicitudes firmadas, incluso para marcas de tiempo adelantadas.
+El backend en memoria no cambia.
+
+| Ajuste | Predeterminado | Límite |
+| --- | --- | --- |
+| `CONTROL_PLANE_WORKER_NONCE_MAINTENANCE_INTERVAL_SECONDS` | 30 s | 30–86400 s |
+| `CONTROL_PLANE_WORKER_NONCE_MAINTENANCE_BATCH_SIZE` | 2000 registros | Hasta 5000 |
+
+La primera pasada espera un intervalo. El mantenimiento procesa hasta cuatro
+lotes por pasada y cede entre transacciones; no crea un índice sobre
+`worker_nonces` ni recorre el historial al arrancar. Con los valores por defecto,
+el máximo teórico es de unos 267 registros por segundo: 141 millones tomarían
+cerca de 6–7 días en condiciones ideales. La E/S y la contención pueden alargar
+el proceso. Los logs del Control Plane registran el número retirado por pasada.
+
+Cada lote conserva en SQLite un límite de antigüedad que nunca retrocede.
+La autenticación aplica ese límite en la misma transacción que reclama el
+nonce. Una versión anterior no aplica ese límite: **no vuelvas a una versión
+anterior sobre una base ya limpiada si el reloj del servidor ha retrocedido**.
+
+SQLite reutiliza las páginas liberadas, pero `control_plane.db` no se reduce
+solo. No hay compactación automática. Antes de planificar una compactación,
+haz un respaldo consistente y comprueba el espacio disponible.
+
 ## Verificación rápida
 
 Salud del Control Plane:

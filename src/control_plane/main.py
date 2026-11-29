@@ -45,6 +45,10 @@ from src.control_plane.application.services.scheduler_service import (
 )
 from src.control_plane.application.services.job_log_maintenance import JobLogMaintenanceService
 from src.control_plane.application.services.worker_nonce_maintenance import WorkerNonceMaintenanceService
+from src.control_plane.application.services.sqlite_space_reclaim import (
+    SqliteSpaceReclaimService,
+    prepare_new_database_auto_vacuum,
+)
 from src.control_plane.application.services.control_plane_service import SETTINGS_UNSET
 from src.control_plane.domain.models import JobLogPruneConflict, JobStatus
 from src.control_plane.infrastructure.repositories.in_memory import (
@@ -385,6 +389,14 @@ def _env_flag(name: str, default: bool = False) -> bool:
     return raw.strip().lower() in ("1", "true", "yes", "on")
 
 
+def _repository_mode() -> str:
+    return os.environ.get("CONTROL_PLANE_REPOSITORY", "sqlite").strip().lower()
+
+
+def _sqlite_database_path() -> str:
+    return os.environ.get("CONTROL_PLANE_DB_PATH", "control_plane.db")
+
+
 def _build_tls_manager():
     if not _env_flag("CONTROL_PLANE_TLS_ENABLED", default=False):
         return None
@@ -399,7 +411,7 @@ def _build_tls_manager():
 
 
 def _build_service() -> ControlPlaneService:
-    repository_mode = os.environ.get("CONTROL_PLANE_REPOSITORY", "sqlite").strip().lower()
+    repository_mode = _repository_mode()
     codec = SecretCodec.from_runtime(
         key_file_path=os.environ.get("CONTROL_PLANE_KEY_FILE", ".control_plane.key"),
         env_key=os.environ.get("CONTROL_PLANE_MASTER_KEY"),
@@ -425,8 +437,13 @@ def _build_service() -> ControlPlaneService:
         service.worker_auth = WorkerAuthState()
         return service
 
-    database_path = os.environ.get("CONTROL_PLANE_DB_PATH", "control_plane.db")
+    database_path = _sqlite_database_path()
     logger.info("Using SQLite repositories for Control Plane at %s", database_path)
+    # T1 S1: before the existing repo/auth schema init, only a truly
+    # schema-empty configured database is prepared for incremental auto-vacuum;
+    # existing populated databases are never rewritten at boot and in-memory
+    # state is untouched.
+    prepare_new_database_auto_vacuum(database_path)
     worker_auth = WorkerAuthState(database_path)
     service = ControlPlaneService(
         worker_repository=SQLiteWorkerRepository(database_path),
@@ -459,6 +476,7 @@ class ControlPlaneApplication:
     dashboard_read_service: "DashboardReadService | None" = None
     job_log_maintenance: "JobLogMaintenanceService | None" = None
     worker_nonce_maintenance: "WorkerNonceMaintenanceService | None" = None
+    sqlite_space_reclaim: "SqliteSpaceReclaimService | None" = None
 
 
 class ControlPlaneHTTPServer(ThreadingHTTPServer):
@@ -2407,6 +2425,11 @@ def build_application() -> ControlPlaneApplication:
     dashboard_read_service = _build_dashboard_read_service(control_plane_service, scheduler, read_model_interval)
     job_log_maintenance = JobLogMaintenanceService(control_plane_service)
     worker_nonce_maintenance = WorkerNonceMaintenanceService(control_plane_service.worker_auth)
+    # T1 S2: the bounded reclaim lane only applies to the persistent SQLite
+    # backend; in-memory mode stays untouched.
+    sqlite_space_reclaim = None
+    if _repository_mode() != "memory":
+        sqlite_space_reclaim = SqliteSpaceReclaimService(_sqlite_database_path())
     app = ControlPlaneApplication(
         auth_service=AuthService.from_runtime(),
         control_plane_service=control_plane_service,
@@ -2417,6 +2440,7 @@ def build_application() -> ControlPlaneApplication:
         dashboard_read_service=dashboard_read_service,
         job_log_maintenance=job_log_maintenance,
         worker_nonce_maintenance=worker_nonce_maintenance,
+        sqlite_space_reclaim=sqlite_space_reclaim,
     )
     return app
 
@@ -2432,12 +2456,14 @@ def run_control_plane(
     The dashboard read-model lane starts (hydrated snapshots already loaded)
     together with an asynchronous first refresh of the targets key and the
     default stats offset, before serving; the finally block stops the lane,
-    the worker-nonce retention lane, the job-log maintenance lane and the
-    backup scheduler without changing any cron evaluation semantics. The
-    nonce lane starts only after the server socket is bound and its first
-    pass waits one full interval, so startup performs no scan or backfill;
-    the job-log lane stays idle until job-log maintenance is enabled in
-    Global Settings.
+    the worker-nonce retention lane, the job-log maintenance lane, the SQLite
+    space reclaim lane and the backup scheduler without changing any cron
+    evaluation semantics. The nonce lane starts only after the server socket
+    is bound and its first pass waits one full interval, so startup performs
+    no scan or backfill; the job-log lane stays idle until job-log maintenance
+    is enabled in Global Settings; the SQLite space reclaim lane likewise
+    starts only after binding, delays its first bounded pass by one full
+    interval, and runs only on an already INCREMENTAL database.
     """
     if application.scheduler is not None:
         application.scheduler.start()
@@ -2457,6 +2483,8 @@ def run_control_plane(
     application.server = server
     if application.worker_nonce_maintenance is not None:
         application.worker_nonce_maintenance.start()
+    if application.sqlite_space_reclaim is not None:
+        application.sqlite_space_reclaim.start()
     read_service = application.dashboard_read_service
     try:
         if read_service is not None:
@@ -2471,6 +2499,8 @@ def run_control_plane(
             read_service.stop()
         if application.worker_nonce_maintenance is not None:
             application.worker_nonce_maintenance.stop()
+        if application.sqlite_space_reclaim is not None:
+            application.sqlite_space_reclaim.stop()
         if application.job_log_maintenance is not None:
             application.job_log_maintenance.stop()
         if application.scheduler is not None:

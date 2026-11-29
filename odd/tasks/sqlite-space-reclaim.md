@@ -7,7 +7,7 @@ Checks: `python -m unittest discover tests`, isolated SQLite files and independe
 - S2: “Las bases existentes requieren una conversión inicial programada; después Vaultline devuelve espacio al disco por lotes.”
 
 ## Tasks
-- T1 · S1–S2 · parallel disjoint writers, runtime bounded reclaim and offline conversion; independent seam verification · in progress · commit pending · Risk: item 1 (SQLite format conversion and reclaim).
+- T1 · S1–S2 · parallel disjoint writers, runtime bounded reclaim and offline conversion; independent seam verification · done · `24cfc36` offline converter, `9067614` runtime reclaim · Risk: item 1 (SQLite format conversion and reclaim).
 
 ## Log
 - L1: pero eso lo debería de hacer el sistema automaticamente

@@ -333,7 +333,7 @@ class SqliteSpaceReclaimService:
         sub_cap = min(total_pass_cap, SUB_BATCH_MAX_PAGES)
         page_budget = total_pass_cap
         byte_budget = min(self._max_bytes_per_pass, total_pass_cap * page_size)
-        pages_returned, steps, sub_batches, attempts = 0, 0, 0, 0
+        pages_returned, sub_batches, attempts = 0, 0, 0
         freelist_now = freelist_before
         try:
             physical_before = os.path.getsize(self.database_path)
@@ -354,7 +354,10 @@ class SqliteSpaceReclaimService:
                 # refills its remaining cap inside one explicit short write
                 # transaction (partial progress per pragma call is repeated
                 # into the same acquisition, never a fresh one per page).
-                acquired, acquired_steps, attempts_used = self._run_vacuum_sub_batch(
+                # fetchall() only completes execution of the pragma; the
+                # result shape is engine-defined (rowless on some engines)
+                # and is never read.
+                acquired, attempts_used = self._run_vacuum_sub_batch(
                     connection, cap
                 )
                 if acquired <= 0:
@@ -362,7 +365,6 @@ class SqliteSpaceReclaimService:
                     break
                 freelist_now -= acquired
             sub_batches += 1
-            steps += acquired_steps
             attempts += attempts_used
             pages_returned += acquired
             page_budget -= acquired
@@ -387,7 +389,6 @@ class SqliteSpaceReclaimService:
             "pages_returned": pages_returned,
             "bytes_returned_estimate": pages_returned * page_size,
             "physical_bytes_shrunk": physical_delta,
-            "drain_steps": steps,
             "sub_batches": sub_batches,
             "vacuum_attempts": attempts,
             "sub_batch_max_pages": sub_cap,
@@ -439,15 +440,17 @@ class SqliteSpaceReclaimService:
         freelist_prev = int(connection.execute("PRAGMA freelist_count").fetchone()[0])
         remaining = cap
         attempts_allowed = max(cap, 1)
-        attempts = freed_total = steps = 0
+        attempts = freed_total = 0
         connection.execute("BEGIN IMMEDIATE")
         try:
             while attempts < attempts_allowed and remaining >= 1:
                 if self._stop_event.is_set():
                     break
-                rows = connection.execute(f"PRAGMA incremental_vacuum({remaining})").fetchall()
+                # Execution requires draining the cursor; the result shape is
+                # engine-defined (rowless on several engines), so it is only
+                # fetched and ignored.
+                connection.execute(f"PRAGMA incremental_vacuum({remaining})").fetchall()
                 attempts += 1
-                steps += len(rows)
                 freelist_now = int(connection.execute("PRAGMA freelist_count").fetchone()[0])
                 freed = freelist_prev - freelist_now
                 if freed <= 0:
@@ -459,7 +462,7 @@ class SqliteSpaceReclaimService:
         except BaseException:
             connection.rollback()
             raise
-        return freed_total, steps, attempts
+        return freed_total, attempts
 
     def _report_unprepared_once(self, mode: int) -> bool:
         if self._unprepared_reported:

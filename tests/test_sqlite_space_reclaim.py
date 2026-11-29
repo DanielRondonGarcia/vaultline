@@ -346,8 +346,9 @@ class SpaceReclaimLaneTests(_SeededDatabaseCase):
         self.assertIs(first["ran"], True)
         self.assertEqual(first["mode"], AUTO_VACUUM_INCREMENTAL)
         self.assertEqual(first["pages_returned"], 5, "the numeric cap bounds every pass")
-        self.assertEqual(first["drain_steps"], 5, "all Cursor result rows are consumed")
-        self.assertEqual(first["sub_batches"], 1, "cap 5 fits inside one <=256-page sub-batch")
+        self.assertGreaterEqual(first["vacuum_attempts"], 1)
+        self.assertLessEqual(first["vacuum_attempts"], 5, "one attempt per budgeted page at most")
+        self.assertEqual(first["sub_batches"], 1)
         self.assertEqual(first["bytes_returned_estimate"], 5 * first["page_size"])
         self.assertIsNotNone(first["physical_bytes_shrunk"])
         self.assertGreater(first["physical_bytes_shrunk"], 0)
@@ -359,7 +360,8 @@ class SpaceReclaimLaneTests(_SeededDatabaseCase):
         # A later pass stays bounded the same way (no unbounded loop per pass).
         second = service.run_once()
         self.assertEqual(second["pages_returned"], 5)
-        self.assertEqual(second["drain_steps"], 5)
+        self.assertGreaterEqual(second["vacuum_attempts"], 1)
+        self.assertLessEqual(second["vacuum_attempts"], 5)
         self.assertLess(os.path.getsize(path), self.size_before)
 
         # Records survive the physical reclaim byte-for-byte.
@@ -409,7 +411,8 @@ class SpaceReclaimLaneTests(_SeededDatabaseCase):
         # The observable default pass cap, reached through <=256-page sub-batches.
         self.assertEqual(result["pages_returned"], 1024)
         self.assertEqual(result["pages_returned"], DEFAULT_MAX_PAGES_PER_PASS)
-        self.assertEqual(result["drain_steps"], 1024)
+        self.assertGreaterEqual(result["vacuum_attempts"], 4)
+        self.assertLessEqual(result["vacuum_attempts"], DEFAULT_MAX_PAGES_PER_PASS)
         self.assertEqual(result["sub_batches"], 4)
         # Logical-pages metric is explicitly distinct from the measured physical delta.
         self.assertEqual(result["bytes_returned_estimate"], 1024 * result["page_size"])
@@ -733,6 +736,26 @@ class _FakeCursor:
         return self._rows
 
 
+class _DrainRequiredCursor:
+    """Cursor shape of a successful rowless vacuum pragma (CI CPython 3.11.17).
+
+    The engine only applies the page removal when the cursor is actually
+    drained, and `fetchall()` exposes no rows on success.
+    """
+
+    def __init__(self, state, requested):
+        self._state = state
+        self._requested = requested
+
+    def fetchall(self):
+        state = self._state
+        state["fetchall_calls"] += 1
+        if self._requested > 0 and state["freelist"] > 0:
+            progress = state.get("progress_per_call", 1)
+            state["freelist"] -= progress if progress is not None else self._requested
+        return []
+
+
 class _PartialProgressConnection:
     """Deterministic engine stub: each vacuum pragma frees at most one page.
 
@@ -776,9 +799,7 @@ class _PartialProgressConnection:
             state["vacuum_calls"] += 1
             if state.get("fail_at_call") == state["vacuum_calls"]:
                 raise state["fail_with"]
-            freed = state.get("progress_per_call", 1) if requested > 0 and state["freelist"] > 0 else 0
-            state["freelist"] -= freed
-            return _FakeCursor([])
+            return _DrainRequiredCursor(state, requested)
         if sql == "BEGIN IMMEDIATE":
             state["begin_count"] += 1
             return _FakeCursor([])
@@ -801,6 +822,7 @@ class PartialEngineBoundsTests(unittest.TestCase):
             "rollback_count": 0,
             "closed_count": 0,
             "opens_count": 0,
+            "fetchall_calls": 0,
         }
 
     def run_partial_pass(self):
@@ -846,6 +868,26 @@ class PartialEngineBoundsTests(unittest.TestCase):
         self.assertEqual(self.state["vacuum_calls"], 1, "exactly one bounded attempt, no spin")
         self.assertEqual(result["vacuum_attempts"], 1)
         self.assertEqual(self.state["commit_count"], 1)
+
+    def test_zero_column_success_is_drained_for_progress_and_reported_by_attempts(self):
+        # CI CPython 3.11.17 shape: a successful pragma returns a rowless
+        # cursor (drain required for progress, no rows exposed). The pass
+        # must be measured by attempts and real changes, not cursor-row shapes.
+        self.state["progress_per_call"] = None  # full progress per drained call
+        result = self.run_partial_pass()
+
+        self.assertIs(result["ran"], True)
+        # Every cursor was drained and real changes are observable from the
+        # freelist and the page metric, independent of the result row shape.
+        self.assertEqual(self.state["fetchall_calls"], self.state["vacuum_calls"])
+        self.assertEqual(self.state["vacuum_calls"], 4)
+        self.assertEqual(self.state["freelist"], 5000 - 1024)
+        self.assertEqual(result["pages_returned"], 1024)
+        self.assertEqual(result["vacuum_attempts"], 4)
+        self.assertEqual(result["sub_batches"], 4)
+        # The obsolete cursor-row-count gauge is gone: it read 0 on this
+        # successful shape even though 1024 pages were freed.
+        self.assertNotIn("drain_steps", result)
 
     def test_failed_attempt_rolls_back_the_explicit_transaction(self):
         self.state["fail_at_call"] = 2

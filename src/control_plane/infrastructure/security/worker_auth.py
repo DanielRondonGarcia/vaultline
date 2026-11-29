@@ -1,9 +1,10 @@
 import json
+import math
 import re
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from threading import Lock
 from uuid import uuid4
 
@@ -43,6 +44,40 @@ class EnrollmentAttempt:
 
 
 _ATTEMPT_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{12,128}$")
+
+# Signed-request freshness window, inclusive: |now - timestamp| <= 300s.
+WORKER_TIMESTAMP_FRESHNESS_SECONDS = 300
+# Replay-record retention, strictly longer than twice the freshness window:
+# a timestamp may be a full window ahead at intake and still be accepted
+# later, so retired evidence must only ever cover requests whose timestamp
+# could not pass a fresh validity check.
+WORKER_NONCE_RETENTION_SECONDS = 3600
+# Fixed batch cap for one bounded keyset retention transaction.
+DEFAULT_RETENTION_BATCH = 500
+# Hard cap enforced at the repository entry point itself: no caller or
+# scheduler can push one unbounded maintenance transaction through.
+RETENTION_BATCH_HARD_CAP = 5000
+# Chunked DELETE statements stay far below the legacy 999-variable SQLite
+# limit for compatibility with older deployed SQLite builds.
+_RETENTION_DELETE_CHUNK = 500
+
+
+def _canonical_utc_iso(sample):
+    """Canonical naive UTC ISO timestamp for one wall-clock sample."""
+    return datetime.fromtimestamp(sample, tz=timezone.utc).replace(tzinfo=None).isoformat()
+
+
+def _parse_naive_utc(value):
+    """Parse a stored timestamp as naive UTC; None when malformed."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone(timezone.utc).replace(tzinfo=None)
+    return parsed
 
 
 class EnrollmentRejectedError(ValueError):
@@ -91,7 +126,9 @@ class WorkerAuthState:
                 "CREATE TABLE IF NOT EXISTS worker_credentials (worker_id TEXT, version TEXT, secret_digest TEXT, status TEXT, created_at TEXT, revoked_at TEXT, PRIMARY KEY(worker_id,version)); "
                 "CREATE TABLE IF NOT EXISTS worker_nonces (worker_id TEXT, version TEXT, nonce TEXT, seen_at TEXT, PRIMARY KEY(worker_id,version,nonce)); "
                 "CREATE TABLE IF NOT EXISTS auth_enrollments (secret_digest TEXT PRIMARY KEY, worker_id TEXT, name TEXT, host_name TEXT, labels_json TEXT, expires_at TEXT, used INTEGER); "
-                "CREATE TABLE IF NOT EXISTS auth_enrollment_attempts (secret_digest TEXT PRIMARY KEY, attempt_id TEXT, credential_digest TEXT, worker_id TEXT, credential_version TEXT, labels_json TEXT, created_at TEXT);"
+                "CREATE TABLE IF NOT EXISTS auth_enrollment_attempts (secret_digest TEXT PRIMARY KEY, attempt_id TEXT, credential_digest TEXT, worker_id TEXT, credential_version TEXT, labels_json TEXT, created_at TEXT); "
+                "CREATE TABLE IF NOT EXISTS worker_nonce_state (id INTEGER PRIMARY KEY CHECK(id=1), floor_ts INTEGER, updated_at TEXT); "
+                "INSERT OR IGNORE INTO worker_nonce_state (id, floor_ts, updated_at) VALUES (1, NULL, NULL);"
             )
             attempt_columns = {r[1] for r in db.execute("PRAGMA table_info(auth_enrollment_attempts)")}
             if "labels_json" not in attempt_columns:
@@ -123,15 +160,151 @@ class WorkerAuthState:
         else:
             self._credentials[(c.worker_id, c.version)] = c
 
-    def _consume_nonce(self, worker_id, version, nonce):
+    def _consume_nonce(self, worker_id, version, nonce, request_ts=None):
+        """Atomically claim (worker, version, nonce); False when already seen.
+
+        With a signed ``request_ts`` the claim checks presence, wall-clock
+        freshness and the persisted retired-evidence floor inside one SQLite
+        write transaction and raises the existing stale error before the
+        single insert, so clock rollbacks can never resurrect retired requests
+        and rejected claims leave nothing stored.
+        """
         if self.path:
-            with self._db() as db:
-                return db.execute("INSERT OR IGNORE INTO worker_nonces VALUES (?,?,?,?)", (worker_id, str(version), nonce, utcnow().isoformat())).rowcount == 1
-        key = (worker_id, str(version), nonce)
-        if key in self._nonces:
-            return False
-        self._nonces.add(key)
-        return True
+            return self._claim_nonce_sqlite(worker_id, str(version), nonce, request_ts)
+        return self._claim_nonce_memory(worker_id, str(version), nonce)
+
+    def _claim_nonce_sqlite(self, worker_id, version, nonce, request_ts):
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                if db.execute(
+                    "SELECT 1 FROM worker_nonces WHERE worker_id=? AND version=? AND nonce=?",
+                    (worker_id, version, nonce),
+                ).fetchone() is not None:
+                    # A present record beats the floor at any point: replay.
+                    return False
+                sample = time.time()
+                if request_ts is not None:
+                    self._validate_nonce_claim(self._nonce_floor(db), request_ts, sample)
+                # Single insert with the validated sample as the canonical
+                # seen_at: no provisional write and no per-request update.
+                db.execute(
+                    "INSERT INTO worker_nonces VALUES (?,?,?,?)",
+                    (worker_id, version, nonce, _canonical_utc_iso(sample)),
+                )
+            except BaseException:
+                db.rollback()
+                raise
+            db.commit()
+            return True
+
+    def _claim_nonce_memory(self, worker_id, version, nonce):
+        """Base memory-mode behaviour: nonpersistent check+add, timestamps owned
+        by the authenticate freshness check. The lock keeps check/add atomic
+        without changing observable semantics."""
+        with self._lock:
+            key = (worker_id, version, nonce)
+            if key in self._nonces:
+                return False
+            self._nonces.add(key)
+            return True
+
+    @staticmethod
+    def _validate_nonce_claim(floor, request_ts, sample):
+        """Fail closed for retired evidence and delayed signed timestamps."""
+        if floor is not None and request_ts < floor:
+            raise ValueError("stale worker request")
+        if abs(sample - request_ts) > WORKER_TIMESTAMP_FRESHNESS_SECONDS:
+            raise ValueError("stale worker request")
+
+    @staticmethod
+    def _nonce_floor(db):
+        """Validated persisted claim floor. None means unstamped; an unreadable
+        value fails closed so a corrupted floor can never allow replay."""
+        row = db.execute("SELECT floor_ts FROM worker_nonce_state WHERE id=1").fetchone()
+        if row is None or row[0] is None:
+            return None
+        try:
+            return int(row[0])
+        except (TypeError, ValueError):
+            raise RuntimeError("worker nonce floor is unreadable; failing closed")
+
+    def run_nonce_retention_batch(self, cursor=0, now_sample=None, batch_size=DEFAULT_RETENTION_BATCH):
+        """Run one bounded keyset batch of nonce-retention maintenance.
+
+        All storage changes (the bounded deletions plus the monotonic floor
+        stamp) happen inside a single short write transaction, ordered by the
+        existing rowid, with no full scan, no COUNT/SUM and no index build.
+        The cutoff is floored to whole seconds BEFORE the strict seen_at
+        comparison, so every retired request's timestamp is strictly below the
+        stamped floor and floor equality is always safe. Malformed seen_at
+        values are never deleted; the returned cursor only advances past
+        committed batches and wraps back to the oldest row when the end of the
+        table is reached, so no record can starve.
+        """
+        batch_size = min(max(1, int(batch_size)), RETENTION_BATCH_HARD_CAP)
+        now_sample = time.time() if now_sample is None else float(now_sample)
+        # Whole-second cutoff alignment is what makes floor equality safe.
+        cutoff_seconds = math.floor(now_sample - WORKER_NONCE_RETENTION_SECONDS)
+        cutoff_dt = datetime.fromtimestamp(cutoff_seconds, tz=timezone.utc).replace(tzinfo=None)
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                rows = db.execute(
+                    "SELECT rowid, seen_at FROM worker_nonces WHERE rowid > ? ORDER BY rowid LIMIT ?",
+                    (int(cursor), batch_size),
+                ).fetchall()
+                delete_ids, skipped = [], 0
+                for rowid, seen_at in rows:
+                    seen = _parse_naive_utc(seen_at)
+                    if seen is None:
+                        skipped += 1
+                        continue
+                    if seen < cutoff_dt:
+                        delete_ids.append(rowid)
+                floor_stamp = None
+                if delete_ids:
+                    # Chunked DELETEs stay under the legacy SQLite variable
+                    # limit; every chunk is inside the same transaction.
+                    for start in range(0, len(delete_ids), _RETENTION_DELETE_CHUNK):
+                        chunk = delete_ids[start:start + _RETENTION_DELETE_CHUNK]
+                        placeholders = ",".join("?" * len(chunk))
+                        db.execute(f"DELETE FROM worker_nonces WHERE rowid IN ({placeholders})", chunk)
+                    floor_stamp = self._stamp_nonce_floor(
+                        db,
+                        cutoff_seconds + WORKER_TIMESTAMP_FRESHNESS_SECONDS,
+                        _canonical_utc_iso(now_sample),
+                    )
+                db.commit()
+            except BaseException:
+                db.rollback()
+                raise
+        wrapped = len(rows) < batch_size
+        return {
+            "scanned": len(rows),
+            "deleted": len(delete_ids),
+            "skipped_malformed": skipped,
+            "next_cursor": 0 if wrapped else rows[-1][0],
+            "wrapped": wrapped,
+            "floor_ts": floor_stamp,
+        }
+
+    @staticmethod
+    def _stamp_nonce_floor(db, candidate, updated_at):
+        """Advance the persisted floor monotonically under the held transaction.
+        An unreadable existing floor fails closed instead of being lowered."""
+        row = db.execute("SELECT floor_ts FROM worker_nonce_state WHERE id=1").fetchone()
+        if row is None:
+            raise RuntimeError("worker nonce state row is missing; failing closed")
+        current = None
+        if row[0] is not None:
+            try:
+                current = int(row[0])
+            except (TypeError, ValueError):
+                raise RuntimeError("worker nonce floor is unreadable; failing closed")
+        stamp = candidate if current is None else max(current, candidate)
+        db.execute("UPDATE worker_nonce_state SET floor_ts=?, updated_at=? WHERE id=1", (stamp, updated_at))
+        return stamp
 
     def create_enrollment(self, name, host_name, labels, secret, worker_id=None, ttl_minutes=30, replace_pending=False):
         if ttl_minutes <= 0 or len((secret or "").encode()) < 32:
@@ -261,18 +434,20 @@ class WorkerAuthState:
     def authenticate(self, worker_id, method, path, body, timestamp, nonce, signed_worker_id, version, signature):
         if not worker_id or signed_worker_id != worker_id:
             raise ValueError("worker identity mismatch")
+        request_ts = None
         try:
-            fresh = abs(time.time() - int(timestamp)) <= 300
+            request_ts = int(timestamp)
         except (TypeError, ValueError):
-            fresh = False
-        if not fresh:
+            request_ts = None
+        sample = time.time()
+        if request_ts is None or abs(sample - request_ts) > WORKER_TIMESTAMP_FRESHNESS_SECONDS:
             raise ValueError("stale worker request")
         c = self._get(worker_id, version)
         if not c or c.status != "active":
             raise ValueError("worker credential is invalid or revoked")
         if not verify_request(c.secret_digest, signature, method, path, body, timestamp, nonce, worker_id, version):
             raise ValueError("invalid worker signature")
-        if not nonce or not self._consume_nonce(worker_id, version, nonce):
+        if not nonce or not self._consume_nonce(worker_id, str(version), nonce, request_ts):
             raise ValueError("replayed worker request")
 
     def rotate(self, worker_id, secret):

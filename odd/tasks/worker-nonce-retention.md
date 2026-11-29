@@ -6,7 +6,7 @@ Checks: signed-worker authentication, isolated SQLite maintenance batches, CI-eq
 - S1: “porfa, ajsuta el sistema para ello” — refers to the immediately preceding proposal: “Primero corregiría la acumulación: conservar los registros recientes necesarios para la protección contra reenvíos y eliminar los vencidos por lotes. Después mediría cuánto espacio quedó libre dentro de SQLite y planificaría la compactación para devolverlo al disco.”
 
 ## Tasks
-- T1 · S1 · Context backstop writer; bounded nonce-retention policy, runtime integration, tests and operational notes · in progress · commit pending · Risk: item 2 (signed-request replay protection; deletes expired security records).
+- T1 · S1 · Context backstop writer; bounded nonce-retention policy, runtime integration, tests and operational notes · done · `d83ceb1` · Risk: item 2 (signed-request replay protection; deletes expired security records).
 
 ## Log
 - L1: porfa, ajsuta el sistema para ello

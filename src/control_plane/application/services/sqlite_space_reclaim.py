@@ -333,7 +333,7 @@ class SqliteSpaceReclaimService:
         sub_cap = min(total_pass_cap, SUB_BATCH_MAX_PAGES)
         page_budget = total_pass_cap
         byte_budget = min(self._max_bytes_per_pass, total_pass_cap * page_size)
-        pages_returned, steps, sub_batches = 0, 0, 0
+        pages_returned, steps, sub_batches, attempts = 0, 0, 0, 0
         freelist_now = freelist_before
         try:
             physical_before = os.path.getsize(self.database_path)
@@ -350,23 +350,27 @@ class SqliteSpaceReclaimService:
                 cap = min(sub_cap, page_budget, freelist_now, byte_budget // page_size)
                 if cap < 1:
                     break
-                cursor = connection.execute(f"PRAGMA incremental_vacuum({cap})")
-                rows = cursor.fetchall()
-                freelist_after = int(connection.execute("PRAGMA freelist_count").fetchone()[0])
-                connection.commit()
-            freed = freelist_now - freelist_after
-            if freed <= 0:
-                break
-            freelist_now = freelist_after
+                # One bounded coordinator acquisition: the whole sub-batch
+                # refills its remaining cap inside one explicit short write
+                # transaction (partial progress per pragma call is repeated
+                # into the same acquisition, never a fresh one per page).
+                acquired, acquired_steps, attempts_used = self._run_vacuum_sub_batch(
+                    connection, cap
+                )
+                if acquired <= 0:
+                    attempts += attempts_used
+                    break
+                freelist_now -= acquired
             sub_batches += 1
-            steps += len(rows)
-            pages_returned += freed
-            page_budget -= freed
-            byte_budget -= freed * page_size
+            steps += acquired_steps
+            attempts += attempts_used
+            pages_returned += acquired
+            page_budget -= acquired
+            byte_budget -= acquired * page_size
             # Interruptible, short yield between sub-batches: a stop is
             # observed promptly and the connection/coordinator stays released
             # during the wait (it is closed by the `with` block above).
-            if self._stop_event.wait(SUB_BATCH_YIELD_SECONDS) or cap < SUB_BATCH_MAX_PAGES:
+            if self._stop_event.wait(SUB_BATCH_YIELD_SECONDS):
                 break
         try:
             physical_after = os.path.getsize(self.database_path)
@@ -385,6 +389,7 @@ class SqliteSpaceReclaimService:
             "physical_bytes_shrunk": physical_delta,
             "drain_steps": steps,
             "sub_batches": sub_batches,
+            "vacuum_attempts": attempts,
             "sub_batch_max_pages": sub_cap,
             "freelist_before": freelist_before,
             "freelist_after": freelist_now,
@@ -393,9 +398,11 @@ class SqliteSpaceReclaimService:
         if pages_returned:
             logger.info(
                 "SQLite space reclaim returned %d logical page(s) in %d sub-batch(es) "
-                "(freelist %d -> %d, ~%d bytes page-equivalent, physical file delta %s bytes)",
+                "(%d explicit-transaction vacuum attempt(s); freelist %d -> %d, "
+                "~%d bytes page-equivalent, physical file delta %s bytes)",
                 pages_returned,
                 sub_batches,
+                attempts,
                 freelist_before,
                 freelist_now,
                 result["bytes_returned_estimate"],
@@ -415,6 +422,44 @@ class SqliteSpaceReclaimService:
         if page_size * cap > self._max_bytes_per_pass:
             cap = max(self._max_bytes_per_pass // page_size, 1)
         return cap
+
+    def _run_vacuum_sub_batch(self, connection, cap: int):
+        """Free up to `cap` pages inside one explicit short write transaction.
+
+        SQLite may return partial progress per `PRAGMA incremental_vacuum`
+        call (layout- and version-dependent), so the remaining cap is refilled
+        by repeating the pragma while progress is made, measured by the real
+        freelist delta inside the transaction (other writers are serialized
+        out by BEGIN IMMEDIATE, so the deltas cannot be ascribed to them).
+        Bounds: at most one attempt per requested page, zero progress ends the
+        sub-batch, a stop also ends it (the transaction commits whatever
+        bounded progress was already made), and every error rolls the
+        transaction back and propagates. Never a spin: attempts <= cap.
+        """
+        freelist_prev = int(connection.execute("PRAGMA freelist_count").fetchone()[0])
+        remaining = cap
+        attempts_allowed = max(cap, 1)
+        attempts = freed_total = steps = 0
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            while attempts < attempts_allowed and remaining >= 1:
+                if self._stop_event.is_set():
+                    break
+                rows = connection.execute(f"PRAGMA incremental_vacuum({remaining})").fetchall()
+                attempts += 1
+                steps += len(rows)
+                freelist_now = int(connection.execute("PRAGMA freelist_count").fetchone()[0])
+                freed = freelist_prev - freelist_now
+                if freed <= 0:
+                    break
+                freelist_prev = freelist_now
+                freed_total += freed
+                remaining -= freed
+            connection.commit()
+        except BaseException:
+            connection.rollback()
+            raise
+        return freed_total, steps, attempts
 
     def _report_unprepared_once(self, mode: int) -> bool:
         if self._unprepared_reported:

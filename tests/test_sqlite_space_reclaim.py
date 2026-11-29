@@ -394,7 +394,9 @@ class SpaceReclaimLaneTests(_SeededDatabaseCase):
         path = self.db_path()
         prepare_new_database_auto_vacuum(path)
         WorkerAuthState(path)
-        self.seed_free_pages(path, blobs=30, blob_size=200_000)
+        # Seed enough real bytes that the freelist exceeds the default pass cap
+        # on any plausible default page size (4 KiB or 8 KiB engines).
+        self.seed_free_pages(path, blobs=40, blob_size=250_000)
         free_before = _page(path, "freelist_count")
         self.assertGreater(free_before, 1024, "seed must exceed the default pass cap")
         size_before = os.path.getsize(path)
@@ -419,7 +421,9 @@ class SpaceReclaimLaneTests(_SeededDatabaseCase):
         path = self.db_path()
         prepare_new_database_auto_vacuum(path)
         WorkerAuthState(path)
-        self.seed_free_pages(path, blobs=20, blob_size=200_000)
+        # Enough real bytes so the freelist exceeds two sub-batch caps on any
+        # plausible default page size (4 KiB or 8 KiB engines).
+        self.seed_free_pages(path, blobs=40, blob_size=125_000)
         free_before = _page(path, "freelist_count")
         self.assertGreater(free_before, 2 * SUB_BATCH_MAX_PAGES)
         service = SqliteSpaceReclaimService(path, min_free_pages=32)
@@ -436,7 +440,7 @@ class SpaceReclaimLaneTests(_SeededDatabaseCase):
         path = self.db_path()
         prepare_new_database_auto_vacuum(path)
         WorkerAuthState(path)
-        self.seed_free_pages(path, blobs=30, blob_size=200_000)
+        self.seed_free_pages(path, blobs=40, blob_size=250_000)
         free_before = _page(path, "freelist_count")
         self.assertGreater(free_before, 4 * SUB_BATCH_MAX_PAGES)
         service = SqliteSpaceReclaimService(path, min_free_pages=32)
@@ -462,7 +466,9 @@ class SpaceReclaimLaneTests(_SeededDatabaseCase):
         path = self.db_path()
         prepare_new_database_auto_vacuum(path)
         WorkerAuthState(path)
-        self.seed_free_pages(path, blobs=30, blob_size=200_000)
+        # Enough real bytes so the freelist exceeds the pass cap on any plausible
+        # default page size (4 KiB or 8 KiB engines).
+        self.seed_free_pages(path, blobs=40, blob_size=250_000)
         service = SqliteSpaceReclaimService(path, max_pages_per_pass=1000)
         opens = []
         real_connect = SqliteSpaceReclaimService._connect
@@ -712,6 +718,146 @@ class ControlPlaneStartupLaneTests(_IsolatedDatabaseCase):
             thread.join(timeout=10)
         finally:
             self.assertEqual(thread_crash, [])
+
+
+class _FakeCursor:
+    """Cursor-shaped object for the injectable partial-progress engine."""
+
+    def __init__(self, rows):
+        self._rows = rows
+
+    def fetchone(self):
+        return self._rows[0] if self._rows else None
+
+    def fetchall(self):
+        return self._rows
+
+
+class _PartialProgressConnection:
+    """Deterministic engine stub: each vacuum pragma frees at most one page.
+
+    Emulates the CI-observed SQLite behavior where a single
+    `PRAGMA incremental_vacuum(N)` returns partial progress, so a bounded
+    sub-batch must refill its remaining cap by repeating the pragma while
+    progress is made -- otherwise the lane opens one new coordinator
+    acquisition (and one new transaction) per freed page.
+    """
+
+    def __init__(self, state):
+        self._state = state
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()
+
+    def close(self):
+        self._state["closed_count"] = self._state.get("closed_count", 0) + 1
+
+    def commit(self):
+        self._state["commit_count"] += 1
+
+    def rollback(self):
+        self._state["rollback_count"] += 1
+
+    def execute(self, sql, *args):
+        state = self._state
+        if sql.startswith("PRAGMA busy_timeout"):
+            return _FakeCursor([])
+        if sql == "PRAGMA auto_vacuum":
+            return _FakeCursor([(AUTO_VACUUM_INCREMENTAL,)])
+        if sql == "PRAGMA page_size":
+            return _FakeCursor([(4096,)])
+        if sql == "PRAGMA freelist_count":
+            return _FakeCursor([(state["freelist"],)])
+        if sql.startswith("PRAGMA incremental_vacuum"):
+            requested = int(sql.rsplit("(", 1)[1].rstrip(")"))
+            state["vacuum_calls"] += 1
+            if state.get("fail_at_call") == state["vacuum_calls"]:
+                raise state["fail_with"]
+            freed = state.get("progress_per_call", 1) if requested > 0 and state["freelist"] > 0 else 0
+            state["freelist"] -= freed
+            return _FakeCursor([])
+        if sql == "BEGIN IMMEDIATE":
+            state["begin_count"] += 1
+            return _FakeCursor([])
+        raise AssertionError(f"unexpected statement: {sql}")
+
+
+class PartialEngineBoundsTests(unittest.TestCase):
+    """Engine-independent bounds: partial per-call progress must refill inside
+    one bounded coordinator sub-batch (one explicit short write transaction)
+    instead of one tiny acquisition/transaction per freed page."""
+
+    maxDiff = None
+
+    def setUp(self):
+        self.state = {
+            "freelist": 5000,
+            "vacuum_calls": 0,
+            "begin_count": 0,
+            "commit_count": 0,
+            "rollback_count": 0,
+            "closed_count": 0,
+            "opens_count": 0,
+        }
+
+    def run_partial_pass(self):
+        service = SqliteSpaceReclaimService("stub.db", interval_seconds=60)
+        real_connect = SqliteSpaceReclaimService._connect
+
+        def stub_connect(self_):
+            self.state["opens_count"] += 1
+            return _PartialProgressConnection(self.state)
+
+        with mock.patch.object(SqliteSpaceReclaimService, "_connect", stub_connect):
+            return service.run_once()
+
+    def test_partial_progress_refills_within_bounded_sub_batches(self):
+        result = self.run_partial_pass()
+
+        self.assertIs(result["ran"], True)
+        # Default pass cap, filled despite one-page-per-call partial progress:
+        # each sub-batch refills its remaining <=256-page cap inside the same
+        # coordinator acquisition instead of returning for a fresh one.
+        self.assertEqual(result["pages_returned"], 1024)
+        self.assertEqual(result["sub_batches"], 4)
+        # Total coordinator acquisitions stay bounded: the initial check plus
+        # one per <=256-page sub-batch.
+        self.assertEqual(self.state["opens_count"], 5)
+        self.assertEqual(self.state["closed_count"], 5)
+        # Bounded attempts: at most one vacuum call per requested page, and
+        # every sub-batch refills inside one explicit short write transaction.
+        self.assertEqual(self.state["vacuum_calls"], 1024)
+        self.assertEqual(result["vacuum_attempts"], 1024)
+        self.assertEqual(self.state["begin_count"], 4)
+        self.assertEqual(self.state["commit_count"], 4)
+        self.assertEqual(self.state["rollback_count"], 0)
+
+    def test_zero_progress_attempt_does_not_spin(self):
+        self.state["freelist"] = 800
+        self.state["progress_per_call"] = 0
+        result = self.run_partial_pass()
+
+        self.assertIs(result["ran"], True)
+        self.assertEqual(result["pages_returned"], 0)
+        self.assertEqual(result["sub_batches"], 0)
+        self.assertEqual(self.state["vacuum_calls"], 1, "exactly one bounded attempt, no spin")
+        self.assertEqual(result["vacuum_attempts"], 1)
+        self.assertEqual(self.state["commit_count"], 1)
+
+    def test_failed_attempt_rolls_back_the_explicit_transaction(self):
+        self.state["fail_at_call"] = 2
+        self.state["fail_with"] = RuntimeError("forced vacuum failure")
+
+        with self.assertRaisesRegex(RuntimeError, "forced vacuum failure"):
+            self.run_partial_pass()
+
+        # The explicit transaction was rolled back, and the sub-batch loop did
+        # not spin: the stub freed one page before the failure (bounded).
+        self.assertEqual(self.state["rollback_count"], 1)
+        self.assertEqual(self.state["vacuum_calls"], 2)
 
 
 if __name__ == "__main__":

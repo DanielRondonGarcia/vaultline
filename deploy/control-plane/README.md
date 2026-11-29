@@ -230,10 +230,14 @@ un tope superior de ~5.6 GiB/dia teoricos (1024 paginas por pasada de 60 s),
 por lo que un inventario heredado de 25 GiB ya convertido se drena en dias, no
 en meses (la E/S y la contencion alargan el proceso real). Para que esa
 escritura nunca bloquee al resto, **cada pasada se parte en sub-lotes de
-como maximo 256 paginas**, la conexion/coordinador se libera y re-adquiere
-entre sub-lotes y hay una ceda interrumpible entre ellos: un stop corta la
-pasada entre sub-lotes sin forzar checkpoints. El busy timeout de cada
-sub-lote es corto (1 s). Los limites conocidos:
+como maximo 256 paginas**; cada sub-lote es una unica adquisicion del
+coordinador con una transaccion corta explicita que repite
+`incremental_vacuum` mientras haya progreso (algunos motores SQLite devuelven
+progreso parcial por consulta, acotado a un intento por pagina pedida) y
+confirma al terminar o deshace completa en cualquier error. Entre sub-lotes
+la conexion y el coordinador se liberan y hay una ceda interrumpible: un
+stop corta la pasada entre sub-lotes sin forzar checkpoints. El busy timeout
+de cada sub-lote es corto (1 s). Los limites conocidos:
 
 - Metricas separadas: las **paginas logicas** liberadas son el delta real del
   mapa de paginas libres; el **delta fisico** se mide con el tamano del

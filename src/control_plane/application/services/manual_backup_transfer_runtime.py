@@ -23,8 +23,13 @@ import json
 import logging
 import threading
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Any, Dict, Optional
 
+from src.control_plane.application.services.manual_backup_confirmation import (
+    ManualBackupConfirmationService,
+    install_manual_backup_confirmation_hook,
+    resolve_manual_backup_worker_environment,
+)
 from src.control_plane.application.services.manual_backup_staging import (
     ManualBackupStaging,
 )
@@ -105,8 +110,10 @@ class ManualBackupTransferRuntime:
         *,
         max_inflight_uploads: int = MAX_INFLIGHT_MANUAL_UPLOADS,
         purge_interval_seconds: float = MANUAL_PURGE_INTERVAL_SECONDS,
+        environment_resolver: Optional[Any] = None,
     ):
         self.submissions = submissions
+        self.environment_resolver = environment_resolver
         self.max_inflight_uploads = max_inflight_uploads
         self._upload_slots = threading.Semaphore(max_inflight_uploads)
         if not isinstance(purge_interval_seconds, (int, float)) or purge_interval_seconds <= 0:
@@ -114,6 +121,24 @@ class ManualBackupTransferRuntime:
         self._purge_interval = purge_interval_seconds
         self._purge_thread: Optional[threading.Thread] = None
         self._purge_stop = threading.Event()
+
+    # ---- per-lease worker environment -----------------------------------------
+
+    def resolve_worker_environment(self, job_id: str) -> Optional[Dict[str, str]]:
+        """Trusted accessor for the signed worker export route: resolve the
+        transient per-lease worker environment through T7 revalidation for a
+        still-pending submission. ``None`` (unknown job, missing or already
+        confirmed submission, missing or disabled target, unresolvable or
+        changed storage) fails closed; a resolved value is returned only to
+        the transport that will encode it for this exact lease and never
+        logged, rested or attached to any durable state."""
+        resolver = self.environment_resolver
+        if not callable(resolver):
+            return None
+        try:
+            return resolver(job_id)
+        except Exception:
+            return None
 
     # ---- upload backpressure -------------------------------------------------
 
@@ -172,12 +197,24 @@ def build_manual_backup_transfer_runtime(
     max_inflight_uploads: int = MAX_INFLIGHT_MANUAL_UPLOADS,
     purge_interval_seconds: float = MANUAL_PURGE_INTERVAL_SECONDS,
 ) -> ManualBackupTransferRuntime:
-    """Assemble the coordinator over the application's existing collaborators."""
+    """Assemble the coordinator over the application's existing collaborators.
+
+    T10 wiring: no durable state is changed for manual jobs — the
+    ``manual_backup.write`` job keeps its payload-free record exactly as the
+    submission coordinator saved it, and the resolved, transient per-lease
+    worker environment is only ever supplied to the trusted signed worker
+    export transport through :meth:`ManualBackupTransferRuntime.resolve_
+    worker_environment\n` (T7 revalidation happens at fetch time, so a changed
+    storage configuration fails closed). The terminal confirmation gate is
+    installed as a small hook after the Control Plane service's existing
+    ``update_job_status`` flow. Both are guarded: applications or fixtures
+    without the real collaborators keep the previous coordinator behavior.
+    """
     submission_service = ManualBackupSubmissionService(
         targets=targets,
         manual_targets=targets.manual_targets,
         versions=versions,
-        jobs=control_plane_service.job_repository,
+        jobs=getattr(control_plane_service, "job_repository", None),
         staging=staging if staging is not None else ManualBackupStaging(),
         repository_fingerprint=lambda target: resolve_manual_backup_repository_identity(
             targets, target
@@ -185,8 +222,36 @@ def build_manual_backup_transfer_runtime(
         eligible_worker=_eligible_worker_validator(control_plane_service),
         clock=clock if clock is not None else (lambda: datetime.now(timezone.utc)),
     )
-    return ManualBackupTransferRuntime(
+
+    def environment_resolver(job_id: str) -> Optional[Dict[str, str]]:
+        submission = versions.get_submission(job_id)
+        if submission is None or not submission.is_pending:
+            return None
+        target = targets.manual_targets.get(submission.target_id)
+        if target is None or not target.enabled:
+            return None
+        return resolve_manual_backup_worker_environment(control_plane_service, targets, target)
+
+    runtime = ManualBackupTransferRuntime(
         submission_service,
         max_inflight_uploads=max_inflight_uploads,
         purge_interval_seconds=purge_interval_seconds,
+        environment_resolver=environment_resolver,
     )
+    raw_jobs = getattr(control_plane_service, "job_repository", None)
+    if (
+        raw_jobs is not None
+        and callable(getattr(control_plane_service, "update_job_status", None))
+        and callable(getattr(versions, "confirm", None))
+    ):
+        confirmation = ManualBackupConfirmationService(
+            jobs=raw_jobs,
+            versions=versions,
+            targets=targets,
+            repository_fingerprint=lambda target: resolve_manual_backup_repository_identity(
+                targets, target
+            ),
+            clock=clock,
+        )
+        install_manual_backup_confirmation_hook(control_plane_service, confirmation)
+    return runtime

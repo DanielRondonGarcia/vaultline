@@ -14,8 +14,10 @@ from typing import Any, Callable, Deque, Dict, List, Optional
 from urllib.error import HTTPError
 
 from src.control_plane.domain.models import JobStatus
+from src.manual_backup_limits import MANUAL_BACKUP_WRITE_COMMAND
 from src.worker_agent.domain.models import WorkerAgentConfig, WorkerJobExecutionResult
 from src.worker_agent.infrastructure.adapters.docker_runtime import DockerRuntimeAdapter
+from src.worker_agent.infrastructure.adapters.manual_backup_runtime import write_manual_snapshot
 from src.worker_agent.infrastructure.adapters.native_runtime import NativeRuntimeAdapter
 from src.worker_agent.infrastructure.filesystem_size_estimator import estimate_filesystem_size_bounded
 from src.worker_agent.application.ports.runtime_port import RuntimePort
@@ -2106,6 +2108,47 @@ class WorkerAgentService:
         stop_event.set()
         thread.join(timeout=1)
 
+    def _execute_manual_backup_write(self, job: Dict[str, Any]) -> WorkerJobExecutionResult:
+        """Write one manual export snapshot with trusted target storage.
+
+        The staged export and the transient per-lease runtime environment
+        travel from the Control Plane's signed export response inside this
+        call and nowhere else: neither the bytes, the resolved secrets nor
+        any Restic diagnostic ever enter the result summary, the job logs or
+        an exception. The terminal report is a static summary (the snapshot
+        ID is only reported after Restic itself confirmed it), and a failure
+        is a single attempt with no retry and no partial publication. A
+        missing or invalid environment header is the missing-staged-data
+        failure: the worker tries exactly once and never publishes.
+        """
+        job_id = job.get("id")
+        try:
+            contents, environment = self.control_plane_client.fetch_manual_backup_export(
+                self.config.worker_id, job_id, job.get("lease_token")
+            )
+        except Exception:
+            logger.info("Manual backup write failed for job %s (export unavailable)", job_id)
+            return WorkerJobExecutionResult(
+                status=JobStatus.FAILED,
+                result_summary={"state": "failed"},
+                log_lines=["manual backup export unavailable"],
+            )
+        try:
+            snapshot_id = write_manual_snapshot(contents, environment)
+        except Exception:
+            logger.info("Manual backup write failed for job %s (%s)", job_id, "snapshot not confirmed")
+            return WorkerJobExecutionResult(
+                status=JobStatus.FAILED,
+                result_summary={"state": "failed"},
+                log_lines=["manual backup snapshot write failed"],
+            )
+        logger.info("Manual backup snapshot written for job %s", job_id)
+        return WorkerJobExecutionResult(
+            status=JobStatus.SUCCEEDED,
+            result_summary={"snapshot_id": snapshot_id, "state": "succeeded"},
+            log_lines=["manual backup snapshot written"],
+        )
+
     def _fetch_jobs(self, worker_id: str, interactive: bool) -> List[Dict[str, Any]]:
         if interactive:
             fetch_interactive = self._optional_method(self.control_plane_client, "fetch_interactive_jobs")
@@ -2241,6 +2284,11 @@ class WorkerAgentService:
             )
 
         try:
+            if command == MANUAL_BACKUP_WRITE_COMMAND:
+                # Manual export writes are handled early: a bounded, static
+                # outcome flow that never shares the generic command processing.
+                return self._execute_manual_backup_write(job)
+
             if command == "inventory.refresh":
                 inventory = self.runtime.collect_inventory()
                 self.control_plane_client.sync_inventory(self.config.worker_id, inventory)

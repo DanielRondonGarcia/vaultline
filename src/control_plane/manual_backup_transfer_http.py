@@ -25,8 +25,13 @@ Two focused routes, both served before the shared generic body reader:
   bytes are verified by the existing worker HMAC identity check BEFORE the
   JSON is parsed or the job is looked up; the live-lease coordination gate
   then decides.
-  Success streams the exact staged bytes as ``application/octet-stream``
-  (``no-store``); a missing, wrong-lease or unassigned job is the uniform
+  Success streams the exact staged bytes as ``application/octet-stream`` with
+  the transient per-lease worker environment in the bounded canonical
+  ``X-Manual-Backup-Environment`` header (resolved through T7 revalidation for
+  this exact lease; unresolvable or >8 KiB outcomes are the static fail-closed
+  ``503`` with no diagnostic echo and nothing logged); the raw body carries no
+  credential material and nothing rests in any durable payload; a missing,
+  wrong-lease or unassigned job is the uniform
   ``404``. No credential route belongs to this surface, and nothing is
   exposed in URLs, query strings, extra headers or logs.
 
@@ -38,6 +43,7 @@ import base64
 import json
 import logging
 import time
+from typing import Optional
 
 from src.control_plane.application.services.manual_backup_submissions import (
     ManualBackupSubmissionAccessDeniedError,
@@ -56,6 +62,15 @@ from src.manual_backup_limits import MAX_MANUAL_BACKUP_BYTES
 MANUAL_BACKUP_METADATA_HEADER = "X-Manual-Backup-Metadata"
 #: Bounded metadata header: the raw base64url value is at most 4 KiB.
 MANUAL_BACKUP_METADATA_HEADER_BOUND_BYTES = 4 * 1024
+#: The signed worker export 200 response carries the transient per-lease
+#: manual backup environment in this bounded header (canonical base64url
+#: UTF-8 JSON; mirrors the worker transport's strict decoder).
+MANUAL_BACKUP_ENVIRONMENT_HEADER_NAME = "X-Manual-Backup-Environment"
+#: The raw base64url environment header value is at most 8 KiB.
+MANUAL_BACKUP_ENVIRONMENT_HEADER_BOUND_BYTES = 8 * 1024
+_MANUAL_BACKUP_ENVIRONMENT_UNAVAILABLE = {
+    "error": "manual backup environment is unavailable"
+}
 #: Fixed raw bound for the worker's ``{"lease_token"}`` JSON body.
 MANUAL_BACKUP_EXPORT_BODY_BOUND_BYTES = 4 * 1024
 #: Bounded total upload read deadline, sampled with a monotonic clock and
@@ -261,10 +276,21 @@ class ManualBackupTransferHTTPMixin:
             )
             if staged is None:
                 return self._write_json(404, _EXPORT_MISS, extra_headers=_NO_STORE)
+            # The transient per-lease environment is resolved through T7
+            # revalidation for this exact lease; an unresolvable or unboundable
+            # outcome is the static fail-closed 503 and nothing is logged.
+            encoded_environment = _encode_manual_environment_header(
+                runtime.resolve_worker_environment(job_id)
+            )
+            if encoded_environment is None:
+                return self._write_json(
+                    503, _MANUAL_BACKUP_ENVIRONMENT_UNAVAILABLE, extra_headers=_NO_STORE
+                )
             self.send_response(200)
             self.send_header("Content-Type", "application/octet-stream")
             self.send_header("Content-Length", str(len(staged)))
             self.send_header("Cache-Control", "no-store")
+            self.send_header(MANUAL_BACKUP_ENVIRONMENT_HEADER_NAME, encoded_environment)
             self.end_headers()
             self.wfile.write(staged)
             self.wfile.flush()
@@ -403,6 +429,24 @@ class ManualBackupTransferHTTPMixin:
             except OSError:
                 pass
         return b"".join(chunks)
+
+
+def _encode_manual_environment_header(environment) -> Optional[str]:
+    """Canonical base64url UTF-8 JSON inside the 8 KiB bound, or ``None``
+    (the caller answers the static fail-closed 503 without echoing content)."""
+    if not isinstance(environment, dict):
+        return None
+    try:
+        encoded = base64.urlsafe_b64encode(
+            json.dumps(
+                environment, ensure_ascii=True, sort_keys=True, separators=(",", ":")
+            ).encode("utf-8")
+        ).rstrip(b"=").decode("ascii")
+    except (TypeError, ValueError, UnicodeError):
+        return None
+    if len(encoded) > MANUAL_BACKUP_ENVIRONMENT_HEADER_BOUND_BYTES:
+        return None
+    return encoded
 
 
 def _pairs_hook(pairs):

@@ -20,6 +20,9 @@ except ImportError:
     NativeThreadingHTTPSServer = None
 
 from src.control_plane.application.services.manual_backup_targets import ManualBackupTargetService
+from src.control_plane.application.services.manual_backup_download import (
+    build_manual_backup_download_service,
+)
 from src.control_plane.auth import AuthService, ROLE_ADMIN, ROLE_OPERATOR, ROLE_VIEWER
 from src.control_plane.application.ports.ports import JOB_LISTING_SORT_KEYS
 from src.control_plane.application.services.backup_audit_exports import render_backup_audit_export
@@ -99,6 +102,7 @@ from src.control_plane.application.services.manual_backup_transfer_runtime impor
 )
 from src.control_plane.manual_backup_http import ManualBackupTargetsHTTPMixin
 from src.control_plane.manual_backup_transfer_http import ManualBackupTransferHTTPMixin
+from src.control_plane.manual_backup_download_http import ManualBackupDownloadHTTPMixin
 from src.control_plane.infrastructure.security.secret_codec import SecretCodec
 from src.control_plane.infrastructure.security.tls import TLSMaterialManager
 from src.control_plane.infrastructure.security.worker_auth import WorkerAuthState
@@ -493,6 +497,7 @@ class ControlPlaneApplication:
     sqlite_space_reclaim: "SqliteSpaceReclaimService | None" = None
     manual_backup_target_service: "ManualBackupTargetService | None" = None
     manual_backup_transfer_runtime: "ManualBackupTransferRuntime | None" = None
+    manual_backup_download_service: "ManualBackupDownloadService | None" = None
 
 
 class ControlPlaneHTTPServer(ThreadingHTTPServer):
@@ -584,7 +589,7 @@ class LiveWorkerLane:
                 if operation.get("created_at", 0) < cutoff:
                     self.cancel(operation_id)
 
-class ControlPlaneRequestHandler(ManualBackupTransferHTTPMixin, ManualBackupTargetsHTTPMixin, BaseHTTPRequestHandler):
+class ControlPlaneRequestHandler(ManualBackupTransferHTTPMixin, ManualBackupDownloadHTTPMixin, ManualBackupTargetsHTTPMixin, BaseHTTPRequestHandler):
     server_version = "docker-volume-backup-control-plane/0.1"
 
     def _auth_service(self) -> AuthService:
@@ -1017,6 +1022,22 @@ class ControlPlaneRequestHandler(ManualBackupTransferHTTPMixin, ManualBackupTarg
                 return self._handle_manual_backup_targets_list(head_only=head_only)
             if len(parts) == 4 and parts[:3] == ["api", "v1", "manual-backup-targets"]:
                 return self._handle_manual_backup_target_detail(parts[3], head_only=head_only)
+            # Manual backup version history and download: confirmed-only,
+            # T7-scoped reads with exactly matched segment counts so they can
+            # never shadow other manual or legacy paths.
+            if (
+                len(parts) == 5
+                and parts[:3] == ["api", "v1", "manual-backup-targets"]
+                and parts[4] == "versions"
+            ):
+                return self._handle_manual_backup_versions_list(parts[3], head_only=head_only)
+            if (
+                len(parts) == 7
+                and parts[:3] == ["api", "v1", "manual-backup-targets"]
+                and parts[4] == "versions"
+                and parts[6] == "download"
+            ):
+                return self._handle_manual_backup_version_download(parts[3], parts[5])
             return self._write_json(404, {"error": "not found"}, head_only=head_only)
         except ValueError as exc:
             return self._write_json(404, {"error": str(exc)}, head_only=head_only)
@@ -1055,6 +1076,36 @@ class ControlPlaneRequestHandler(ManualBackupTransferHTTPMixin, ManualBackupTarg
             and parts[6] == "export"
         ):
             return self._handle_manual_backup_worker_export(parts[3], parts[5])
+        # Manual backup download/retention routes parse their own bounded
+        # bodies; the generic shared body reader stays untouched. Exact
+        # segment counts, no prefix or suffix matching.
+        if (
+            len(parts) == 5
+            and parts[:3] == ["api", "v1", "manual-backup-targets"]
+            and parts[4] == "retention-run"
+        ):
+            return self._handle_manual_backup_retention_run(parts[3])
+        if (
+            len(parts) == 7
+            and parts[:3] == ["api", "v1", "workers"]
+            and parts[4] == "manual-backup-versions"
+            and parts[6] == "dump"
+        ):
+            return self._handle_manual_backup_version_dump_claim(parts[3], parts[5])
+        if (
+            len(parts) == 7
+            and parts[:3] == ["api", "v1", "workers"]
+            and parts[4] == "manual-backup-versions"
+            and parts[6] == "result"
+        ):
+            return self._handle_manual_backup_version_dump_result(parts[3], parts[5])
+        if (
+            len(parts) == 7
+            and parts[:3] == ["api", "v1", "workers"]
+            and parts[4] == "manual-backup-jobs"
+            and parts[6] == "environment"
+        ):
+            return self._handle_manual_backup_job_environment(parts[3], parts[5])
         try:
             body = self._read_json_body()
         except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
@@ -2510,6 +2561,15 @@ def build_application() -> ControlPlaneApplication:
         targets=manual_backup_target_service,
         versions=manual_version_repository,
     )
+    # T5: the authorized download/history/retention surface. The volatile
+    # dump lane is process-local (single Control Plane instance only) and is
+    # never persisted; the T7 identity and environment resolvers are reused
+    # from the same trusted modules the write flow uses.
+    manual_backup_download_service = build_manual_backup_download_service(
+        control_plane_service,
+        targets=manual_backup_target_service,
+        versions=manual_version_repository,
+    )
     app = ControlPlaneApplication(
         auth_service=AuthService.from_runtime(),
         control_plane_service=control_plane_service,
@@ -2523,6 +2583,7 @@ def build_application() -> ControlPlaneApplication:
         sqlite_space_reclaim=sqlite_space_reclaim,
         manual_backup_target_service=manual_backup_target_service,
         manual_backup_transfer_runtime=manual_backup_transfer_runtime,
+        manual_backup_download_service=manual_backup_download_service,
     )
     return app
 

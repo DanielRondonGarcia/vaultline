@@ -2,10 +2,12 @@
 
 Behavior-level tests over real HTTP against the real
 ``ControlPlaneRequestHandler`` with a temporary in-memory/SQLite wiring built
-through ``build_application()``. Only target metadata is exchanged here:
-upload, download and version routes belong to later slices and must stay
-closed. Rejections never mutate stored targets, and no response ever carries
-repository paths, secret references/values or access beyond the caller scope.
+through ``build_application()``. Only target metadata is exchanged here: the
+submission routes and never-introduced route shapes stay closed, while the
+version history/download routes (introduced by T5, S3) answer scoped 404s
+for unknown targets. Rejections never mutate stored targets, and no response
+ever carries repository paths, secret references/values or access beyond the
+caller scope.
 """
 
 import base64
@@ -669,31 +671,54 @@ class ManualBackupTargetsRouteTestCase(unittest.TestCase):
         self.assertEqual((status, payload), (403, {"error": "forbidden"}))
         self.assertEqual(self.service.manual_targets.get(target.id), before)
 
-    # --- closed routes and isolation -----------------------------------------
+    # --- closed routes, scoped version routes and isolation ------------------
 
-    def test_upload_download_and_version_routes_stay_closed(self):
+    def test_upload_routes_stay_closed_and_version_history_routes_answer_scoped_404(self):
+        """Updated T5 pins (S3): the version history and download routes exist.
+
+        In an application where the manual download service is wired but the
+        requested target is unknown to it, the version history routes answer
+        the scoped, private 404 {"error": "manual backup version not found"}
+        with ``no-store``; the nonmember/unknown-version miss stays uniform.
+        The upload/submission routes and every never-introduced route shape
+        remain closed exactly as pinned during the T8 slice.
+        """
         target = self.seed_manual_target()
-        closed = [
-            ("POST", f"/api/v1/manual-backup-targets/{target.id}", {"tags": []}),
-            ("POST", f"/api/v1/manual-backup-targets/{target.id}/versions", {"tags": []}),
-            ("GET", f"/api/v1/manual-backup-targets/{target.id}/versions", "unset"),
+        scoped_version_404 = [
+            ("GET", f"/api/v1/manual-backup-targets/{target.id}/versions", "unset", True),
             (
                 "GET",
                 f"/api/v1/manual-backup-targets/{target.id}/versions/abc123/download",
                 "unset",
+                True,
             ),
+            ("HEAD", f"/api/v1/manual-backup-targets/{target.id}/versions", "unset", False),
+        ]
+        for method, path, body, with_body in scoped_version_404:
+            with self.subTest(method=method, path=path):
+                response = self.request(method, path, body)
+                self.assertEqual(response[0], 404)
+                if with_body:
+                    self.assertEqual(
+                        response[0:2],
+                        (404, {"error": "manual backup version not found"}),
+                    )
+                    self.assertEqual(response[2].get("Cache-Control"), "no-store")
+                else:
+                    # HEAD serves the miss through Content-Length only.
+                    self.assertEqual(response[1], None)
+                    self.assertEqual(response[2].get("Cache-Control"), "no-store")
+        closed = [
+            ("POST", f"/api/v1/manual-backup-targets/{target.id}", {"tags": []}),
+            ("POST", f"/api/v1/manual-backup-targets/{target.id}/versions", {"tags": []}),
             ("PATCH", "/api/v1/manual-backup-targets", {"tags": []}),
             ("DELETE", f"/api/v1/manual-backup-targets/{target.id}", "unset"),
-            ("HEAD", f"/api/v1/manual-backup-targets/{target.id}/versions", "unset"),
         ]
         for method, path, body in closed:
             with self.subTest(method=method, path=path):
                 response = self.request(method, path, body)
                 self.assertEqual(response[0], 404)
-                if method != "HEAD":
-                    self.assertEqual(response[0:2], (404, {"error": "not found"}))
-                else:
-                    self.assertEqual(response[1], None)
+                self.assertEqual(response[0:2], (404, {"error": "not found"}))
 
     def test_manual_targets_never_join_a_legacy_route_response(self):
         self.seed_manual_target(name="manual-edge")

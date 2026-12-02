@@ -1,0 +1,147 @@
+"""Isolated persistence for manual backup target metadata.
+
+Two interchangeable modes back the manual-target persistence port:
+
+- ``InMemoryManualBackupTargetRepository`` — process-local store for tests
+  and memory mode.
+- ``SQLiteManualBackupTargetRepository`` — a dedicated ``manual_backup_targets``
+  table that each repository instance initializes idempotently, so it can
+  share a database file with the other Control Plane repositories without
+  coordination with them.
+
+Both modes store and read metadata only, share no storage with the legacy
+``targets`` table (so no generic-target path — scheduler, restore, snapshot
+reads, dashboard, worker ownership — can observe manual targets), and list
+results in a deterministic order with the identifier as tie-breaker. Records
+are frozen value objects; reads never expose mutable state, and updates are
+explicit replacements saved by identifier.
+"""
+
+import json
+import sqlite3
+from threading import Lock
+from typing import List, Optional
+
+from src.control_plane.application.ports.manual_backup_targets import (
+    ManualBackupTargetRepository,
+)
+from src.control_plane.domain.manual_backup_targets import ManualBackupTargetRecord
+from src.control_plane.infrastructure.sqlite_runtime import SQLiteConnection
+
+_MANUAL_TARGETS_DDL = """
+CREATE TABLE IF NOT EXISTS manual_backup_targets (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    worker_id TEXT NOT NULL,
+    storage_profile_id TEXT NOT NULL,
+    retention_policy_id TEXT,
+    allowed_usernames_json TEXT NOT NULL DEFAULT '[]',
+    enabled INTEGER NOT NULL DEFAULT 1
+)
+"""
+
+
+def list_order_key(target: ManualBackupTargetRecord):
+    """Deterministic public ordering: name first, identifier as tie-breaker."""
+    return (target.name, target.id)
+
+
+class InMemoryManualBackupTargetRepository(ManualBackupTargetRepository):
+    """Process-local manual-target store for tests and memory mode.
+
+    Read paths snapshot the store inside the same lock the writes use, so a
+    concurrent reader sees either the previous or the new value of a saved
+    replacement, never a mid-update mix.
+    """
+
+    def __init__(self):
+        self._items = {}
+        self._lock = Lock()
+
+    def save(self, target: ManualBackupTargetRecord) -> ManualBackupTargetRecord:
+        with self._lock:
+            self._items[target.id] = target
+        return target
+
+    def get(self, target_id: str) -> Optional[ManualBackupTargetRecord]:
+        with self._lock:
+            return self._items.get(target_id)
+
+    def list(self) -> List[ManualBackupTargetRecord]:
+        with self._lock:
+            snapshot = list(self._items.values())
+        return sorted(snapshot, key=list_order_key)
+
+
+class SQLiteManualBackupTargetRepository(ManualBackupTargetRepository):
+    """Dedicated-table SQLite store using the shared connection policy."""
+
+    def __init__(self, database_path: str):
+        self.database_path = database_path
+        self._lock = Lock()
+        self._initialize()
+
+    def _connect(self) -> SQLiteConnection:
+        return SQLiteConnection(self.database_path)
+
+    def _initialize(self):
+        """Create the dedicated table if it does not exist yet (idempotent)."""
+        with self._connect() as connection:
+            connection.execute(_MANUAL_TARGETS_DDL)
+
+    def save(self, target: ManualBackupTargetRecord) -> ManualBackupTargetRecord:
+        # The upsert updates the existing row in place on identifier
+        # conflict instead of replacing it, so the persisted identity a
+        # version history would reference stays stable across updates.
+        with self._lock, self._connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO manual_backup_targets (
+                    id, name, worker_id, storage_profile_id,
+                    retention_policy_id, allowed_usernames_json, enabled
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (id) DO UPDATE SET
+                    name = excluded.name,
+                    worker_id = excluded.worker_id,
+                    storage_profile_id = excluded.storage_profile_id,
+                    retention_policy_id = excluded.retention_policy_id,
+                    allowed_usernames_json = excluded.allowed_usernames_json,
+                    enabled = excluded.enabled
+                """,
+                (
+                    target.id,
+                    target.name,
+                    target.worker_id,
+                    target.storage_profile_id,
+                    target.retention_policy_id,
+                    json.dumps(list(target.allowed_usernames)),
+                    1 if target.enabled else 0,
+                ),
+            )
+        return target
+
+    def get(self, target_id: str) -> Optional[ManualBackupTargetRecord]:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM manual_backup_targets WHERE id = ?", (target_id,)
+            ).fetchone()
+        return self._row_to_record(row) if row else None
+
+    def list(self) -> List[ManualBackupTargetRecord]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM manual_backup_targets ORDER BY name ASC, id ASC"
+            ).fetchall()
+        return [self._row_to_record(row) for row in rows]
+
+    @staticmethod
+    def _row_to_record(row: sqlite3.Row) -> ManualBackupTargetRecord:
+        return ManualBackupTargetRecord(
+            id=row["id"],
+            name=row["name"],
+            worker_id=row["worker_id"],
+            storage_profile_id=row["storage_profile_id"],
+            retention_policy_id=row["retention_policy_id"],
+            allowed_usernames=tuple(json.loads(row["allowed_usernames_json"])),
+            enabled=bool(row["enabled"]),
+        )

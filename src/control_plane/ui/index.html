@@ -2207,7 +2207,7 @@ docker compose up -d
           <form id="manualTargetCreateForm">
             <div class="form-grid">
               <div class="field"><label for="manualCreateName">Nombre</label><input id="manualCreateName" required /></div>
-              <div class="field"><label for="manualCreateWorker">Worker</label><select id="manualCreateWorker" ${(state.workers || []).length ? "" : "disabled"}>${workerOptions}</select></div>
+              <div class="field"${(state.workers || []).length === 1 ? " hidden id=\"manualCreateWorkerField\" title=\"Worker asignado automaticamente\"" : ""}><label for="manualCreateWorker">Worker</label><select id="manualCreateWorker" ${(state.workers || []).length ? "" : "disabled"}>${workerOptions}</select></div>
               <div class="field"><label for="manualCreateStorage">Storage profile (rclone exclusivo)</label><select id="manualCreateStorage" ${(state.storageProfiles || []).length ? "" : "disabled"}>${storageOptions}</select></div>
               <div class="field"><label for="manualCreateRetention">Retencion (opcional)</label><select id="manualCreateRetention">${retentionOptions}</select></div>
               <div class="field"><label for="manualCreateUsers">Usuarios autorizados (separados por coma, opcional)</label><input id="manualCreateUsers" /></div>

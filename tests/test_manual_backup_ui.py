@@ -521,6 +521,20 @@ console.log(JSON.stringify(result));
         for forbidden in ("job-log", "joblog", "log_lines", "/logs"):
             self.assertNotIn(forbidden, block)
 
+    def test_worker_select_hidden_when_a_single_worker_is_registered(self):
+        """With one eligible worker the selector is auto-assigning, not shown."""
+        page = self.ui_page("admin1")
+        block = extract(UI_EXTRACTS["manual_block"], "manual block", page)
+        # The field hides itself at render time against the exact single-worker
+        # shape, while the payload still resolves the same id automatically.
+        self.assertIn('(state.workers || []).length === 1', block)
+        # The file carries JS string escapes inside the ternary; assert the
+        # stable attribute name instead of quote styles.
+        self.assertIn("manualCreateWorkerField", block)
+        self.assertIn("hidden", block)
+        # The submit path still reads the select when it is present (multi-worker).
+        self.assertIn('document.getElementById("manualCreateWorker").value', block)
+
     def test_manual_surface_never_exposes_content_bytes(self):
         page = self.ui_page("admin1")
         block = extract(UI_EXTRACTS["manual_block"], "manual block", page)

@@ -2176,13 +2176,12 @@ docker compose up -d
           <form id="manualTargetEditForm" data-manual-target="${escapeHtml(target.id)}">
             <div class="form-grid">
               <div class="field"><label for="manualEditName">Nombre</label><input id="manualEditName" value="${escapeHtml(target.name)}" required /></div>
-              <div class="field"><label>Worker</label><input value="${escapeHtml(target.worker_id)}" disabled /></div>
               <div class="field"><label>Storage profile</label><input value="${escapeHtml(target.storage_profile_id)}" disabled /></div>
               <div class="field"><label for="manualEditRetention">Retencion</label><select id="manualEditRetention">${retentionOptions}</select></div>
               <div class="field"><label for="manualEditUsers">Usuarios autorizados (separados por coma)</label><input id="manualEditUsers" value="${escapeHtml(users)}" /></div>
               <div class="field"><label for="manualEditEnabled">Habilitado</label><input id="manualEditEnabled" type="checkbox"${target.enabled ? " checked" : ""} /></div>
             </div>
-            <div class="helper">El worker y el storage profile son inmutables despues de crear el target.</div>
+            <div class="helper">El perfil de almacenamiento no se puede cambiar después de crear el destino.</div>
             <div class="btn-row">
               <button type="submit" class="btn primary sm" id="manualEditSubmit">Guardar cambios</button>
               <button type="button" class="btn sm" id="manualRetentionRun"${target.retention_policy_id ? "" : " disabled"}>Ejecutar retencion</button>
@@ -2194,10 +2193,28 @@ docker compose up -d
         </div></details>`;
     }
 
+    function manualBackupWorkerId() {
+      return (state.workers || []).find(worker => worker.status === "online" && worker.id)?.id;
+    }
+
+    const MANUAL_BACKUP_EXECUTOR_UNAVAILABLE = "No hay un ejecutor disponible para crear el destino.";
+
+    function manualTargetCreateErrorMessage(error) {
+      const message = error?.message || "";
+      if (message.startsWith("the storage profile does not provide a usable rclone remote")) {
+        return "Revisa que el perfil de Storage tenga su archivo rclone.conf y que esté definida la ruta base del repositorio en Settings.";
+      }
+      if (message.startsWith("the storage profile and Settings provide no usable RESTIC_PASSWORD")) {
+        return "Configura la contraseña de Restic en Settings o vincula un secreto al perfil de Storage.";
+      }
+      if (message.startsWith("the storage profile must declare RESTIC_REPOSITORY")) {
+        return "El perfil de almacenamiento necesita un repositorio rclone. Configúralo en Storage como RESTIC_REPOSITORY, por ejemplo: rclone:remoto:ruta.";
+      }
+      return message || "No se pudo crear el destino manual.";
+    }
+
     function manualCreateFormMarkup() {
-      const workerOptions = (state.workers || []).length
-        ? state.workers.map(worker => `<option value="${escapeHtml(worker.id)}">${escapeHtml(worker.name || worker.id)}</option>`).join("")
-        : '<option value="">-- No hay workers --</option>';
+      const workerId = manualBackupWorkerId();
       const storageOptions = (state.storageProfiles || []).map(profile => `<option value="${escapeHtml(profile.id)}">${escapeHtml(profile.name)}</option>`).join("");
       const retentionOptions = ['<option value="">Sin politica</option>']
         .concat((state.retentionPolicies || []).map(policy => `<option value="${escapeHtml(policy.id)}">${escapeHtml(policy.name)}</option>`))
@@ -2207,14 +2224,14 @@ docker compose up -d
           <form id="manualTargetCreateForm">
             <div class="form-grid">
               <div class="field"><label for="manualCreateName">Nombre</label><input id="manualCreateName" required /></div>
-              <div class="field"${(state.workers || []).length === 1 ? " hidden id=\"manualCreateWorkerField\" title=\"Worker asignado automaticamente\"" : ""}><label for="manualCreateWorker">Worker</label><select id="manualCreateWorker" ${(state.workers || []).length ? "" : "disabled"}>${workerOptions}</select></div>
               <div class="field"><label for="manualCreateStorage">Storage profile (rclone exclusivo)</label><select id="manualCreateStorage" ${(state.storageProfiles || []).length ? "" : "disabled"}>${storageOptions}</select></div>
               <div class="field"><label for="manualCreateRetention">Retencion (opcional)</label><select id="manualCreateRetention">${retentionOptions}</select></div>
               <div class="field"><label for="manualCreateUsers">Usuarios autorizados (separados por coma, opcional)</label><input id="manualCreateUsers" /></div>
               <div class="field"><label for="manualCreateEnabled">Habilitado</label><input id="manualCreateEnabled" type="checkbox" checked /></div>
             </div>
-            <div class="helper">Los targets manuales viven fuera del listado generico de targets y cada uno usa su propio storage profile rclone.</div>
-            <div class="btn-row"><button type="submit" class="btn primary sm" id="manualCreateSubmit">Crear target</button></div>
+            <div class="helper">Usa un perfil rclone de Storage. Si no tiene un repositorio explícito, Vaultline combina el remoto del perfil con la ruta base de Settings y reserva un repositorio exclusivo para este destino.</div>
+            ${workerId ? "" : `<div class="helper" role="status">${MANUAL_BACKUP_EXECUTOR_UNAVAILABLE}</div>`}
+            <div class="btn-row"><button type="submit" class="btn primary sm" id="manualCreateSubmit"${workerId ? "" : " disabled"}>Crear target</button></div>
             <div id="manualCreateError" class="form-error" role="alert" style="display:none;"></div>
           </form>
         </div></details>`;
@@ -2450,24 +2467,34 @@ docker compose up -d
           const createSubmit = document.getElementById("manualCreateSubmit");
           createError.textContent = "";
           createError.style.display = "none";
+          const showCreateError = error => {
+            createError.textContent = manualTargetCreateErrorMessage(error);
+            createError.style.display = "";
+          };
           try {
+            const workerId = manualBackupWorkerId();
+            if (!workerId) throw new Error(MANUAL_BACKUP_EXECUTOR_UNAVAILABLE);
             const payload = {
               name: document.getElementById("manualCreateName").value.trim(),
-              worker_id: document.getElementById("manualCreateWorker").value,
+              worker_id: workerId,
               storage_profile_id: document.getElementById("manualCreateStorage").value,
               retention_policy_id: emptyToNull(document.getElementById("manualCreateRetention").value),
               allowed_usernames: document.getElementById("manualCreateUsers").value.split(",").map(value => value.trim()).filter(Boolean),
               enabled: document.getElementById("manualCreateEnabled").checked,
             };
             const created = await withBtnLoading(createSubmit, async () => {
-              const result = await saveManualTarget(null, payload);
-              await reloadManualTargets();
-              return result;
-            }, "Creando target...").catch(() => {});
+              try {
+                const result = await saveManualTarget(null, payload);
+                await reloadManualTargets();
+                return result;
+              } catch (error) {
+                showCreateError(error);
+                return null;
+              }
+            }, "Creando target...");
             if (created && created.id) void openManualTargetDetail(created.id);
           } catch (error) {
-            createError.textContent = error && error.message ? error.message : "No se pudo crear el target.";
-            createError.style.display = "";
+            showCreateError(error);
           }
         });
       }

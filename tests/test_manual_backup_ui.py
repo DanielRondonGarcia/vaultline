@@ -521,19 +521,86 @@ console.log(JSON.stringify(result));
         for forbidden in ("job-log", "joblog", "log_lines", "/logs"):
             self.assertNotIn(forbidden, block)
 
-    def test_worker_select_hidden_when_a_single_worker_is_registered(self):
-        """With one eligible worker the selector is auto-assigning, not shown."""
-        page = self.ui_page("admin1")
-        block = extract(UI_EXTRACTS["manual_block"], "manual block", page)
-        # The field hides itself at render time against the exact single-worker
-        # shape, while the payload still resolves the same id automatically.
-        self.assertIn('(state.workers || []).length === 1', block)
-        # The file carries JS string escapes inside the ternary; assert the
-        # stable attribute name instead of quote styles.
-        self.assertIn("manualCreateWorkerField", block)
-        self.assertIn("hidden", block)
-        # The submit path still reads the select when it is present (multi-worker).
-        self.assertIn('document.getElementById("manualCreateWorker").value', block)
+    def test_manual_forms_never_render_a_worker_field_and_create_auto_assigns(self):
+        self.require_node()
+        body = r'''
+const offline = { id: "old-worker", status: "offline" };
+const online = { id: "worker-a", status: "online" };
+const another = { id: "worker-b", status: "online" };
+const forms = [[], [online], [offline, online, another]].map(workers => {
+  state.workers = workers;
+  return manualCreateFormMarkup();
+});
+const edit = manualEditFormMarkup({id: "target-1", name: "Router", worker_id: online.id});
+let submit;
+let invalidRepository = true;
+for (const [id, value] of Object.entries({
+  manualCreateName: "Router", manualCreateStorage: "profile-1",
+  manualCreateRetention: "", manualCreateUsers: "",
+})) elementsRegistry[id] = fakeElement({ value });
+elementsRegistry.manualTargetCreateForm = fakeElement({addEventListener: (_, handler) => { submit = handler; }});
+elementsRegistry.manualCreateError = fakeElement();
+elementsRegistry.manualCreateSubmit = fakeElement({textContent: "Crear target"});
+elementsRegistry.manualCreateEnabled = fakeElement({checked: true});
+apiRouter = (path, payload) => {
+  if (payload) {
+    apiCalls.push({ path, payload });
+    if (invalidRepository) return {error: "the storage profile must declare RESTIC_REPOSITORY as an explicit rclone: repository"};
+    return {};
+  }
+  return {items: []};
+};
+renderManualBackups(contentElement);
+await submit({preventDefault() {}});
+const inlineError = elementsRegistry.manualCreateError.textContent;
+const inlineVisible = elementsRegistry.manualCreateError.style.display !== "none";
+const buttonReady = !elementsRegistry.manualCreateSubmit.disabled;
+invalidRepository = false;
+await submit({preventDefault() {}});
+const errorCleared = elementsRegistry.manualCreateError.textContent === "";
+state.workers = [offline];
+await submit({preventDefault() {}});
+return {forms, edit, calls: apiCalls, alerts, inlineError, inlineVisible, buttonReady, errorCleared,
+  error: elementsRegistry.manualCreateError.textContent};
+'''
+        script = self.ui_script(self.ui_page("admin1"), body).replace(
+            'const alert = () => {};', 'const alerts = []; const alert = message => alerts.push(message);', 1
+        )
+        result = run_node_json(script)
+        self.assertEqual(result["alerts"], [])
+        self.assertEqual(result["inlineError"], "El perfil de almacenamiento necesita un repositorio rclone. Configúralo en Storage como RESTIC_REPOSITORY, por ejemplo: rclone:remoto:ruta.")
+        self.assertTrue(result["inlineVisible"])
+        self.assertTrue(result["buttonReady"])
+        self.assertTrue(result["errorCleared"])
+        for markup in [*result["forms"], result["edit"]]:
+            self.assertNotIn("manualCreateWorker", markup)
+            self.assertNotIn(">Worker</label>", markup)
+        self.assertIn('id="manualCreateSubmit" disabled', result["forms"][0])
+        for markup in result["forms"][1:]:
+            self.assertIn('id="manualCreateSubmit">', markup)
+        self.assertEqual(result["calls"], [{
+            "path": "/api/v1/manual-backup-targets",
+            "payload": {"name": "Router", "worker_id": "worker-a", "storage_profile_id": "profile-1",
+                        "retention_policy_id": None, "allowed_usernames": [], "enabled": True},
+        }] * 2)
+        self.assertEqual(result["error"], "No hay un ejecutor disponible para crear el destino.")
+
+    def test_storage_profile_guidance_uses_existing_storage_and_settings(self):
+        self.require_node()
+        body = r'''
+return {
+  form: manualCreateFormMarkup(),
+  missingRemote: manualTargetCreateErrorMessage(new Error("the storage profile does not provide a usable rclone remote and Settings repository base path for a manual backup target")),
+  missingPassword: manualTargetCreateErrorMessage(new Error("the storage profile and Settings provide no usable RESTIC_PASSWORD secret reference")),
+};
+'''
+        result = run_node_json(self.ui_script(self.ui_page("admin1"), body))
+        self.assertIn("ruta base de Settings", result["form"])
+        self.assertIn("archivo rclone.conf", result["missingRemote"])
+        self.assertIn("ruta base del repositorio en Settings", result["missingRemote"])
+        self.assertIn("contraseña de Restic", result["missingPassword"])
+        self.assertIn("Settings", result["missingPassword"])
+        self.assertNotIn("RESTIC_PASSWORD", result["missingPassword"])
 
     def test_manual_surface_never_exposes_content_bytes(self):
         page = self.ui_page("admin1")

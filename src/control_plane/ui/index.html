@@ -217,6 +217,7 @@
       { id: "dashboard", label: "Dashboard", icon: "dashboard", roles: ["admin", "operator", "viewer"] },
       { id: "workers", label: "Workers", icon: "workers", roles: ["admin", "operator", "viewer"] },
       { id: "targets", label: "Targets", icon: "targets", roles: ["admin", "operator", "viewer"] },
+      { id: "manualbackups", label: "Backups manuales", icon: "targets", roles: ["admin", "operator"] },
       { id: "jobs", label: "Jobs", icon: "jobs", roles: ["admin", "operator", "viewer"] },
       { id: "reports", label: "Informes", icon: "reports", roles: ["admin", "operator", "viewer"] },
       { id: "storage", label: "Storage", icon: "storage", roles: ["admin", "operator"] },
@@ -233,6 +234,7 @@
       storageProfiles: [],
       retentionPolicies: [],
       secrets: [],
+      manualTargets: [],
       localUsers: [],
       userManagement: null,
       currentUser: null,
@@ -661,7 +663,7 @@
     function renderTopbar() {
       const topbar = document.getElementById("topbar");
       const titles = {
-        dashboard: "Dashboard", workers: "Workers", targets: "Targets", jobs: "Jobs", reports: "Informes",
+        dashboard: "Dashboard", workers: "Workers", targets: "Targets", manualbackups: "Backups manuales", jobs: "Jobs", reports: "Informes",
         storage: "Storage Profiles", retention: "Retention Policies", secrets: "Secretos", users: "Usuarios", settings: "Settings",
       };
       topbar.innerHTML = `
@@ -760,6 +762,13 @@
         loadSecrets();
       } else if (view === "retention") {
         loadRetentionPolicies();
+      } else if (view === "manualbackups") {
+        load("manualTargets", "/api/v1/manual-backup-targets", response => { state.manualTargets = response.items || []; });
+        if (isAdmin) {
+          loadStorageProfiles();
+          loadRetentionPolicies();
+          load("manualbackupsWorkers", "/api/v1/workers", response => { state.workers = response.items || []; });
+        }
       } else if (view === "secrets") {
         loadSecrets();
       } else if (view === "users") {
@@ -798,7 +807,7 @@
       const content = document.getElementById("content");
       content.innerHTML = "";
       const viewRenderers = {
-        dashboard: renderDashboard, workers: renderWorkers, targets: renderTargets, jobs: renderJobs,
+        dashboard: renderDashboard, workers: renderWorkers, targets: renderTargets, manualbackups: renderManualBackups, jobs: renderJobs,
         storage: renderStorage, retention: renderRetention, secrets: renderSecrets, users: renderUsers, settings: renderSettings,
         reports: renderReports,
       };
@@ -2094,6 +2103,379 @@ docker compose up -d
         .join(", ");
       return `El worker seleccionado no anuncia ${runtime ? runtime.label : runtimeType}. El runtime guardado no se convertirá automáticamente; selecciona una opción compatible${supportedLabels ? ` (${supportedLabels})` : ""} antes de guardar.`;
     }
+
+    // === Manual backups (T6) ===
+    // Superficie UI para los targets de backup manuales (S1/S3-S6): la lista y
+    // el historial se sirven desde el API acotado; la UI nunca muestra
+    // contenido de configuracion, bytes, lineas de log de jobs ni
+    // identidades de repositorio o snapshot.
+    const MANUAL_BACKUP_MAX_BYTES = 16 * 1024 * 1024;
+    const MANUAL_BACKUP_SIZE_MESSAGE = "El archivo supera el limite de 16 MiB por export manual.";
+
+    function manualTargetStatusPill(target) {
+      return target.enabled
+        ? '<span class="pill ok">Habilitado</span>'
+        : '<span class="pill muted">Deshabilitado</span>';
+    }
+
+    function manualDownloadHref(targetId, jobId) {
+      return `/api/v1/manual-backup-targets/${encodeURIComponent(targetId)}/versions/${encodeURIComponent(jobId)}/download`;
+    }
+
+    function manualVersionRowsMarkup(targetId, versions) {
+      const items = Array.isArray(versions) ? versions : [];
+      if (!items.length) return '<tr><td colspan="6" class="empty-state">Sin versiones confirmadas todavia</td></tr>';
+      return items.map(version => `
+        <tr class="manual-version-row" data-manual-version="${escapeHtml(version.job_id)}">
+          <td class="mono">${escapeHtml(version.filename)}</td>
+          <td>${escapeHtml(version.uploader || "")}</td>
+          <td class="mono">${fmtDate(version.submitted_at || version.confirmed_at)}</td>
+          <td class="mono">${escapeHtml(version.change_ticket || "—")}</td>
+          <td class="mono">${escapeHtml(version.note || "—")}</td>
+          <td><a class="btn sm" href="${escapeHtml(manualDownloadHref(targetId, version.job_id))}">Descargar</a></td>
+        </tr>`).join("");
+    }
+
+    function manualHistoryTable(targetId, versions) {
+      return `
+        <div class="page-header"><div><h2>Historial de versiones</h2><div class="subtitle">Versiones confirmadas, de mas reciente a mas antigua; la descarga entrega el archivo original</div></div></div>
+        <div class="table-wrap"><div class="sheet"><table class="table manual-versions-table" aria-label="Historial de versiones manuales">
+          <thead><tr><th>Archivo</th><th>Subido por</th><th>Fecha</th><th>Ticket</th><th>Nota</th><th>Descargar</th></tr></thead>
+          <tbody>${manualVersionRowsMarkup(targetId, versions)}</tbody>
+        </table></div></div>`;
+    }
+
+    function manualUploadFormMarkup() {
+      return `
+        <details class="form-section"><summary>Subir nuevo export</summary><div class="form-body">
+          <form id="manualUploadForm">
+            <div class="form-grid">
+              <div class="field"><label for="manualUploadFile">Archivo exportado</label><input id="manualUploadFile" type="file" /></div>
+              <div class="field"><label for="manualPasteFilename">Nombre de archivo (para texto pegado)</label><input id="manualPasteFilename" placeholder="config.txt" /></div>
+            </div>
+            <div class="field full"><label for="manualPasteText">O pega la configuracion</label><textarea id="manualPasteText" style="min-height:120px" placeholder="El contenido pegado se guarda como una version descargable"></textarea><div class="helper">El contenido nunca se muestra de nuevo en la UI; usa la descarga del historial.</div></div>
+            <div class="form-grid">
+              <div class="field"><label for="manualChangeTicket">Change ticket (opcional)</label><input id="manualChangeTicket" placeholder="CHG-1234" /></div>
+              <div class="field"><label for="manualNote">Nota (opcional)</label><input id="manualNote" /></div>
+            </div>
+            <div class="helper">Limite por envio: 16 MiB.</div>
+            <div class="btn-row"><button type="submit" class="btn primary sm" id="manualUploadSubmit">Subir version</button></div>
+            <div id="manualUploadError" class="form-error" role="alert" style="display:none;"></div>
+            <div id="manualUploadStatus" class="helper" role="status" aria-live="polite"></div>
+          </form>
+        </div></details>`;
+    }
+
+    function manualEditFormMarkup(target) {
+      const retentionOptions = ['<option value="">Sin politica</option>']
+        .concat((state.retentionPolicies || []).map(policy => `<option value="${escapeHtml(policy.id)}"${String(policy.id) === String(target.retention_policy_id) ? " selected" : ""}>${escapeHtml(policy.name)}</option>`))
+        .join("");
+      const users = (target.allowed_usernames || []).join(", ");
+      return `
+        <details class="form-section"><summary>Gestion (admin)</summary><div class="form-body">
+          <form id="manualTargetEditForm" data-manual-target="${escapeHtml(target.id)}">
+            <div class="form-grid">
+              <div class="field"><label for="manualEditName">Nombre</label><input id="manualEditName" value="${escapeHtml(target.name)}" required /></div>
+              <div class="field"><label>Worker</label><input value="${escapeHtml(target.worker_id)}" disabled /></div>
+              <div class="field"><label>Storage profile</label><input value="${escapeHtml(target.storage_profile_id)}" disabled /></div>
+              <div class="field"><label for="manualEditRetention">Retencion</label><select id="manualEditRetention">${retentionOptions}</select></div>
+              <div class="field"><label for="manualEditUsers">Usuarios autorizados (separados por coma)</label><input id="manualEditUsers" value="${escapeHtml(users)}" /></div>
+              <div class="field"><label for="manualEditEnabled">Habilitado</label><input id="manualEditEnabled" type="checkbox"${target.enabled ? " checked" : ""} /></div>
+            </div>
+            <div class="helper">El worker y el storage profile son inmutables despues de crear el target.</div>
+            <div class="btn-row">
+              <button type="submit" class="btn primary sm" id="manualEditSubmit">Guardar cambios</button>
+              <button type="button" class="btn sm" id="manualRetentionRun"${target.retention_policy_id ? "" : " disabled"}>Ejecutar retencion</button>
+            </div>
+            <div class="helper">${target.retention_policy_id ? "La retencion usa la politica configurada; nunca se aplica automaticamente." : "Ejecutar retencion requiere una politica configurada."}</div>
+            <div id="manualEditStatus" class="helper" role="status" aria-live="polite"></div>
+            <div id="manualEditError" class="form-error" role="alert" style="display:none;"></div>
+          </form>
+        </div></details>`;
+    }
+
+    function manualCreateFormMarkup() {
+      const workerOptions = (state.workers || []).length
+        ? state.workers.map(worker => `<option value="${escapeHtml(worker.id)}">${escapeHtml(worker.name || worker.id)}</option>`).join("")
+        : '<option value="">-- No hay workers --</option>';
+      const storageOptions = (state.storageProfiles || []).map(profile => `<option value="${escapeHtml(profile.id)}">${escapeHtml(profile.name)}</option>`).join("");
+      const retentionOptions = ['<option value="">Sin politica</option>']
+        .concat((state.retentionPolicies || []).map(policy => `<option value="${escapeHtml(policy.id)}">${escapeHtml(policy.name)}</option>`))
+        .join("");
+      return `
+        <details class="form-section"><summary>Crear target manual</summary><div class="form-body">
+          <form id="manualTargetCreateForm">
+            <div class="form-grid">
+              <div class="field"><label for="manualCreateName">Nombre</label><input id="manualCreateName" required /></div>
+              <div class="field"><label for="manualCreateWorker">Worker</label><select id="manualCreateWorker" ${(state.workers || []).length ? "" : "disabled"}>${workerOptions}</select></div>
+              <div class="field"><label for="manualCreateStorage">Storage profile (rclone exclusivo)</label><select id="manualCreateStorage" ${(state.storageProfiles || []).length ? "" : "disabled"}>${storageOptions}</select></div>
+              <div class="field"><label for="manualCreateRetention">Retencion (opcional)</label><select id="manualCreateRetention">${retentionOptions}</select></div>
+              <div class="field"><label for="manualCreateUsers">Usuarios autorizados (separados por coma, opcional)</label><input id="manualCreateUsers" /></div>
+              <div class="field"><label for="manualCreateEnabled">Habilitado</label><input id="manualCreateEnabled" type="checkbox" checked /></div>
+            </div>
+            <div class="helper">Los targets manuales viven fuera del listado generico de targets y cada uno usa su propio storage profile rclone.</div>
+            <div class="btn-row"><button type="submit" class="btn primary sm" id="manualCreateSubmit">Crear target</button></div>
+            <div id="manualCreateError" class="form-error" role="alert" style="display:none;"></div>
+          </form>
+        </div></details>`;
+    }
+
+    function manualDetailMarkup(target, versions) {
+      const isAdmin = state.currentRole === "admin";
+      const shown = target || {};
+      const disabledNotice = shown.enabled
+        ? ""
+        : '<div class="helper" role="status">Target deshabilitado: historial de solo lectura.</div>';
+      const upload = shown.enabled ? manualUploadFormMarkup() : "";
+      const manage = isAdmin ? manualEditFormMarkup(shown) : "";
+      return `
+        <div class="page-header"><div><h2>${escapeHtml(shown.name || "")}</h2><div class="subtitle">${manualTargetStatusPill(shown)} Versiones manuales</div></div></div>
+        ${disabledNotice}
+        ${upload}
+        ${manage}
+        ${manualHistoryTable(shown.id, versions)}`;
+    }
+
+    function manualBase64Url(value) {
+      const bytes = new TextEncoder().encode(value);
+      let binary = "";
+      for (let i = 0; i < bytes.length; i += 1) binary += String.fromCharCode(bytes[i]);
+      return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    }
+
+    async function submitManualBackup(targetId, contents, filename, changeTicket, note, options = {}) {
+      const fetchImpl = typeof options.fetchImpl === "function" ? options.fetchImpl : fetch;
+      const bytes = contents instanceof Uint8Array ? contents : new Uint8Array(contents);
+      if (!bytes.length) {
+        const error = new Error("Selecciona un archivo o pega la configuracion antes de subir.");
+        error.code = "no_contents";
+        throw error;
+      }
+      if (bytes.length > MANUAL_BACKUP_MAX_BYTES) {
+        const error = new Error(MANUAL_BACKUP_SIZE_MESSAGE);
+        error.code = "too_large";
+        throw error;
+      }
+      const metadata = { filename };
+      if (changeTicket) metadata.change_ticket = changeTicket;
+      if (note) metadata.note = note;
+      const resp = await fetchImpl(`/api/v1/manual-backup-targets/${encodeURIComponent(targetId)}/submissions`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/octet-stream",
+          "X-Manual-Backup-Metadata": manualBase64Url(JSON.stringify(metadata)),
+        },
+        body: bytes,
+      });
+      if (resp.status === 401) { window.location.href = "/login"; throw new Error("auth"); }
+      const payload = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        const error = new Error(typeof payload.error === "string" ? payload.error : `${resp.status} ${resp.statusText}`);
+        error.status = resp.status;
+        throw error;
+      }
+      return payload;
+    }
+
+    async function saveManualTarget(targetId, payload, options = {}) {
+      const postImpl = typeof options.postImpl === "function" ? options.postImpl : apiPost;
+      const patchImpl = typeof options.patchImpl === "function" ? options.patchImpl : apiPatch;
+      if (targetId) return patchImpl(`/api/v1/manual-backup-targets/${encodeURIComponent(targetId)}`, payload);
+      return postImpl("/api/v1/manual-backup-targets", payload);
+    }
+
+    async function runManualRetention(targetId, options = {}) {
+      const postImpl = typeof options.postImpl === "function" ? options.postImpl : apiPost;
+      const result = await postImpl(`/api/v1/manual-backup-targets/${encodeURIComponent(targetId)}/retention-run`, {});
+      return result && result.job_id ? result.job_id : null;
+    }
+
+    function manualJobQueuedMessage(label, jobId) {
+      return `<span class="pill ok">En cola</span> ${escapeHtml(label)} Job <span class="mono" data-manual-job-id="${escapeHtml(String(jobId))}">${escapeHtml(String(jobId))}</span>`;
+    }
+
+    function manualTargetRowMarkup(target) {
+      const isAdmin = state.currentRole === "admin";
+      return `
+        <tr class="manual-target-row${target.enabled ? "" : " manual-target-disabled"}" data-manual-target-id="${escapeHtml(target.id)}">
+          <td>${escapeHtml(target.name)}</td>
+          <td>${manualTargetStatusPill(target)}</td>
+          ${isAdmin ? `<td class="mono">${escapeHtml(target.worker_id)}</td><td class="mono">${escapeHtml(target.storage_profile_id)}</td><td class="mono">${escapeHtml(target.retention_policy_id || "—")}</td><td class="mono">${escapeHtml((target.allowed_usernames || []).join(", ") || "—")}</td>` : ""}
+          <td><button type="button" class="btn sm" data-manual-history="${escapeHtml(target.id)}">Historial</button></td>
+        </tr>`;
+    }
+
+    async function reloadManualTargets() {
+      const response = await apiGet("/api/v1/manual-backup-targets");
+      state.manualTargets = response.items || [];
+      const content = document.getElementById("content");
+      if (content && state.currentView === "manualbackups") renderManualBackups(content);
+    }
+
+    async function openManualTargetDetail(targetId) {
+      const container = document.getElementById("manualTargetDetail");
+      if (!container) return;
+      const target = (state.manualTargets || []).find(item => String(item.id) === String(targetId));
+      if (!target) return;
+      container.innerHTML = '<div class="helper" role="status">Cargando historial...</div>';
+      try {
+        const response = await apiGet(`/api/v1/manual-backup-targets/${encodeURIComponent(targetId)}/versions`);
+        container.innerHTML = manualDetailMarkup(target, response.items || []);
+        bindManualDetail(target);
+      } catch (error) {
+        if (error.message === "auth") return;
+        container.innerHTML = `<div class="helper" role="alert">No se pudo cargar el historial: ${escapeHtml(error.message)}</div>`;
+      }
+    }
+
+    async function handleManualUploadSubmit(target) {
+      const form = document.getElementById("manualUploadForm");
+      const errorBox = document.getElementById("manualUploadError");
+      const statusBox = document.getElementById("manualUploadStatus");
+      const submitBtn = document.getElementById("manualUploadSubmit");
+      if (!form) return;
+      errorBox.textContent = "";
+      errorBox.style.display = "none";
+      statusBox.textContent = "";
+      const fileInput = document.getElementById("manualUploadFile");
+      const paste = document.getElementById("manualPasteText");
+      const pasteName = document.getElementById("manualPasteFilename");
+      const ticket = emptyToNull(document.getElementById("manualChangeTicket").value);
+      const note = emptyToNull(document.getElementById("manualNote").value);
+      let bytes = null;
+      let filename = "";
+      try {
+        if (fileInput.files && fileInput.files.length) {
+          const file = fileInput.files[0];
+          bytes = new Uint8Array(await file.arrayBuffer());
+          filename = file.name;
+        } else if (paste.value.length) {
+          bytes = new TextEncoder().encode(paste.value);
+          filename = (pasteName && pasteName.value.trim()) || `manual-${target.name}`;
+        } else {
+          throw new Error("Selecciona un archivo o pega la configuracion antes de subir.");
+        }
+        if (bytes.length > MANUAL_BACKUP_MAX_BYTES) throw new Error(MANUAL_BACKUP_SIZE_MESSAGE);
+        await withBtnLoading(submitBtn, async () => {
+          const result = await submitManualBackup(target.id, bytes, filename, ticket, note);
+          if (result && result.job_id) statusBox.innerHTML = manualJobQueuedMessage("Version subida.", result.job_id);
+          form.reset();
+          return result;
+        }, "Subiendo...").catch(() => {});
+      } catch (error) {
+        errorBox.textContent = error && error.message ? error.message : "No se pudo subir la version.";
+        errorBox.style.display = "";
+        throw error;
+      }
+    }
+
+    async function handleManualEditSubmit(target) {
+      const errorBox = document.getElementById("manualEditError");
+      const statusBox = document.getElementById("manualEditStatus");
+      const submitBtn = document.getElementById("manualEditSubmit");
+      errorBox.textContent = "";
+      errorBox.style.display = "none";
+      try {
+        const payload = {
+          name: document.getElementById("manualEditName").value.trim(),
+          retention_policy_id: emptyToNull(document.getElementById("manualEditRetention").value),
+          allowed_usernames: document.getElementById("manualEditUsers").value.split(",").map(value => value.trim()).filter(Boolean),
+          enabled: document.getElementById("manualEditEnabled").checked,
+        };
+        await withBtnLoading(submitBtn, async () => {
+          await saveManualTarget(target.id, payload);
+          await reloadManualTargets();
+        }, "Guardando...").catch(() => {});
+        if (statusBox) statusBox.innerHTML = '<span class="pill ok">Cambios guardados</span>';
+      } catch (error) {
+        errorBox.textContent = error && error.message ? error.message : "No se pudo guardar el target.";
+        errorBox.style.display = "";
+        throw error;
+      }
+    }
+
+    async function handleManualRetention(target) {
+      const statusBox = document.getElementById("manualEditStatus");
+      const errorBox = document.getElementById("manualEditError");
+      errorBox.textContent = "";
+      errorBox.style.display = "none";
+      try {
+        const jobId = await runManualRetention(target.id);
+        if (statusBox && jobId) statusBox.innerHTML = manualJobQueuedMessage("Retencion despachada.", jobId);
+      } catch (error) {
+        errorBox.textContent = error && error.message ? error.message : "No se pudo despachar la retencion.";
+        errorBox.style.display = "";
+      }
+    }
+
+    function bindManualDetail(target) {
+      const form = document.getElementById("manualUploadForm");
+      if (form) {
+        form.addEventListener("submit", event => {
+          event.preventDefault();
+          void handleManualUploadSubmit(target);
+        });
+      }
+      const editForm = document.getElementById("manualTargetEditForm");
+      if (editForm) {
+        editForm.addEventListener("submit", event => {
+          event.preventDefault();
+          void handleManualEditSubmit(target);
+        });
+        const retentionBtn = document.getElementById("manualRetentionRun");
+        if (retentionBtn && !retentionBtn.disabled) {
+          retentionBtn.addEventListener("click", () => { void handleManualRetention(target); });
+        }
+      }
+    }
+
+    function renderManualBackups(content) {
+      const isAdmin = state.currentRole === "admin";
+      const rows = (state.manualTargets || []).map(manualTargetRowMarkup).join("")
+        || `<tr><td colspan="${isAdmin ? 7 : 3}" class="empty-state">${isAdmin ? "Sin targets manuales" : "Sin targets manuales asignados"}</td></tr>`;
+      content.innerHTML = `
+        <div class="page-header"><div><h2>Backups manuales</h2><div class="subtitle">Versiones guardadas manualmente por target, subidas como archivo o texto pegado</div></div></div>
+        ${isAdmin ? manualCreateFormMarkup() : ""}
+        <div class="page-header"><div><h2>Targets manuales</h2><div class="subtitle">Los targets deshabilitados conservan su historial en modo solo lectura</div></div></div>
+        <div class="table-wrap"><div class="sheet"><table class="table manual-targets-table" aria-label="Targets manuales">
+          <thead><tr><th>Nombre</th><th>Estado</th>${isAdmin ? "<th>Worker</th><th>Storage</th><th>Retencion</th><th>Usuarios</th>" : ""}<th>Versiones</th></tr></thead>
+          <tbody>${rows}</tbody>
+        </table></div></div>
+        <div id="manualTargetDetail"></div>`;
+      const createForm = document.getElementById("manualTargetCreateForm");
+      if (createForm) {
+        createForm.addEventListener("submit", async event => {
+          event.preventDefault();
+          const createError = document.getElementById("manualCreateError");
+          const createSubmit = document.getElementById("manualCreateSubmit");
+          createError.textContent = "";
+          createError.style.display = "none";
+          try {
+            const payload = {
+              name: document.getElementById("manualCreateName").value.trim(),
+              worker_id: document.getElementById("manualCreateWorker").value,
+              storage_profile_id: document.getElementById("manualCreateStorage").value,
+              retention_policy_id: emptyToNull(document.getElementById("manualCreateRetention").value),
+              allowed_usernames: document.getElementById("manualCreateUsers").value.split(",").map(value => value.trim()).filter(Boolean),
+              enabled: document.getElementById("manualCreateEnabled").checked,
+            };
+            const created = await withBtnLoading(createSubmit, async () => {
+              const result = await saveManualTarget(null, payload);
+              await reloadManualTargets();
+              return result;
+            }, "Creando target...").catch(() => {});
+            if (created && created.id) void openManualTargetDetail(created.id);
+          } catch (error) {
+            createError.textContent = error && error.message ? error.message : "No se pudo crear el target.";
+            createError.style.display = "";
+          }
+        });
+      }
+      content.querySelectorAll("[data-manual-history]").forEach(button => {
+        button.addEventListener("click", () => { void openManualTargetDetail(button.dataset.manualHistory); });
+      });
+    }
+    // === End manual backups (T6) ===
 
     function renderTargets(content) {
       const canManageTargets = state.currentRole === "admin";

@@ -595,7 +595,7 @@ return {
 };
 '''
         result = run_node_json(self.ui_script(self.ui_page("admin1"), body))
-        self.assertIn("ruta base de Settings", result["form"])
+        self.assertIn("repositorio exclusivo", result["form"])
         self.assertIn("archivo rclone.conf", result["missingRemote"])
         self.assertIn("ruta base del repositorio en Settings", result["missingRemote"])
         self.assertIn("contraseña de Restic", result["missingPassword"])

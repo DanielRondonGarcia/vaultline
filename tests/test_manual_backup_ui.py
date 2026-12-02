@@ -30,6 +30,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from http.server import ThreadingHTTPServer
@@ -60,6 +61,7 @@ UI_EXTRACTS = {
     "fmt_date": r"function fmtDate\(ts\) \{.*?\n    \}",
     "empty_to_null": r"function emptyToNull\(v\) \{.*?\}",
     "with_btn_loading": r"async function withBtnLoading\(btn, asyncFn, loadingText\) \{.*?\n    \}",
+    "route_view": r"function currentRouteView\(\) \{.*?\n    \}",
     "render_sidebar": r"function renderSidebar\(\) \{.*?\n    \}",
     "render_topbar": r"function renderTopbar\(\) \{.*?\n    \}",
     "manual_block": r"// === Manual backups \(T6\) ===.*?// === End manual backups \(T6\) ===",
@@ -387,7 +389,8 @@ class ManualBackupUIFixture(unittest.TestCase):
             + "\nconst elementsRegistry = {};\n"
             + "const contentElement = fakeElement();\n"
             + "const document = { getElementById: id => (id === \"content\" ? contentElement : elementsRegistry[id] || null) };\n"
-            + "const window = { location: { href: \"\" } };\n"
+            + "elementsRegistry['manualTargetDetailHistory'] = fakeElement();\n"
+            + "const window = { location: { href: \"\", hash: \"\" } };\n"
             + "const alert = () => {};\n"
             + "void apiRouterRegistry;\n"
             + "(async () => {\n"
@@ -550,7 +553,8 @@ apiRouter = (path, payload) => {
   }
   return {items: []};
 };
-renderManualBackups(contentElement);
+window.location.hash = '';
+await renderManualBackups(contentElement);
 await submit({preventDefault() {}});
 const inlineError = elementsRegistry.manualCreateError.textContent;
 const inlineVisible = elementsRegistry.manualCreateError.style.display !== "none";
@@ -644,6 +648,331 @@ class ManualBackupUIScopeTests(ManualBackupUIFixture):
         self.assertEqual(headers.get("Content-Type"), "text/html; charset=utf-8")
 
 
+class ManualBackupUIDetailRouteTests(ManualBackupUIFixture):
+    """List-first manual backups with a single-target detail hash route."""
+
+    ALERT_COLLECTOR = "const alerts = []; const alert = message => alerts.push(message);"
+
+    def test_detail_hash_route_resolves_for_members_and_blocks_viewers(self):
+        self.require_node()
+        page = self.ui_page("operator1")
+        nav = extract(UI_EXTRACTS["nav"], "NAV_ITEMS", page)
+        route_fn = extract(UI_EXTRACTS["route_view"], "currentRouteView", page)
+        script = (
+            '"use strict";\n'
+            "const state = { currentRole: 'admin' };\n"
+            + nav
+            + "\n"
+            + route_fn
+            + "\n"
+            + r'''const window = { location: { hash: "" } };
+const viewFor = (hash, role) => { window.location.hash = hash; state.currentRole = role; return currentRouteView(); };
+(async () => {
+const result = {
+  listAdmin: viewFor("#/manualbackups", "admin"),
+  listOperator: viewFor("#/manualbackups", "operator"),
+  listViewer: viewFor("#/manualbackups", "viewer"),
+  detailAdmin: viewFor("#/manualbackups/target-a", "admin"),
+  detailOperator: viewFor("#/manualbackups/target-a", "operator"),
+  detailViewer: viewFor("#/manualbackups/target-a", "viewer"),
+  deepNested: viewFor("#/manualbackups/target-a/extra/segments", "admin"),
+  emptyTail: viewFor("#/manualbackups/", "admin"),
+  otherView: viewFor("#/jobs", "admin"),
+};
+console.log(JSON.stringify(result));
+})();
+'''
+        )
+        result = run_node_json(script)
+        self.assertEqual(result["listAdmin"], "manualbackups")
+        self.assertEqual(result["listOperator"], "manualbackups")
+        self.assertEqual(result["listViewer"], "dashboard")
+        self.assertEqual(result["detailAdmin"], "manualbackups")
+        self.assertEqual(result["detailOperator"], "manualbackups")
+        self.assertEqual(result["deepNested"], "manualbackups")
+        self.assertEqual(result["emptyTail"], "manualbackups")
+        self.assertEqual(result["otherView"], "jobs")
+        self.assertEqual(result["detailViewer"], "dashboard")
+
+    def test_default_view_is_the_targets_list_only_and_rows_route_to_detail(self):
+        self.require_node()
+        page = self.ui_page("admin1")
+        targets_json = json.dumps([
+            {
+                "id": self.target.id,
+                "name": "edge-router",
+                "enabled": True,
+                "worker_id": "worker-a",
+                "storage_profile_id": self.profile_id,
+                "retention_policy_id": self.policy_id,
+                "allowed_usernames": ["operator1"],
+            },
+        ])
+        script = self.ui_script(
+            page,
+            "\n".join(
+                (
+                    "window.location.hash = '';",
+                    "state.currentRole = 'admin';",
+                    "state.manualTargets = JSON.parse(" + json.dumps(targets_json) + ");",
+                    "await renderManualBackups(contentElement);",
+                    "const listMarkup = contentElement.innerHTML;",
+                    "window.location.hash = '#/manualbackups/' + " + json.dumps(self.target.id) + ";",
+                    "await renderManualBackups(contentElement);",
+                    "const detailMarkup = contentElement.innerHTML;",
+                    "window.location.hash = '#/manualbackups/absent-id';",
+                    "await renderManualBackups(contentElement);",
+                    "const adminMiss = contentElement.innerHTML;",
+                    "const detailHistory = elementsRegistry['manualTargetDetailHistory'].innerHTML;",
+                    "return { listMarkup, detailMarkup, adminMiss, detailHistory, alerts };",
+                )
+            ),
+        ).replace("const alert = () => {};", self.ALERT_COLLECTOR, 1)
+        result = run_node_json(script)
+        self.assertEqual(result["alerts"], [])
+        # Default view: the targets list only (plus the collapsed create
+        # accordion) with every row routed to the detail hash.
+        list_markup = result["listMarkup"]
+        self.assertIn("Targets manuales", list_markup)
+        self.assertIn("Crear target manual", list_markup)
+        self.assertIn(f'href="#/manualbackups/{self.target.id}"', list_markup)
+        self.assertIn("data-manual-history=", list_markup)
+        self.assertNotIn('id="manualUploadForm"', list_markup)
+        self.assertNotIn("manualTargetDetailHistory", list_markup)
+        # Detail route: only that one target, header + admin meta + upload +
+        # management + history table, never the list or the create accordion.
+        detail_markup = result["detailMarkup"]
+        self.assertIn("edge-router", detail_markup)
+        self.assertIn('href="#/manualbackups"', detail_markup)
+        self.assertIn("manual-target-meta-table", detail_markup)
+        self.assertIn("worker-a", detail_markup)
+        self.assertIn(self.profile_id, detail_markup)
+        self.assertIn(self.policy_id, detail_markup)
+        self.assertIn("operator1", detail_markup)
+        self.assertIn('id="manualUploadForm"', detail_markup)
+        self.assertIn("manualTargetEditForm", detail_markup)
+        self.assertIn("manualTargetDetailHistory", detail_markup)
+        self.assertIn("Cargando historial...", detail_markup)
+        self.assertIn("Sin versiones confirmadas todavia", result["detailHistory"])
+        self.assertNotIn("Crear target manual", detail_markup)
+        self.assertNotIn("manualTargetCreateForm", detail_markup)
+        self.assertNotIn("Targets manuales", detail_markup)
+        # Admin miss (absent id): scoped empty state with the back link.
+        self.assertIn("Sin targets manuales", result["adminMiss"])
+        self.assertIn('href="#/manualbackups"', result["adminMiss"])
+        self.assertNotIn('id="manualUploadForm"', result["adminMiss"])
+        self.assertNotIn("manualTargetEditForm", result["adminMiss"])
+
+    def test_member_detail_is_limited_and_unauthorized_member_gets_scoped_empty(self):
+        self.require_node()
+        page = self.ui_page("operator1")
+        targets_json = json.dumps([
+            {"id": self.target.id, "name": "edge-router", "enabled": True},
+        ])
+        script = self.ui_script(
+            page,
+            "\n".join(
+                (
+                    "state.currentRole = 'operator';",
+                    "state.manualTargets = JSON.parse(" + json.dumps(targets_json) + ");",
+                    "apiRouter = () => ({ items: [] });",
+                    "window.location.hash = '#/manualbackups/' + " + json.dumps(self.target.id) + ";",
+                    "await renderManualBackups(contentElement);",
+                    "const memberMarkup = contentElement.innerHTML;",
+                    "window.location.hash = '#/manualbackups/absent-id';",
+                    "await renderManualBackups(contentElement);",
+                    "const missMarkup = contentElement.innerHTML;",
+                    "return { memberMarkup, missMarkup, alerts };",
+                )
+            ),
+        ).replace("const alert = () => {};", self.ALERT_COLLECTOR, 1)
+        result = run_node_json(script)
+        self.assertEqual(result["alerts"], [])
+        # Members never see admin management or the admin meta row.
+        member_markup = result["memberMarkup"]
+        self.assertIn("edge-router", member_markup)
+        self.assertIn('href="#/manualbackups"', member_markup)
+        self.assertIn('id="manualUploadForm"', member_markup)
+        self.assertNotIn("manual-target-meta-table", member_markup)
+        self.assertNotIn("manualTargetEditForm", member_markup)
+        self.assertNotIn("manualTargetCreateForm", member_markup)
+        # A nonmember or absent id shares the scoped uniform miss: the empty
+        # state with the back link, never a raw error dump.
+        miss_markup = result["missMarkup"]
+        self.assertIn("Sin targets manuales asignados", miss_markup)
+        self.assertIn('href="#/manualbackups"', miss_markup)
+        self.assertNotIn('id="manualUploadForm"', miss_markup)
+        self.assertNotIn("No se pudo cargar", miss_markup)
+        self.assertNotIn("404", miss_markup)
+
+    def test_detail_route_shows_history_rows_with_download_hrefs(self):
+        record = ManualBackupVersionRecord(
+            job_id="ui-detail-job-1",
+            target_id=self.target.id,
+            uploader_username="operator1",
+            filename="detail.cfg",
+            repository_fingerprint=resolve_manual_backup_repository_identity(
+                self.targets_service, self.target
+            ),
+            submitted_at=datetime.now(timezone.utc) - timedelta(seconds=10),
+            change_ticket="CHG-77",
+            note="detalle",
+        )
+        self.versions.register(record)
+        self.versions.confirm(record.job_id, SNAPSHOT_A, datetime.now(timezone.utc))
+        history = self.history_for(self.target.id, actor="operator1")
+        self.assertEqual([item["filename"] for item in history["items"]], ["detail.cfg"])
+
+        self.require_node()
+        page = self.ui_page("operator1")
+        targets_json = json.dumps([{"id": self.target.id, "name": "edge-router", "enabled": True}])
+        script = self.ui_script(
+            page,
+            "\n".join(
+                (
+                    "state.currentRole = 'operator';",
+                    "state.manualTargets = JSON.parse(" + json.dumps(targets_json) + ");",
+                    "apiRouter = () => (" + json.dumps(history) + ");",
+                    "window.location.hash = '#/manualbackups/' + " + json.dumps(self.target.id) + ";",
+                    "await renderManualBackups(contentElement);",
+                    "const historyMarkup = elementsRegistry['manualTargetDetailHistory'].innerHTML;",
+                    "return { markup: contentElement.innerHTML, historyMarkup };",
+                )
+            ),
+        )
+        result = run_node_json(script)
+        markup = result["markup"]
+        self.assertIn("manualTargetDetailHistory", markup)
+        markup = result["historyMarkup"]
+        self.assertIn("Historial de versiones", markup)
+        self.assertIn("manual-version-row", markup)
+        self.assertIn("detail.cfg", markup)
+        self.assertIn("CHG-77", markup)
+        self.assertIn("detalle", markup)
+        self.assertIn(
+            f'href="/api/v1/manual-backup-targets/{self.target.id}/versions/ui-detail-job-1/download"',
+            markup,
+        )
+        self.assertNotIn("Sin versiones confirmadas", markup)
+        self.assertNotIn("detail.cfg2", markup)
+
+    def test_detail_deep_link_downloads_rows_when_rendered_fresh(self):
+        """Refresh on a deep link: only that target, newest-first download rows."""
+        now = datetime.now(timezone.utc)
+        for seconds_ago, job_id, filename, ticket in (
+            (40, "ui-deeplink-job-1", "deep-a.cfg", "CHG-701"),
+            (20, "ui-deeplink-job-2", "deep-b.cfg", "CHG-702"),
+        ):
+            record = ManualBackupVersionRecord(
+                job_id=job_id,
+                target_id=self.target.id,
+                uploader_username="operator1",
+                filename=filename,
+                repository_fingerprint=resolve_manual_backup_repository_identity(
+                    self.targets_service, self.target
+                ),
+                submitted_at=now - timedelta(seconds=seconds_ago),
+                change_ticket=ticket,
+            )
+            self.versions.register(record)
+            self.versions.confirm(record.job_id, SNAPSHOT_A, now)
+        history = self.history_for(self.target.id, actor="operator1")
+        # Real spacing (15s) keeps the newest-first order independent of the
+        # job id tie-breaker.
+        self.assertEqual(
+            [item["filename"] for item in history["items"]],
+            ["deep-b.cfg", "deep-a.cfg"],
+        )
+
+        self.require_node()
+        page = self.ui_page("operator1")
+        targets_json = json.dumps([
+            {"id": self.target.id, "name": "edge-router", "enabled": True},
+            {"id": self.disabled_target.id, "name": "legacy-router", "enabled": False},
+        ])
+        script = self.ui_script(
+            page,
+            "\n".join(
+                (
+                    "state.currentRole = 'operator';",
+                    "state.manualTargets = JSON.parse(" + json.dumps(targets_json) + ");",
+                    "apiRouter = () => (" + json.dumps(history) + ");",
+                    "window.location.hash = '#/manualbackups/' + " + json.dumps(self.target.id) + ";",
+                    "await renderManualBackups(contentElement);",
+                    "const rows = elementsRegistry['manualTargetDetailHistory'].innerHTML",
+                    "  .split('<tr class=\"manual-version-row\"').slice(1);",
+                    "return { markup: contentElement.innerHTML, rows, alerts };",
+                )
+            ),
+        ).replace("const alert = () => {};", self.ALERT_COLLECTOR, 1)
+        result = run_node_json(script)
+        self.assertEqual(result["alerts"], [])
+        markup = result["markup"]
+        # Deep link renders ONLY the selected target even when the scoped
+        # list holds others: no sibling names, no create or manage panels.
+        self.assertIn("edge-router", markup)
+        self.assertNotIn("legacy-router", markup)
+        self.assertNotIn("manualTargetCreateForm", markup)
+        self.assertNotIn("manualTargetEditForm", markup)
+        self.assertIn('href="#/manualbackups"', markup)
+        # Two confirmed rows, newest first, each carrying its exact
+        # authorized download href.
+        self.assertEqual(len(result["rows"]), 2)
+        self.assertIn("deep-b.cfg", result["rows"][0])
+        self.assertIn("CHG-702", result["rows"][0])
+        self.assertIn("deep-a.cfg", result["rows"][1])
+        self.assertIn("CHG-701", result["rows"][1])
+        for job_id in ("ui-deeplink-job-2", "ui-deeplink-job-1"):
+            self.assertIn(
+                f'href="/api/v1/manual-backup-targets/{self.target.id}/versions/{job_id}/download"',
+                "\n".join(result["rows"]),
+            )
+
+    def test_back_from_detail_returns_to_the_list_first_default(self):
+        """Back navigation: the list view is restored and detail blocks vanish."""
+        self.require_node()
+        page = self.ui_page("operator1")
+        targets_json = json.dumps([
+            {"id": self.target.id, "name": "edge-router", "enabled": True},
+            {"id": self.disabled_target.id, "name": "legacy-router", "enabled": False},
+        ])
+        script = self.ui_script(
+            page,
+            "\n".join(
+                (
+                    "state.currentRole = 'operator';",
+                    "state.manualTargets = JSON.parse(" + json.dumps(targets_json) + ");",
+                    "apiRouter = () => ({ items: [] });",
+                    "window.location.hash = '#/manualbackups/' + " + json.dumps(self.target.id) + ";",
+                    "await renderManualBackups(contentElement);",
+                    "const detailMarkup = contentElement.innerHTML;",
+                    "window.location.hash = '#/manualbackups';",
+                    "await renderManualBackups(contentElement);",
+                    "const listMarkup = contentElement.innerHTML;",
+                    "return { detailMarkup, listMarkup, alerts };",
+                )
+            ),
+        ).replace("const alert = () => {};", self.ALERT_COLLECTOR, 1)
+        result = run_node_json(script)
+        self.assertEqual(result["alerts"], [])
+        # A member detail view first: single target, upload panel, back link.
+        self.assertIn("edge-router", result["detailMarkup"])
+        self.assertIn('href="#/manualbackups"', result["detailMarkup"])
+        self.assertNotIn("Targets manuales", result["detailMarkup"])
+        # Back restores the list-first default: both scoped targets, routed
+        # rows, and no leftover detail panels or create accordion.
+        list_markup = result["listMarkup"]
+        self.assertIn("Targets manuales", list_markup)
+        self.assertIn(f'href="#/manualbackups/{self.target.id}"', list_markup)
+        self.assertIn(f'href="#/manualbackups/{self.disabled_target.id}"', list_markup)
+        self.assertIn("data-manual-history=", list_markup)
+        self.assertNotIn('id="manualUploadForm"', list_markup)
+        self.assertNotIn("manualTargetDetailHistory", list_markup)
+        self.assertNotIn('href="#/manualbackups"\u2190', list_markup)
+        self.assertNotIn("manualTargetEditForm", list_markup)
+        self.assertNotIn("manualTargetCreateForm", list_markup)
+
+
 class ManualBackupUIUploadTests(ManualBackupUIFixture):
     """Upload form contract: headers, boundaries, queued state and errors."""
 
@@ -725,8 +1054,8 @@ return atob(metadata.replace(/-/g, "+").replace(/_/g, "/"));
             page,
             "\n".join(
                 (
-                    "const detail = fakeElement();",
-                    "elementsRegistry['manualTargetDetail'] = detail;",
+                    "state.currentRole = 'operator';",
+                    "window.location.hash = '#/manualbackups/' + " + json.dumps(self.target.id) + ";",
                     "elementsRegistry['manualUploadForm'] = fakeElement();",
                     "elementsRegistry['manualUploadError'] = fakeElement();",
                     "elementsRegistry['manualUploadStatus'] = fakeElement();",
@@ -743,9 +1072,10 @@ return atob(metadata.replace(/-/g, "+").replace(/_/g, "/"));
                     "  uploadPath = path; uploadHeaders = init.headers; uploadLength = init.body.length;",
                     "  return { ok: true, status: 202, statusText: 'Accepted', json: async () => ({ job_id: 'job-queued-7' }) };",
                     "};",
-                    "await openManualTargetDetail(%s);" % json.dumps(self.target.id),
-                    "await handleManualUploadSubmit({ id: %s, name: 'edge-router', enabled: true });" % json.dumps(self.target.id),
-                    "return { detail: detail.innerHTML, status: elementsRegistry['manualUploadStatus'].innerHTML,",
+                    "await renderManualBackups(contentElement);",
+                    "const detailMarkup = contentElement.innerHTML;",
+                    "await handleManualUploadSubmit(state.manualTargets[0]);",
+                    "return { detail: detailMarkup, status: elementsRegistry['manualUploadStatus'].innerHTML,",
                     "  errorHidden: elementsRegistry['manualUploadError'].style.display, uploadPath, uploadHeaders, uploadLength };",
                 )
             ),
@@ -763,6 +1093,12 @@ return atob(metadata.replace(/-/g, "+").replace(/_/g, "/"));
         self.assertIn("job-queued-7", status_markup)
         self.assertIn('data-manual-job-id="job-queued-7"', status_markup)
         self.assertEqual(result["errorHidden"], "none")
+        # Detail route: only this target's panel, back link, no management
+        # controls for a member and no create accordion.
+        self.assertIn('href="#/manualbackups"', result["detail"])
+        self.assertIn('id="manualUploadForm"', result["detail"])
+        self.assertNotIn("manualTargetEditForm", result["detail"])
+        self.assertNotIn("manualTargetCreateForm", result["detail"])
 
     def test_oversized_upload_rejected_client_side_with_clear_message(self):
         self.require_node()
@@ -870,6 +1206,10 @@ class ManualBackupUIHistoryTests(ManualBackupUIFixture):
         )
         job_a = first["job_id"]
         # Second, pasted-configuration upload (S5 shape: no ticket, no note).
+        # A real spacing over the clock tick keeps submitted_at strictly
+        # ordered: the newest-first history must never depend on a job ID
+        # tie-breaker between back-to-back uploads.
+        time.sleep(0.05)
         status, second, _ = self.request(
             "POST",
             f"/api/v1/manual-backup-targets/{self.target.id}/submissions",
@@ -979,24 +1319,23 @@ return {
             page,
             "\n".join(
                 (
-                    "const detail = fakeElement();",
-                    "elementsRegistry['manualTargetDetail'] = detail;",
                     "apiRouter = () => (" + json.dumps(history) + ");",
+                    "window.location.hash = '#/manualbackups/' + " + json.dumps(self.disabled_target.id) + ";",
                     "state.manualTargets = [",
-                    "{ id: %s, name: 'legacy-router', enabled: false }," % json.dumps(self.disabled_target.id),
                     "{ id: %s, name: 'legacy-router', enabled: false, worker_id: 'worker-a'," % json.dumps(self.disabled_target.id),
-                    "  storage_profile_id: %s, retention_policy_id: null, allowed_usernames: ['operator1'] }," % json.dumps(self.alt_profile_id),
+                    "  storage_profile_id: %s, retention_policy_id: null, allowed_usernames: ['operator1'] }" % json.dumps(self.alt_profile_id),
                     "];",
                     "state.currentRole = 'operator';",
-                    "await openManualTargetDetail(%s);" % json.dumps(self.disabled_target.id),
-                    "const operatorMarkup = detail.innerHTML;",
-                    "detail.innerHTML = '';",
+                    "await renderManualBackups(contentElement);",
+                    "const operatorMarkup = contentElement.innerHTML;",
+                    "const operatorHistory = elementsRegistry['manualTargetDetailHistory'].innerHTML;",
                     "state.currentRole = 'admin';",
-                    "await openManualTargetDetail(%s);" % json.dumps(self.disabled_target.id),
-                    "const adminMarkup = detail.innerHTML;",
+                    "await renderManualBackups(contentElement);",
+                    "const adminMarkup = contentElement.innerHTML;",
+                    "const adminHistory = elementsRegistry['manualTargetDetailHistory'].innerHTML;",
                     "// The history stays reachable for disabled targets.",
                     "const disabledRow = manualTargetRowMarkup({ id: %s, name: 'legacy-router', enabled: false });" % json.dumps(self.disabled_target.id),
-                    "return { operatorMarkup, adminMarkup, disabledRow };",
+                    "return { operatorMarkup, adminMarkup, operatorHistory, adminHistory, disabledRow };",
                 )
             ),
         )
@@ -1004,17 +1343,19 @@ return {
         operator_markup = result["operatorMarkup"]
         admin_markup = result["adminMarkup"]
         # Read-only presentation: enabled=false style, no upload form, visible
-        # history.
+        # history inside the detail route.
         self.assertIn("Deshabilitado", operator_markup)
         self.assertIn("solo lectura", operator_markup)
+        self.assertIn("manualTargetDetailHistory", operator_markup)
+        operator_history = result["operatorHistory"]
         self.assertNotIn('id="manualUploadForm"', operator_markup)
         self.assertNotIn('id="manualUploadForm"', admin_markup)
-        self.assertIn("legacy.cfg", operator_markup)
-        self.assertIn("CHG-99", operator_markup)
-        self.assertIn("congelado", operator_markup)
+        self.assertIn("legacy.cfg", operator_history)
+        self.assertIn("CHG-99", operator_history)
+        self.assertIn("congelado", operator_history)
         self.assertIn(
             f'href="/api/v1/manual-backup-targets/{self.disabled_target.id}/versions/ui-disabled-job-1/download"',
-            operator_markup,
+            operator_history,
         )
         # Operator never sees management controls anywhere.
         self.assertNotIn("manualTargetEditForm", operator_markup)
@@ -1023,6 +1364,16 @@ return {
         self.assertIn("manualTargetEditForm", admin_markup)
         self.assertIn("manualRetentionRun", admin_markup)
         self.assertIn(" disabled", admin_markup)
+        # The disabled detail is reachable via its hash route and read-only:
+        # back link to the list, no upload form (no submit), admin meta still
+        # visible only for the admin role.
+        self.assertIn('href="#/manualbackups"', operator_markup)
+        self.assertIn("manual-target-meta-table", admin_markup)
+        self.assertIn("worker-a", admin_markup)
+        self.assertNotIn("manual-target-meta-table", operator_markup)
+        self.assertNotIn("manualTargetCreateForm", admin_markup)
+        self.assertNotIn('id="manualUploadForm"', operator_markup)
+        self.assertNotIn('id="manualUploadForm"', admin_markup)
         # The history stays reachable for a disabled target: the row keeps its
         # Historial action enabled.
         self.assertIn("data-manual-history=", result["disabledRow"])

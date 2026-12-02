@@ -766,6 +766,18 @@ Separar conceptualmente:
 - confirmación destructiva,
 - seguimiento del job.
 
+#### Backups manuales
+
+La vista `#/manualbackups` es **lista-first**: muestra el listado acotado de targets manuales (y, para admin, el acordeón colapsable de creación) y ningún otro bloque. Seleccionar un target (el nombre o el botón "Historial" de la fila, o la fila misma) navega a la ruta de detalle `#/manualbackups/{target_id}`, que muestra **solo** ese target:
+
+- botón "← Volver" hacia `#/manualbackups`,
+- cabecera con el nombre del target y su estado, más (solo admin) la fila de metadatos worker/storage/retención/usuarios,
+- panel de subida de nueva versión (archivo o texto pegado) con el techo de 16 MiB medido en cliente y la misma cabecera de metadatos del API de envíos,
+- acordeón de gestión admin cuando el rol es admin,
+- "Historial de versiones" con las descargas por la ruta autorizada por versión.
+
+Un target ausente o fuera de alcance del actor muestra el mismo estado vacío acotado del listado con el enlace de vuelta, nunca un volcado de error. Un target deshabilitado es legible en modo solo lectura (sin formulario de subida) y conserva su historial. La ruta comparte el manejo de hash de la UI (deep links y refresh incluyen el detalle), los pin de roles del menú y todas las invariantes de la sección de targets manuales: contenido, identidades de repositorio/snapshot y líneas de log jamás se renderizan.
+
 ## Autenticación y autorización
 
 ### Modos de autenticación

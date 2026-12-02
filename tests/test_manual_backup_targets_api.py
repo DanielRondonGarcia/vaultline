@@ -1,0 +1,835 @@
+"""HTTP boundary for manual backup target management (T8, S1/S3/S6).
+
+Behavior-level tests over real HTTP against the real
+``ControlPlaneRequestHandler`` with a temporary in-memory/SQLite wiring built
+through ``build_application()``. Only target metadata is exchanged here:
+upload, download and version routes belong to later slices and must stay
+closed. Rejections never mutate stored targets, and no response ever carries
+repository paths, secret references/values or access beyond the caller scope.
+"""
+
+import base64
+import http.client
+import json
+import os
+import tempfile
+import threading
+import unittest
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from types import SimpleNamespace
+
+from src.control_plane.application.services.manual_backup_targets import (
+    ManualBackupTargetService,
+)
+from src.control_plane.auth import AuthService
+from src.control_plane.domain.models import BackupTargetRecord, SecretRecord
+from src.control_plane.infrastructure.repositories.manual_backup_targets import (
+    InMemoryManualBackupTargetRepository,
+    SQLiteManualBackupTargetRepository,
+)
+import src.control_plane.main as main_module
+
+MASTER_KEY = base64.urlsafe_b64encode(b"0" * 32).decode()
+MANUAL_REPOSITORY = "rclone:manual-repo:manual-backups"
+REPOSITORY_MARKER = "rclone:manual-repo"
+
+ADMIN_FIELDS = (
+    "id",
+    "name",
+    "enabled",
+    "worker_id",
+    "storage_profile_id",
+    "retention_policy_id",
+    "allowed_usernames",
+)
+
+
+class _TemporaryEnvironment:
+    """Swap in a fully isolated environment for one with-block."""
+
+    def __init__(self, values):
+        self.values = values
+        self.saved = None
+
+    def __enter__(self):
+        self.saved = dict(os.environ)
+        os.environ.clear()
+        os.environ.update(self.saved)
+        os.environ.update(self.values)
+        return os.environ
+
+    def __exit__(self, *exc_info):
+        os.environ.clear()
+        os.environ.update(self.saved)
+        return False
+
+
+class _TemporaryServer:
+    def __init__(self, application):
+        self.server = ThreadingHTTPServer(
+            ("127.0.0.1", 0), main_module.ControlPlaneRequestHandler
+        )
+        self.server.application = application
+        self.thread = threading.Thread(
+            target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        )
+        self.thread.start()
+
+    def stop(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=5)
+
+
+class ManualBackupTargetsRouteTestCase(unittest.TestCase):
+    """Actual HTTP tests against the memory-mode build_application wiring."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="manual-target-http-")
+        self.addCleanup(self.tmp.cleanup)
+        users_path = Path(self.tmp.name) / "users.json"
+        users_path.write_text(
+            json.dumps(
+                [
+                    {"username": "admin1", "password": "pw-admin", "role": "admin"},
+                    {"username": "admin2", "password": "pw-admin", "role": "admin"},
+                    {"username": "operator1", "password": "pw-operator", "role": "operator"},
+                    {"username": "viewer1", "password": "pw-viewer", "role": "viewer"},
+                    {
+                        "username": "pending1",
+                        "password": "pw-pending",
+                        "role": "viewer",
+                        "must_change_password": True,
+                    },
+                ]
+            ),
+            encoding="utf-8",
+        )
+        with _TemporaryEnvironment(
+            {
+                "CONTROL_PLANE_REPOSITORY": "memory",
+                "CONTROL_PLANE_DB_PATH": str(Path(self.tmp.name) / "memory.db"),
+                "CONTROL_PLANE_MASTER_KEY": MASTER_KEY,
+                "CONTROL_PLANE_USERS_FILE": str(users_path),
+                "CONTROL_PLANE_USERS_JSON": "",
+                "CONTROL_PLANE_SESSION_KEY": "api-test-session-key",
+            }
+        ):
+            self.application = main_module.build_application()
+        # The dashboard read-model lane is never started in this fixture, so
+        # the legacy target list keeps its live behavior for this test.
+        self.application.dashboard_read_service = None
+        service = self.application.control_plane_service
+        service.register_worker("worker-a", "worker-a-host", worker_id="worker-a")
+        secret = service.secret_repository.save(
+            SecretRecord(
+                name="manual-restic-password",
+                scope="storage_profiles",
+                secret_type="generic",
+                ciphertext=service.secret_codec.encrypt("not-a-real-secret"),
+            )
+        )
+        profile = service.create_storage_profile(
+            name="profile-1",
+            backend_type="rclone",
+            environment={"RESTIC_REPOSITORY": MANUAL_REPOSITORY},
+            secret_refs={"RESTIC_PASSWORD": secret.id},
+        )
+        policy = service.create_retention_policy(name="policy-1", keep_daily=7)
+        self.profile_id, self.policy_id = profile.id, policy.id
+        self._profile_seq = 0
+        self.service = ManualBackupTargetService(
+            manual_targets=InMemoryManualBackupTargetRepository(),
+            workers=service.worker_repository,
+            storage_profiles=service.storage_profile_repository,
+            retention_policies=service.retention_policy_repository,
+            secrets=service.secret_repository,
+            legacy_targets=service.target_repository,
+        )
+        self.application.manual_backup_target_service = self.service
+        self._server = _TemporaryServer(self.application)
+        self.addCleanup(self._server.stop)
+        self.cookies = {
+            name: "cp_session="
+            + self.application.auth_service.issue_session_token(
+                self.application.auth_service.get_user(name)
+            )
+            for name in ("admin1", "admin2", "operator1", "viewer1", "pending1")
+        }
+
+    # --- fixture helpers ---------------------------------------------------
+
+    def seed_manual_target(self, **overrides):
+        if "storage_profile_id" not in overrides:
+            overrides["storage_profile_id"] = self.profile_id
+        fields = dict(
+            name="edge-router",
+            worker_id="worker-a",
+            retention_policy_id=self.policy_id,
+            allowed_usernames=["operator1"],
+            enabled=True,
+        )
+        fields.update(overrides)
+        return self.service.create_target("admin1", "admin", **fields)
+
+    def seed_second_profile(self):
+        """A second isolated storage profile (manual targets never share one)."""
+        self._profile_seq += 1
+        secret = self.application.control_plane_service.secret_repository.save(
+            SecretRecord(
+                name=f"manual-restic-password-{self._profile_seq}",
+                scope="storage_profiles",
+                secret_type="generic",
+                ciphertext=self.application.control_plane_service.secret_codec.encrypt(
+                    "not-a-real-secret"
+                ),
+            )
+        )
+        profile = self.application.control_plane_service.create_storage_profile(
+            name=f"profile-{self._profile_seq}",
+            backend_type="rclone",
+            environment={"RESTIC_REPOSITORY": "rclone:other-repo:manual-backups"},
+            secret_refs={"RESTIC_PASSWORD": secret.id},
+        )
+        return profile.id
+
+    def target_ids(self):
+        return [
+            target.id
+            for target in self.application.manual_backup_target_service.manual_targets.list()
+        ]
+
+    def request(self, method, path, body="unset", actor="admin1", content_type=None):
+        headers = {}
+        if actor:
+            headers["Cookie"] = self.cookies[actor]
+        data = None
+        if body != "unset":
+            data = body if isinstance(body, bytes) else json.dumps(body)
+            headers.setdefault("Content-Type", content_type or "application/json")
+        elif content_type is not None:
+            headers["Content-Type"] = content_type
+        connection = http.client.HTTPConnection(*self._server.server.server_address, timeout=10)
+        connection.request(method, path, data, headers)
+        response = connection.getresponse()
+        raw = response.read()
+        payload = json.loads(raw) if raw else None
+        result = (response.status, payload, dict(response.getheaders()))
+        connection.close()
+        return result
+
+    def create_body(self, **overrides):
+        body = {
+            "name": "edge-router",
+            "worker_id": "worker-a",
+            "storage_profile_id": self.profile_id,
+            "retention_policy_id": self.policy_id,
+            "allowed_usernames": ["operator1"],
+            "enabled": True,
+        }
+        body.update(overrides)
+        return body
+
+    def admin_payload(self, target, *, name=None, enabled=True, allowed_usernames=None):
+        return {
+            "id": target.id,
+            "name": target.name if name is None else name,
+            "enabled": enabled,
+            "worker_id": "worker-a",
+            "storage_profile_id": self.profile_id,
+            "retention_policy_id": self.policy_id,
+            "allowed_usernames": ["operator1"] if allowed_usernames is None else allowed_usernames,
+        }
+
+    def raw_request(self, method, path, raw_body, content_length, actor="admin1"):
+        """HTTP with a forced Content-Length (incomplete/oversized bodies)."""
+        import socket
+
+        address = self._server.server.server_address
+        sock = socket.create_connection(address, timeout=10)
+        auth_header = f"Cookie: {self.cookies[actor]}\r\n" if actor else ""
+        header = (
+            f"{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
+            f"{auth_header}Content-Type: application/json\r\n"
+            f"Content-Length: {content_length}\r\n\r\n"
+        ).encode()
+        try:
+            sock.sendall(header + raw_body)
+            if raw_body and len(raw_body) < content_length:
+                sock.shutdown(socket.SHUT_WR)
+            response = b""
+            while True:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                response += chunk
+        finally:
+            sock.close()
+        head, _, body = response.partition(b"\r\n\r\n")
+        return int(head.split(b" ")[1]) if head else None, head, body
+
+    # --- auth precedes body handling -----------------------------------------
+
+    def test_write_auth_precedes_body_reading(self):
+        malformed = b"{not json"
+        valid = json.dumps(self.create_body()).encode()
+        oversized = 2 * 1024 * 1024 + 1
+        before = self.target_ids()
+        collection = "/api/v1/manual-backup-targets"
+        detail = collection + "/missing-id"
+        cases = [
+            ("POST", collection, malformed, len(malformed)),
+            ("POST", collection, valid, len(valid)),
+            ("PATCH", detail, malformed, len(malformed)),
+            # Announce but don't transmit oversized data: the server must
+            # respond without reading any body to preserve the auth boundary.
+            ("POST", collection, b"", oversized),
+            ("PATCH", detail, b"", oversized),
+        ]
+        for actor, expected in ((None, (401, "authentication required")), ("operator1", (403, "forbidden"))):
+            for method, path, body, length in cases:
+                with self.subTest(actor=actor, method=method, length=length):
+                    status, _, data = self.raw_request(method, path, body, length, actor=actor)
+                    self.assertEqual((status, json.loads(data)), (expected[0], {"error": expected[1]}))
+                    self.assertEqual(self.target_ids(), before)
+
+    def test_authenticated_malformed_write_body_is_safe(self):
+        before = self.target_ids()
+        safe_error = "request body is invalid or exceeds the permitted bound"
+        # Malformed JSON: same safe message, no parser output echoed back.
+        status, payload, _ = self.request(
+            "POST", "/api/v1/manual-backup-targets", b"{not json"
+        )
+        self.assertEqual(
+            (status, payload), (400, {"error": safe_error})
+        )
+        status, payload, _ = self.request(
+            "PATCH", "/api/v1/manual-backup-targets/missing-id", b"{not json"
+        )
+        self.assertEqual((status, payload), (400, {"error": safe_error}))
+        self.assertEqual(self.target_ids(), before)
+        # The metadata bound is checked against the announced length before
+        # reading any bytes, so there is no need to flood the connection.
+        oversized = 2 * 1024 * 1024 + 1
+        for method, path in (
+            ("POST", "/api/v1/manual-backup-targets"),
+            ("PATCH", "/api/v1/manual-backup-targets/missing-id"),
+        ):
+            status, _, body = self.raw_request(method, path, b"", oversized)
+            self.assertEqual((status, json.loads(body)), (413, {"error": "body exceeds the permitted bound"}))
+        # An announced length that never arrives is rejected, not hung.
+        status, _, body = self.raw_request(
+            "POST", "/api/v1/manual-backup-targets", b'{"name":', 64
+        )
+        self.assertEqual(status, 413)
+        self.assertEqual(json.loads(body), {"error": "incomplete request body"})
+        self.assertEqual(self.target_ids(), before)
+
+    def test_typed_falsy_acl_values_are_never_coerced_to_empty_access(self):
+        before = self.target_ids()
+        cases = [
+            ("boolean False", False),
+            ("empty string", ""),
+            ("number", 7),
+            ("dict", {"operator1": True}),
+        ]
+        for label, value in cases:
+            with self.subTest(label):
+                status, payload, _ = self.request(
+                    "POST",
+                    "/api/v1/manual-backup-targets",
+                    self.create_body(allowed_usernames=value),
+                )
+                self.assertEqual(
+                    (status, payload),
+                    (400, {"error": "allowed_usernames must be a list of usernames"}),
+                )
+                self.assertEqual(self.target_ids(), before)
+
+    def test_absent_null_acl_creates_without_membership(self):
+        absent_body = {key: value for key, value in self.create_body().items() if key != "allowed_usernames"}
+        for label, body in (
+            ("absent", absent_body),
+            ("json null", self.create_body(allowed_usernames=None)),
+        ):
+            with self.subTest(label):
+                status, payload, _ = self.request(
+                    "POST", "/api/v1/manual-backup-targets", body
+                )
+                self.assertEqual(status, 201)
+                self.assertEqual(payload["allowed_usernames"], [])
+                stored = self.service.manual_targets.list()
+                self.assertEqual(stored[-1].allowed_usernames, ())
+                self.service.manual_targets._items.clear()
+
+    def test_read_service_rejections_stay_safe_403(self):
+        from unittest.mock import patch
+        from src.control_plane.application.services.manual_backup_targets import (
+            ManualBackupTargetAccessDenied,
+            ManualBackupTargetService,
+        )
+
+        target = self.seed_manual_target()
+        denial = ManualBackupTargetAccessDenied("manual backup target management is restricted")
+        with patch.object(
+            ManualBackupTargetService, "list_targets", side_effect=denial
+        ):
+            status, payload, _ = self.request("GET", "/api/v1/manual-backup-targets")
+        self.assertEqual((status, payload), (403, {"error": "forbidden"}))
+        with patch.object(
+            ManualBackupTargetService, "view_target", side_effect=denial
+        ):
+            status, payload, _ = self.request(
+                "GET", f"/api/v1/manual-backup-targets/{target.id}"
+            )
+        self.assertEqual((status, payload), (403, {"error": "forbidden"}))
+
+    def test_manual_write_routes_do_not_use_the_shared_json_body_reader(self):
+        from unittest.mock import patch
+
+        target = self.seed_manual_target()
+        created_profile = self.seed_second_profile()
+        created_body = self.create_body(storage_profile_id=created_profile)
+        with patch.object(
+            main_module.ControlPlaneRequestHandler,
+            "_read_json_body",
+            side_effect=AssertionError("manual write routes must parse their own body once"),
+        ):
+            status, payload, _ = self.request(
+                "POST", "/api/v1/manual-backup-targets", created_body
+            )
+            self.assertEqual(status, 201)
+            self.assertEqual(payload["storage_profile_id"], created_profile)
+            status, payload, _ = self.request(
+                "PATCH", f"/api/v1/manual-backup-targets/{target.id}", {"name": "renamed"}
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(payload["name"], "renamed")
+
+    # --- GET/HEAD list -----------------------------------------------------
+
+    def test_list_scopes_members_and_never_leaks_member_fields(self):
+        target = self.seed_manual_target()
+        second = self.seed_manual_target(
+            name="edge-second",
+            storage_profile_id=self.seed_second_profile(),
+            allowed_usernames=["viewer1"],
+        )
+        status, payload, _ = self.request("GET", "/api/v1/manual-backup-targets", actor="operator1")
+        self.assertEqual(
+            (status, payload),
+            (200, {"items": [{"id": target.id, "name": "edge-router", "enabled": True}]}),
+        )
+        status, payload, headers = self.request(
+            "GET", "/api/v1/manual-backup-targets", actor="viewer1"
+        )
+        self.assertEqual(
+            (status, payload),
+            (200, {"items": [{"id": second.id, "name": "edge-second", "enabled": True}]}),
+        )
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        # Member items carry exactly the three documented fields.
+        self.assertEqual(sorted(payload["items"][0]), ["enabled", "id", "name"])
+        status, payload, _ = self.request("GET", "/api/v1/manual-backup-targets", actor="admin1")
+        self.assertEqual(status, 200)
+        self.assertEqual(len(payload["items"]), 2)
+
+    def test_list_admin_shape_is_an_exact_allowlist(self):
+        target = self.seed_manual_target()
+        status, payload, _ = self.request("GET", "/api/v1/manual-backup-targets", actor="admin1")
+        self.assertEqual(status, 200)
+        self.assertEqual(payload, {"items": [self.admin_payload(target)]})
+        body_text = json.dumps(payload)
+        self.assertNotIn(REPOSITORY_MARKER, body_text)
+        self.assertNotIn("ciphertext", body_text)
+        self.assertNotIn("secret", body_text.lower())
+
+    def test_list_unauthenticated_and_password_change_are_rejected(self):
+        status, payload, _ = self.request("GET", "/api/v1/manual-backup-targets", actor=None)
+        self.assertEqual((status, payload), (401, {"error": "authentication required"}))
+        status, payload, _ = self.request("GET", "/api/v1/manual-backup-targets", actor="pending1")
+        self.assertEqual(
+            (status, payload),
+            (403, {"error": "password change required", "code": "password_change_required"}),
+        )
+
+    # --- GET/HEAD detail ---------------------------------------------------
+
+    def test_detail_scopes_and_is_uniformly_missing_for_outsiders(self):
+        target = self.seed_manual_target()
+        status, payload, _ = self.request(
+            "GET", f"/api/v1/manual-backup-targets/{target.id}", actor="operator1"
+        )
+        self.assertEqual(
+            (status, payload),
+            (200, {"id": target.id, "name": "edge-router", "enabled": True}),
+        )
+        self.assertNotIn("allowed_usernames", json.dumps(payload))
+        status, payload, _ = self.request(
+            "GET", f"/api/v1/manual-backup-targets/{target.id}", actor="viewer1"
+        )
+        self.assertEqual((status, payload), (404, {"error": "manual backup target not found"}))
+        status, payload, _ = self.request(
+            "GET", "/api/v1/manual-backup-targets/does-not-exist", actor="admin1"
+        )
+        self.assertEqual((status, payload), (404, {"error": "manual backup target not found"}))
+
+    def test_detail_admin_shape_is_an_exact_allowlist(self):
+        target = self.seed_manual_target(enabled=False)
+        status, payload, _ = self.request(
+            "GET", f"/api/v1/manual-backup-targets/{target.id}", actor="admin1"
+        )
+        self.assertEqual(
+            (status, payload),
+            (200, self.admin_payload(target, enabled=False)),
+        )
+
+    def test_head_list_and_detail_send_bytes_only_in_content_length(self):
+        target = self.seed_manual_target()
+        get_body = json.dumps({"items": [self.admin_payload(target)]}).encode()
+        status, data, headers = self.request("HEAD", "/api/v1/manual-backup-targets")
+        self.assertEqual(status, 200)
+        self.assertIsNone(data)
+        self.assertEqual(int(headers["Content-Length"]), len(get_body))
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        status, data, headers = self.request(
+            "HEAD", f"/api/v1/manual-backup-targets/{target.id}"
+        )
+        self.assertEqual(status, 200)
+        self.assertIsNone(data)
+        self.assertEqual(
+            int(headers["Content-Length"]),
+            len(json.dumps(self.admin_payload(target)).encode()),
+        )
+
+    # --- POST collection ----------------------------------------------------
+
+    def test_create_is_admin_only_and_uses_the_session_identity(self):
+        status, payload, _ = self.request(
+            "POST", "/api/v1/manual-backup-targets", self.create_body(), actor=None
+        )
+        self.assertEqual((status, payload), (401, {"error": "authentication required"}))
+        for actor in ("operator1", "viewer1"):
+            with self.subTest(actor=actor):
+                status, payload, _ = self.request(
+                    "POST", "/api/v1/manual-backup-targets", self.create_body(), actor=actor
+                )
+                self.assertEqual((status, payload), (403, {"error": "forbidden"}))
+        self.assertEqual(self.target_ids(), [])
+
+    def test_create_strips_and_persists_exact_metadata(self):
+        status, payload, headers = self.request(
+            "POST", "/api/v1/manual-backup-targets", self.create_body(name="  edge-router  "),
+        )
+        self.assertEqual(status, 201)
+        self.assertEqual(sorted(payload), sorted(ADMIN_FIELDS))
+        self.assertEqual(payload["name"], "edge-router")
+        self.assertEqual(payload["allowed_usernames"], ["operator1"])
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        stored = self.service.manual_targets.list()
+        self.assertEqual([item.name for item in stored], ["edge-router"])
+
+    def test_create_rejects_bad_payloads_without_mutation(self):
+        before = self.target_ids()
+        cases = [
+            (
+                "array body",
+                [self.create_body()],
+                400,
+                {"error": "request body must be an object"},
+            ),
+            (
+                "unknown field",
+                self.create_body(tags=["oops"]),
+                400,
+                {"error": "unsupported field: tags"},
+            ),
+            (
+                "actor identity fields are never accepted",
+                self.create_body(username="admin1", role="admin", requested_by="admin1"),
+                400,
+                {"error": "unsupported field: requested_by"},
+            ),
+            (
+                "missing name",
+                self.create_body(name=None),
+                400,
+                {"error": "missing field: name"},
+            ),
+            (
+                "missing worker_id",
+                self.create_body(worker_id=None),
+                400,
+                {"error": "missing field: worker_id"},
+            ),
+            (
+                "missing storage profile",
+                self.create_body(storage_profile_id=None),
+                400,
+                {"error": "missing field: storage_profile_id"},
+            ),
+        ]
+        for label, payload, expected_status, expected_body in cases:
+            with self.subTest(label):
+                response = self.request("POST", "/api/v1/manual-backup-targets", payload)
+                self.assertEqual(response[0:2], (expected_status, expected_body))
+                self.assertEqual(self.target_ids(), before)
+        status, payload, _ = self.request(
+            "POST", "/api/v1/manual-backup-targets", b"{not json", actor="admin1"
+        )
+        self.assertEqual(
+            (status, payload),
+            (400, {"error": "request body is invalid or exceeds the permitted bound"}),
+        )
+        self.assertEqual(self.target_ids(), before)
+
+    def test_create_rejects_non_json_content_types_without_mutation(self):
+        before = self.target_ids()
+        connection = http.client.HTTPConnection(*self._server.server.server_address, timeout=10)
+        connection.request(
+            "POST",
+            "/api/v1/manual-backup-targets",
+            json.dumps(self.create_body()),
+            {"Cookie": self.cookies["admin1"], "Content-Type": "text/plain"},
+        )
+        response = connection.getresponse()
+        raw = response.read()
+        connection.close()
+        self.assertEqual(response.status, 415)
+        self.assertEqual(json.loads(raw), {"error": "Content-Type must be application/json"})
+        self.assertEqual(self.target_ids(), before)
+
+    def test_create_rejects_unresolvable_references_without_mutation(self):
+        before = self.target_ids()
+        cases = [
+            (self.create_body(worker_id="missing-worker"), "the referenced worker does not exist"),
+            (
+                self.create_body(storage_profile_id="missing-profile"),
+                "the referenced storage profile does not exist",
+            ),
+            (
+                self.create_body(retention_policy_id="missing-policy"),
+                "the referenced retention policy does not exist",
+            ),
+            (self.create_body(enabled="yes"), "enabled must be a boolean"),
+        ]
+        for payload, message in cases:
+            with self.subTest(message):
+                status, body, _ = self.request(
+                    "POST", "/api/v1/manual-backup-targets", payload
+                )
+                self.assertEqual((status, body), (400, {"error": message}))
+                self.assertEqual(self.target_ids(), before)
+
+    # --- PATCH detail -------------------------------------------------------
+
+    def test_patch_updates_only_passed_metadata_fields(self):
+        target = self.seed_manual_target()
+        status, payload, _ = self.request(
+            "PATCH",
+            f"/api/v1/manual-backup-targets/{target.id}",
+            {"name": "renamed", "enabled": False},
+            actor="admin2",
+        )
+        self.assertEqual(
+            (status, payload),
+            (200, self.admin_payload(target, name="renamed", enabled=False)),
+        )
+        stored = self.service.manual_targets.get(target.id)
+        self.assertEqual(stored.name, "renamed")
+        self.assertFalse(stored.enabled)
+        self.assertEqual(stored.allowed_usernames, ("operator1",))
+
+    def test_patch_rejects_bad_payloads_without_mutation(self):
+        target = self.seed_manual_target()
+        before = self.service.manual_targets.get(target.id)
+        for payload, expected_body in (
+            (None, {"error": "request body must be an object"}),
+            ({"tags": ["x"]}, {"error": "unsupported field: tags"}),
+            ({"storage_profile_id": "profile-2"}, {"error": "unsupported field: storage_profile_id"}),
+            ({"role": "admin"}, {"error": "unsupported field: role"}),
+        ):
+            with self.subTest(payload=payload):
+                status, body, _ = self.request(
+                    "PATCH", f"/api/v1/manual-backup-targets/{target.id}", payload
+                )
+                self.assertEqual((status, body), (400, expected_body))
+                self.assertEqual(self.service.manual_targets.get(target.id), before)
+        status, payload, _ = self.request(
+            "PATCH", "/api/v1/manual-backup-targets/does-not-exist", {"name": "renamed"}
+        )
+        self.assertEqual((status, payload), (404, {"error": "manual backup target not found"}))
+        status, payload, _ = self.request(
+            "PATCH",
+            f"/api/v1/manual-backup-targets/{target.id}",
+            {"name": "renamed"},
+            actor="operator1",
+        )
+        self.assertEqual((status, payload), (403, {"error": "forbidden"}))
+        self.assertEqual(self.service.manual_targets.get(target.id), before)
+
+    # --- closed routes and isolation -----------------------------------------
+
+    def test_upload_download_and_version_routes_stay_closed(self):
+        target = self.seed_manual_target()
+        closed = [
+            ("POST", f"/api/v1/manual-backup-targets/{target.id}", {"tags": []}),
+            ("POST", f"/api/v1/manual-backup-targets/{target.id}/versions", {"tags": []}),
+            ("GET", f"/api/v1/manual-backup-targets/{target.id}/versions", "unset"),
+            (
+                "GET",
+                f"/api/v1/manual-backup-targets/{target.id}/versions/abc123/download",
+                "unset",
+            ),
+            ("PATCH", "/api/v1/manual-backup-targets", {"tags": []}),
+            ("DELETE", f"/api/v1/manual-backup-targets/{target.id}", "unset"),
+            ("HEAD", f"/api/v1/manual-backup-targets/{target.id}/versions", "unset"),
+        ]
+        for method, path, body in closed:
+            with self.subTest(method=method, path=path):
+                response = self.request(method, path, body)
+                self.assertEqual(response[0], 404)
+                if method != "HEAD":
+                    self.assertEqual(response[0:2], (404, {"error": "not found"}))
+                else:
+                    self.assertEqual(response[1], None)
+
+    def test_manual_targets_never_join_a_legacy_route_response(self):
+        self.seed_manual_target(name="manual-edge")
+        self.application.control_plane_service.target_repository.save(
+            BackupTargetRecord(name="legacy-one", worker_id="worker-a")
+        )
+        status, payload, _ = self.request("GET", "/api/v1/targets", actor="admin1")
+        self.assertEqual(status, 200)
+        names = [item.get("name") for item in payload["items"]]
+        self.assertIn("legacy-one", names)
+        self.assertNotIn("manual-edge", names)
+        status, payload, _ = self.request("GET", "/api/v1/manual-backup-targets", actor="admin1")
+        self.assertEqual(status, 200)
+        self.assertEqual([item["name"] for item in payload["items"]], ["manual-edge"])
+        self.assertNotIn("legacy-one", json.dumps(payload))
+
+
+class ManualBackupTargetsMissingServiceTestCase(unittest.TestCase):
+    """Fixtures without the manual target service keep getting one scoped 404."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="manual-target-http-")
+        self.addCleanup(self.tmp.cleanup)
+        users_path = Path(self.tmp.name) / "users.json"
+        users_path.write_text(
+            json.dumps([{"username": "admin1", "password": "pw", "role": "admin"}]),
+            encoding="utf-8",
+        )
+        with _TemporaryEnvironment(
+            {
+                "CONTROL_PLANE_USERS_FILE": str(users_path),
+                "CONTROL_PLANE_USERS_JSON": "",
+                "CONTROL_PLANE_SESSION_KEY": "missing-service-key",
+            }
+        ):
+            self.auth_service = AuthService.from_runtime()
+        self._server = _TemporaryServer(SimpleNamespace(auth_service=self.auth_service))
+
+    def tearDown(self):
+        self._server.stop()
+
+    def request(self, method, path, body=None):
+        connection = http.client.HTTPConnection(*self._server.server.server_address, timeout=10)
+        headers = {"Cookie": "cp_session=" + self.auth_service.issue_session_token(
+            self.auth_service.get_user("admin1")
+        ), "Content-Type": "application/json"}
+        connection.request(method, path, json.dumps(body) if body is not None else None, headers)
+        response = connection.getresponse()
+        raw = response.read()
+        result = (response.status, json.loads(raw) if raw else None)
+        connection.close()
+        return result
+
+    def test_every_manual_target_action_without_service_is_a_scoped_404(self):
+        self.assertEqual(
+            self.request("GET", "/api/v1/manual-backup-targets"),
+            (404, {"error": "not found"}),
+        )
+        self.assertEqual(
+            self.request("GET", "/api/v1/manual-backup-targets/some-id"),
+            (404, {"error": "not found"}),
+        )
+        self.assertEqual(
+            self.request("POST", "/api/v1/manual-backup-targets", {"name": "x"}),
+            (404, {"error": "not found"}),
+        )
+        self.assertEqual(
+            self.request("PATCH", "/api/v1/manual-backup-targets/some-id", {"name": "x"}),
+            (404, {"error": "not found"}),
+        )
+
+
+class ManualBackupTargetsWiringTestCase(unittest.TestCase):
+    """build_application() wires the service from the existing repositories."""
+
+    def test_memory_mode_wires_an_in_memory_manual_repository(self):
+        tmp = tempfile.TemporaryDirectory(prefix="manual-target-http-")
+        self.addCleanup(tmp.cleanup)
+        users_path = Path(tmp.name) / "users.json"
+        users_path.write_text(
+            json.dumps([{"username": "admin1", "password": "pw", "role": "admin"}]),
+            encoding="utf-8",
+        )
+        with _TemporaryEnvironment(
+            {
+                "CONTROL_PLANE_REPOSITORY": "memory",
+                "CONTROL_PLANE_MASTER_KEY": MASTER_KEY,
+                "CONTROL_PLANE_USERS_FILE": str(users_path),
+                "CONTROL_PLANE_USERS_JSON": "",
+                "CONTROL_PLANE_SESSION_KEY": "wiring-key",
+            }
+        ):
+            app = main_module.build_application()
+        service = app.manual_backup_target_service
+        self.assertIsInstance(service, ManualBackupTargetService)
+        self.assertIsInstance(service.manual_targets, InMemoryManualBackupTargetRepository)
+        control_plane = app.control_plane_service
+        self.assertIs(service.workers, control_plane.worker_repository)
+        self.assertIs(service.storage_profiles, control_plane.storage_profile_repository)
+        self.assertIs(service.retention_policies, control_plane.retention_policy_repository)
+        self.assertIs(service.secrets, control_plane.secret_repository)
+        self.assertIs(service.legacy_targets, control_plane.target_repository)
+
+    def test_sqlite_mode_wires_a_dedicated_table_on_the_configured_path(self):
+        tmp = tempfile.TemporaryDirectory(prefix="manual-target-http-")
+        self.addCleanup(tmp.cleanup)
+        users_path = Path(tmp.name) / "users.json"
+        users_path.write_text(
+            json.dumps([{"username": "admin1", "password": "pw", "role": "admin"}]),
+            encoding="utf-8",
+        )
+        database_path = str(Path(tmp.name) / "control_plane.db")
+        with _TemporaryEnvironment(
+            {
+                "CONTROL_PLANE_REPOSITORY": "sqlite",
+                "CONTROL_PLANE_DB_PATH": database_path,
+                "CONTROL_PLANE_MASTER_KEY": MASTER_KEY,
+                "CONTROL_PLANE_USERS_FILE": str(users_path),
+                "CONTROL_PLANE_USERS_JSON": "",
+                "CONTROL_PLANE_SESSION_KEY": "wiring-key",
+            }
+        ):
+            app = main_module.build_application()
+        self.assertIsInstance(app.manual_backup_target_service, ManualBackupTargetService)
+        manual_targets = app.manual_backup_target_service.manual_targets
+        self.assertIsInstance(manual_targets, SQLiteManualBackupTargetRepository)
+        self.assertEqual(manual_targets.database_path, database_path)
+        # Assert the dedicated table by reading it through the wired repository:
+        # opening a raw sqlite3 connection here would keep the Windows file
+        # locked past the teardown and leak the temporary directory.
+        self.assertEqual(manual_targets.list(), [])
+
+    def test_application_field_defaults_to_none(self):
+        self.assertEqual(
+            main_module.ControlPlaneApplication.__dataclass_fields__[
+                "manual_backup_target_service"
+            ].default,
+            None,
+        )

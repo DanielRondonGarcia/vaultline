@@ -408,6 +408,17 @@ Target source contract:
 
 Native filesystem targets use `runtime_type: "native"`, require at least one `filesystem_paths` entry, require `backup_mode: "hot"`, and must not specify Docker/Compose volume selectors or Kubernetes PVC selectors. SQLite stores `filesystem_paths_json` additively so legacy targets default to an empty list.
 
+#### Backup targets manuales (aislados)
+
+Los targets de backup manuales viven fuera de la tabla `targets`: el listado genérico alimenta scheduler, restore, lectura de snapshots, dashboard y propiedad del worker, así que por construcción ninguna de esas rutas puede exponerlos. Solo se gestionan metadatos del target; la subida de exportaciones, la descarga y el contenido de versiones pertenecen a slices posteriores y no existen todavía en el API.
+
+- `GET|HEAD /api/v1/manual-backup-targets`: listado acotado. Todo el rol `viewer` o superior autenticado puede listarlo, pero un operador o visor solo recibe los targets donde es miembro explícito y únicamente los campos `id`, `name` y `enabled`. Un administrador recibe todos los targets con `worker_id`, `storage_profile_id`, `retention_policy_id` y `allowed_usernames` añadidos.
+- `GET|HEAD /api/v1/manual-backup-targets/{id}`: detalle con la misma forma; un target ajeno o inexistente responde el mismo `404 {"error": "manual backup target not found"}` sin distinguir entre ambos. Los targets deshabilitados siguen siendo legibles para sus miembros y administradores.
+- `POST /api/v1/manual-backup-targets`: solo administradores. La autenticación y el rol se comprueban antes de leer el cuerpo; después exige `Content-Type: application/json` (`415` en otro caso), lee el cuerpo contra el límite de 2 MiB de metadatos (un cuerpo que exceda el límite o una longitud anunciada incompleta responden `413`), lo decodifica y lo analiza JSON una sola vez: un cuerpo malformado responde `400` con un mensaje de error fijo (el contenido inválido nunca se devuelve), lo mismo que un cuerpo que no es un objeto. Acepta `name`, `worker_id`, `storage_profile_id` obligatorios y `retention_policy_id`, `enabled` y `allowed_usernames` opcionales; cualquier campo desconocido (incluidos campos de identidad del actor) responde `400` y las peticiones rechazadas no mutan nada. Un `allowed_usernames` con un tipo no válido no se convierte en lista vacía: lo rechaza la validación. Responde `201` con la serialización de administrador.
+- `PATCH /api/v1/manual-backup-targets/{id}`: solo administradores y solo metadatos, con el mismo manejo de cuerpo (autenticación antes de leerlo, `application/json`, un único análisis, rechazos sin mutación y sin eco del contenido malformado). La autenticación de administrador se aplica una vez en la ruta; `storage_profile_id` es inmutable tras la creación (el API lo rechaza como campo no soportado); el resto de campos permitidos se reemplazan solo cuando se envían.
+
+Las respuestas de listado y detalle también tratan una denegación a nivel de servicio de lectura como `403 {"error": "forbidden"}` en lugar de un error interno. Todas las respuestas de este API llevan `Cache-Control: no-store` y `HEAD` solo entrega `Content-Length`. La serialización nunca incluye rutas de repositorio, referencias o valores de secretos ni listas de acceso fuera del alcance del actor. Las aplicaciones construidas sin el servicio de targets manuales mantienen un único `404` acotado en estas rutas sin alterar el comportamiento del resto del API.
+
 #### Execution
 
 - `POST /api/v1/targets/{targetId}/backup`

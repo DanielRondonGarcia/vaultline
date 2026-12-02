@@ -19,6 +19,7 @@ try:
 except ImportError:
     NativeThreadingHTTPSServer = None
 
+from src.control_plane.application.services.manual_backup_targets import ManualBackupTargetService
 from src.control_plane.auth import AuthService, ROLE_ADMIN, ROLE_OPERATOR, ROLE_VIEWER
 from src.control_plane.application.ports.ports import JOB_LISTING_SORT_KEYS
 from src.control_plane.application.services.backup_audit_exports import render_backup_audit_export
@@ -85,6 +86,11 @@ from src.control_plane.infrastructure.repositories.sqlite import (
     SQLiteWorkerRepository,
     SQLiteWorkerScheduleClaimRepository,
 )
+from src.control_plane.infrastructure.repositories.manual_backup_targets import (
+    InMemoryManualBackupTargetRepository,
+    SQLiteManualBackupTargetRepository,
+)
+from src.control_plane.manual_backup_http import ManualBackupTargetsHTTPMixin
 from src.control_plane.infrastructure.security.secret_codec import SecretCodec
 from src.control_plane.infrastructure.security.tls import TLSMaterialManager
 from src.control_plane.infrastructure.security.worker_auth import WorkerAuthState
@@ -477,6 +483,7 @@ class ControlPlaneApplication:
     job_log_maintenance: "JobLogMaintenanceService | None" = None
     worker_nonce_maintenance: "WorkerNonceMaintenanceService | None" = None
     sqlite_space_reclaim: "SqliteSpaceReclaimService | None" = None
+    manual_backup_target_service: "ManualBackupTargetService | None" = None
 
 
 class ControlPlaneHTTPServer(ThreadingHTTPServer):
@@ -568,7 +575,7 @@ class LiveWorkerLane:
                 if operation.get("created_at", 0) < cutoff:
                     self.cancel(operation_id)
 
-class ControlPlaneRequestHandler(BaseHTTPRequestHandler):
+class ControlPlaneRequestHandler(ManualBackupTargetsHTTPMixin, BaseHTTPRequestHandler):
     server_version = "docker-volume-backup-control-plane/0.1"
 
     def _auth_service(self) -> AuthService:
@@ -994,6 +1001,13 @@ class ControlPlaneRequestHandler(BaseHTTPRequestHandler):
                 if not self._require_auth(ROLE_VIEWER, head_only=head_only, api_mode=True):
                     return
                 return self._write_json(200, self._control_plane_service().validate_target(parts[3]), head_only=head_only)
+            # Manual backup target listing is scoped by role and explicit
+            # membership; responses are private and never expose storage
+            # internals. A nonmember and an absent target stay the same miss.
+            if path == "/api/v1/manual-backup-targets":
+                return self._handle_manual_backup_targets_list(head_only=head_only)
+            if len(parts) == 4 and parts[:3] == ["api", "v1", "manual-backup-targets"]:
+                return self._handle_manual_backup_target_detail(parts[3], head_only=head_only)
             return self._write_json(404, {"error": "not found"}, head_only=head_only)
         except ValueError as exc:
             return self._write_json(404, {"error": str(exc)}, head_only=head_only)
@@ -1009,6 +1023,11 @@ class ControlPlaneRequestHandler(BaseHTTPRequestHandler):
                 return self._handle_live_chunk(parts[3], self._read_raw_body(64 * 1024))
             except ValueError:
                 return self._write_json(413, {"error": "live chunk exceeds the permitted bound"})
+        # Manual target write routes check before the shared body reader so
+        # their focused method authenticates first and parses the body
+        # exactly once; legacy routes keep parsing before dispatch.
+        if path == "/api/v1/manual-backup-targets":
+            return self._handle_manual_backup_target_create()
         try:
             body = self._read_json_body()
         except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
@@ -1683,11 +1702,16 @@ class ControlPlaneRequestHandler(BaseHTTPRequestHandler):
 
     def do_PATCH(self):
         try:
+            path = urlparse(self.path).path
+            parts = self._path_parts(path)
+            # Manual target updates check before the shared body reader so
+            # their focused method authenticates once and parses the body
+            # exactly once; the storage profile binding is immutable.
+            if len(parts) == 4 and parts[:3] == ["api", "v1", "manual-backup-targets"]:
+                return self._handle_manual_backup_target_update(parts[3])
             if not self._require_auth(ROLE_ADMIN, api_mode=True):
                 return
-            path = urlparse(self.path).path
             body = self._read_json_body() or {}
-            parts = self._path_parts(path)
             if len(parts) == 4 and parts[:3] == ["api", "v1", "targets"]:
                 _reject_kubernetes_target_credentials(body)
                 target_update = dict(
@@ -2430,6 +2454,22 @@ def build_application() -> ControlPlaneApplication:
     sqlite_space_reclaim = None
     if _repository_mode() != "memory":
         sqlite_space_reclaim = SqliteSpaceReclaimService(_sqlite_database_path())
+    # The isolated manual-target persistence never joins the generic target
+    # table: a per-mode repository here, and every validated dependency
+    # (workers, profiles, policies, secrets, legacy exclusivity) reuses the
+    # repositories the shared Control Plane service already owns.
+    if _repository_mode() == "memory":
+        manual_target_repository = InMemoryManualBackupTargetRepository()
+    else:
+        manual_target_repository = SQLiteManualBackupTargetRepository(_sqlite_database_path())
+    manual_backup_target_service = ManualBackupTargetService(
+        manual_targets=manual_target_repository,
+        workers=control_plane_service.worker_repository,
+        storage_profiles=control_plane_service.storage_profile_repository,
+        retention_policies=control_plane_service.retention_policy_repository,
+        secrets=control_plane_service.secret_repository,
+        legacy_targets=control_plane_service.target_repository,
+    )
     app = ControlPlaneApplication(
         auth_service=AuthService.from_runtime(),
         control_plane_service=control_plane_service,
@@ -2441,6 +2481,7 @@ def build_application() -> ControlPlaneApplication:
         job_log_maintenance=job_log_maintenance,
         worker_nonce_maintenance=worker_nonce_maintenance,
         sqlite_space_reclaim=sqlite_space_reclaim,
+        manual_backup_target_service=manual_backup_target_service,
     )
     return app
 

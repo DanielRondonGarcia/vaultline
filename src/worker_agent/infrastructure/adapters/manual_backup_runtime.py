@@ -4,6 +4,7 @@ import json
 import re
 import subprocess
 
+from src.manual_backup_limits import MAX_MANUAL_BACKUP_BYTES
 from src.restic_executable import (
     resolve_restic_executable,
     restic_command_with_backend_options,
@@ -11,7 +12,9 @@ from src.restic_executable import (
 )
 
 
-MAX_MANUAL_BACKUP_BYTES = 16 * 1024 * 1024
+__all__ = ["MAX_MANUAL_BACKUP_BYTES", "MANUAL_BACKUP_SNAPSHOT_PATH", "ManualBackupError", "write_manual_snapshot"]
+
+
 MANUAL_BACKUP_SNAPSHOT_PATH = "/manual-export"
 
 

@@ -48,6 +48,10 @@ CONF_CONTENT = "[remote]\ntype = local\n"
 REPOSITORY = "rclone:remote:manual-backups"
 EXPORT_MARKER = "manual-export-\x00\x80\xffmarker\r\n"
 
+MANUAL_BACKUP_INIT_REPOSITORY_KEY = "MANUAL_BACKUP_INIT_REPOSITORY"
+MANUAL_BACKUP_INIT_REPOSITORY_VALUE = "1"
+MANAGED_REPOSITORY = f"rclone:local:base/manual-targets/{'c' * 8}-9b3c-4d6e-8f70-a1b2c3d4e5f6"
+
 ENVIRONMENT = {
     "RESTIC_REPOSITORY": REPOSITORY,
     "RESTIC_PASSWORD": PASSWORD,
@@ -112,7 +116,7 @@ class ManualBackupWriteJobTests(unittest.TestCase):
         ) as write, self.assertLogs(WORKER_LOGGER, level="DEBUG") as logs:
             execution = service.execute_job(manual_job())
 
-        write.assert_called_once_with(EXPORT_MARKER.encode(), ENVIRONMENT)
+        write.assert_called_once_with(EXPORT_MARKER.encode(), ENVIRONMENT, initialize_repository=False)
         self.assertEqual(client.calls, [(WORKER_ID, JOB_ID, LEASE_TOKEN)])
         self.assertEqual(execution.status, JobStatus.SUCCEEDED)
         self.assertEqual(
@@ -192,7 +196,7 @@ class ManualBackupWriteJobTests(unittest.TestCase):
                     execution = service.execute_job(manual_job())
 
                 self.assertEqual(client.calls, [(WORKER_ID, JOB_ID, LEASE_TOKEN)])
-                write.assert_called_once_with(EXPORT_MARKER.encode(), ENVIRONMENT)
+                write.assert_called_once_with(EXPORT_MARKER.encode(), ENVIRONMENT, initialize_repository=False)
                 self.assertEqual(execution.status, JobStatus.FAILED)
                 self.assertEqual(execution.result_summary, {"state": "failed"})
                 self.assertEqual(execution.log_lines, ["manual backup snapshot write failed"])
@@ -256,6 +260,20 @@ class ManualEnvironmentHeaderDecodingTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError) as failure:
                     self._decode(encode_environment_header(environment))
                 self.assertIn("missing or invalid", str(failure.exception))
+
+    def test_accepts_only_the_fixed_strict_init_marker_value(self):
+        decoded = self._decode(
+            encode_environment_header({**ENVIRONMENT, MANUAL_BACKUP_INIT_REPOSITORY_KEY: MANUAL_BACKUP_INIT_REPOSITORY_VALUE})
+        )
+        self.assertEqual(decoded[MANUAL_BACKUP_INIT_REPOSITORY_KEY], MANUAL_BACKUP_INIT_REPOSITORY_VALUE)
+
+    def test_rejects_every_init_marker_value_other_than_the_fixed_one(self):
+        for value in ("0", "true", " True", "1 ", " 1", "01", "", "yes"):
+            with self.subTest(value=value):
+                with self.assertRaises(RuntimeError):
+                    self._decode(
+                        encode_environment_header({**ENVIRONMENT, MANUAL_BACKUP_INIT_REPOSITORY_KEY: value})
+                    )
 
 
 class ControlPlaneClientManualExportTransportTests(unittest.TestCase):
@@ -414,6 +432,137 @@ class ManualBackupWorkerResticTests(unittest.TestCase):
         joined = "\n".join(record.getMessage() for record in logs.records)
         self.assertNotIn(PASSWORD, joined)
         self.assertNotIn(EXPORT_MARKER, joined)
+
+
+@unittest.skipUnless(shutil.which("restic") and shutil.which("rclone"), "Restic and rclone are required")
+class ManualBackupWorkerManagedInitTests(unittest.TestCase):
+    """Real derived managed repository: the worker service auto-initializes it
+    through the marker opt-in and confirms exactly one snapshot."""
+
+    TARGET_ID = "c58f1e2a-9b3c-4d6e-8f70-a1b2c3d4e5f6"
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory(prefix="vaultline-worker-managed-init-")
+        self.addCleanup(directory.cleanup)
+        self.base = (Path(directory.name) / "base").resolve().as_posix()
+        conf_path = Path(directory.name) / "worker-rclone.conf"
+        self.conf_content = "[local]\ntype = local\n"
+        conf_path.write_text(self.conf_content, encoding="utf-8")
+        self.environment = {
+            key: value for key, value in os.environ.items() if not key.upper().startswith(("RESTIC_", "RCLONE_"))
+        }
+        self.environment.update(
+            RESTIC_REPOSITORY=f"rclone:local:{self.base}/manual-targets/{self.TARGET_ID}",
+            RESTIC_PASSWORD=PASSWORD,
+            RCLONE_CONFIG=str(conf_path),
+            RCLONE_CONF_CONTENT=self.conf_content,
+        )
+        self.environment[MANUAL_BACKUP_INIT_REPOSITORY_KEY] = MANUAL_BACKUP_INIT_REPOSITORY_VALUE
+
+    def test_worker_auto_initializes_the_managed_repository_and_confirms_one_snapshot(self):
+        client = StubExportClient(environment=self.environment)
+        service = make_service(client)
+        with self.assertLogs(WORKER_LOGGER, level="DEBUG") as logs:
+            execution = service.execute_job(manual_job())
+
+        self.assertEqual(execution.status, JobStatus.SUCCEEDED)
+        snapshots = json.loads(subprocess.run(
+            ["restic", "snapshots", "--json"], env=self.environment, capture_output=True, timeout=60,
+        ).stdout)
+        self.assertEqual([snapshot["id"] for snapshot in snapshots], [execution.result_summary["snapshot_id"]])
+        self.assertEqual(
+            subprocess.run(
+                ["restic", "dump", execution.result_summary["snapshot_id"], "/manual-export"],
+                env=self.environment, capture_output=True, timeout=60,
+            ).stdout,
+            EXPORT_MARKER.encode(),
+        )
+        # The write remains leak-free even though the environment carried the marker.
+        joined = "\n".join(record.getMessage() for record in logs.records)
+        self.assertNotIn(PASSWORD, joined)
+        self.assertNotIn(EXPORT_MARKER, joined)
+
+
+class ManualInitMarkerContractTests(unittest.TestCase):
+    """The strict marker is one shared contract across both boundaries."""
+
+    def test_the_marker_matches_the_control_plane_write_responder(self):
+        from src.control_plane.application.services import manual_backup_transfer_runtime as transfer_runtime
+
+        self.assertEqual(
+            transfer_runtime.MANUAL_BACKUP_INIT_REPOSITORY_ENVIRONMENT_KEY,
+            MANUAL_BACKUP_INIT_REPOSITORY_KEY,
+        )
+        self.assertEqual(
+            transfer_runtime.MANUAL_BACKUP_INIT_REPOSITORY_ENVIRONMENT_VALUE,
+            MANUAL_BACKUP_INIT_REPOSITORY_VALUE,
+        )
+
+    def test_the_worker_client_exports_the_same_marker_contract(self):
+        from src.worker_agent.infrastructure.api_client import control_plane_client
+
+        self.assertEqual(
+            control_plane_client.MANUAL_BACKUP_INIT_REPOSITORY_ENVIRONMENT_KEY,
+            MANUAL_BACKUP_INIT_REPOSITORY_KEY,
+        )
+        self.assertEqual(
+            control_plane_client.MANUAL_BACKUP_INIT_REPOSITORY_ENVIRONMENT_VALUE,
+            MANUAL_BACKUP_INIT_REPOSITORY_VALUE,
+        )
+
+
+class ManualWriteOptInArgumentTests(unittest.TestCase):
+    """The service opts in to managed init only through the strict marker."""
+
+    DERIVED_ENVIRONMENT = {
+        "RESTIC_REPOSITORY": MANAGED_REPOSITORY,
+        "RESTIC_PASSWORD": PASSWORD,
+        "RCLONE_CONF_CONTENT": CONF_CONTENT,
+        MANUAL_BACKUP_INIT_REPOSITORY_KEY: MANUAL_BACKUP_INIT_REPOSITORY_VALUE,
+    }
+
+    def test_the_opt_in_argument_follows_the_exact_marker_value(self):
+        client = StubExportClient(contents=b"derived-output", environment=self.DERIVED_ENVIRONMENT)
+        service = make_service(client)
+        with patch(
+            "src.worker_agent.application.services.worker_agent_service.write_manual_snapshot",
+            return_value=SNAPSHOT_ID,
+        ) as write:
+            execution = service.execute_job(manual_job())
+
+        self.assertEqual(execution.status, JobStatus.SUCCEEDED)
+        write.assert_called_once()
+        passed_environment = write.call_args.args[1]
+        self.assertTrue(write.call_args.kwargs["initialize_repository"])
+        # The marker is consumed by the service: it never reaches the write
+        # adapter's environment and therefore never a Restic child env.
+        self.assertNotIn(MANUAL_BACKUP_INIT_REPOSITORY_KEY, passed_environment)
+        self.assertEqual(len(passed_environment), 3)
+
+    def test_unmarked_environments_never_opt_in(self):
+        client = StubExportClient()
+        service = make_service(client)
+        with patch(
+            "src.worker_agent.application.services.worker_agent_service.write_manual_snapshot",
+            return_value=SNAPSHOT_ID,
+        ) as write:
+            service.execute_job(manual_job())
+
+        write.assert_called_once_with(EXPORT_MARKER.encode(), ENVIRONMENT, initialize_repository=False)
+
+    def test_a_wrong_marker_value_from_the_wire_never_opts_in(self):
+        # The transport decoder rejects this value, but even a bypassed stub
+        # must never translate a non-fixed marker into the opt-in argument.
+        environment = {**ENVIRONMENT, MANUAL_BACKUP_INIT_REPOSITORY_KEY: "0"}
+        client = StubExportClient(environment=environment)
+        service = make_service(client)
+        with patch(
+            "src.worker_agent.application.services.worker_agent_service.write_manual_snapshot",
+            return_value=SNAPSHOT_ID,
+        ) as write:
+            service.execute_job(manual_job())
+
+        write.assert_called_once_with(EXPORT_MARKER.encode(), environment, initialize_repository=False)
 
 
 if __name__ == "__main__":

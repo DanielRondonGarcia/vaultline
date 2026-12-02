@@ -27,6 +27,7 @@ from src.worker_agent.domain.models import WorkerAgentConfig, WorkerJobExecution
 from src.worker_agent.infrastructure.adapters.docker_runtime import DockerRuntimeAdapter
 from src.worker_agent.infrastructure.adapters.manual_backup_runtime import (
     MANUAL_BACKUP_SNAPSHOT_PATH,
+    manual_rclone_environment as _manual_rclone_environment,
     write_manual_snapshot,
 )
 from src.worker_agent.infrastructure.adapters.native_runtime import NativeRuntimeAdapter
@@ -36,6 +37,8 @@ from src.worker_agent.infrastructure.adapters.live_file_runtime import LiveAcces
 from src.worker_agent.infrastructure.adapters.redis_cache import RedisSnapshotCache
 from src.worker_agent.infrastructure.api_client.control_plane_client import (
     MANUAL_BACKUP_ENVIRONMENT_HEADER,
+    MANUAL_BACKUP_INIT_REPOSITORY_ENVIRONMENT_KEY,
+    MANUAL_BACKUP_INIT_REPOSITORY_ENVIRONMENT_VALUE,
     ControlPlaneClient,
     _decode_manual_environment_header,
 )
@@ -210,36 +213,6 @@ def _validated_forget_args(forget_args):
         ):
             raise ManualBackupVersionDumpError("Manual retention arguments are invalid.")
     return list(forget_args)
-
-
-def _manual_rclone_environment(environment):
-    """Return ``(prepared_environment, cleanup)``; materialize an rclone
-    configuration bound to a private temporary file only when the transient
-    environment carries its content without a usable file path."""
-    prepared = dict(environment)
-    # The resolved manual environment carries only the three trusted keys;
-    # a Restic child still needs the parent PATH to find the rclone backend
-    # in source mode (the packaged rclone dir is injected in frozen mode).
-    if "PATH" not in prepared:
-        prepared["PATH"] = os.environ.get("PATH", "")
-    temp_dir = None
-    try:
-        content = prepared.get("RCLONE_CONF_CONTENT")
-        if isinstance(content, str) and content and not isinstance(prepared.get("RCLONE_CONFIG"), str):
-            temp_dir = tempfile.mkdtemp(prefix="manual-backup-rclone-", dir=tempfile.gettempdir())
-            conf_path = Path(temp_dir) / "rclone.conf"
-            with open(conf_path, "w", encoding="utf-8") as handle:
-                handle.write(content)
-            try:
-                os.chmod(conf_path, 0o600)
-            except OSError:
-                pass
-            prepared["RCLONE_CONFIG"] = str(conf_path)
-        return prepared, temp_dir
-    except Exception:
-        if temp_dir is not None:
-            shutil.rmtree(temp_dir, ignore_errors=True)
-        raise
 
 
 def manual_dump_bytes(snapshot_id, environment) -> bytes:
@@ -2431,7 +2404,26 @@ class WorkerAgentService:
                 log_lines=["manual backup export unavailable"],
             )
         try:
-            snapshot_id = write_manual_snapshot(contents, environment)
+            # T2: the strict per-lease marker is the only opt-in channel to
+            # the managed initialization of a Vaultline-derived repository;
+            # unmarked (or explicit) environments never initialize anything.
+            # The marker itself is consumed exactly here and stripped from the
+            # environment handed to Restic children: no flag ever enters a
+            # child process environment or a durable payload.
+            initialize_repository = (
+                isinstance(environment, dict)
+                and environment.get(MANUAL_BACKUP_INIT_REPOSITORY_ENVIRONMENT_KEY)
+                == MANUAL_BACKUP_INIT_REPOSITORY_ENVIRONMENT_VALUE
+            )
+            if initialize_repository and isinstance(environment, dict):
+                environment = {
+                    key: value
+                    for key, value in environment.items()
+                    if key != MANUAL_BACKUP_INIT_REPOSITORY_ENVIRONMENT_KEY
+                }
+            snapshot_id = write_manual_snapshot(
+                contents, environment, initialize_repository=initialize_repository,
+            )
         except Exception:
             logger.info("Manual backup write failed for job %s (%s)", job_id, "snapshot not confirmed")
             return WorkerJobExecutionResult(

@@ -28,7 +28,12 @@ Two focused routes, both served before the shared generic body reader:
   Success streams the exact staged bytes as ``application/octet-stream`` with
   the transient per-lease worker environment in the bounded canonical
   ``X-Manual-Backup-Environment`` header (resolved through T7 revalidation for
-  this exact lease; unresolvable or >8 KiB outcomes are the static fail-closed
+  this exact lease, with a post-derivation fingerprint recheck; for a
+  Vaultline-derived repository the environment additionally carries the fixed
+  strict ``MANUAL_BACKUP_INIT_REPOSITORY`` managed-init marker and nothing
+  else changes — explicit repositories never carry the marker and the shared
+  download/retention environment never gains it; unresolvable or >8 KiB
+  outcomes are the static fail-closed
   ``503`` with no diagnostic echo and nothing logged); the raw body carries no
   credential material and nothing rests in any durable payload; a missing,
   wrong-lease or unassigned job is the uniform

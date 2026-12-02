@@ -911,6 +911,49 @@ class ManualBackupDerivedRepositoryTests(unittest.TestCase):
         self.assertEqual(updated.id, target.id)
         self.assertEqual(self.service.revalidate_target_storage(updated.id), expected)
 
+    def test_derived_composition_fails_at_create_for_unsupported_aliases_or_namespace_bases(self):
+        """T2: an alias or Settings base the worker namespace guard cannot
+        accept must fail at create time, never create-success/write-fail."""
+        from src.manual_backup_limits import is_vaultline_derived_manual_repository
+        for alias in ("Team Remote", "x" * 256, "alias\ttab", "alias/2"):
+            self.remote_resolver.aliases["derived-profile"] = alias
+            with self.subTest(alias=alias[:14]):
+                with self.assertRaises(ManualBackupTargetConflict):
+                    self.create_derived()
+                self.assertFalse(
+                    is_vaultline_derived_manual_repository(
+                        f"rclone:{alias}:{SETTINGS_BASE}/manual-targets/{str(__import__('uuid').uuid4())}"
+                    )
+                )
+        self.remote_resolver.aliases["derived-profile"] = PROFILE_ALIAS
+        for base in ("/srv/Backups/manual-targets", "/srv/manual-targets/Base", "rclone:GlobalRemote:/srv/manual-targets/Base"):
+            self.settings = SettingsRecord(
+                restic_repository_base=base, restic_password_secret_id=DEFAULT_PASSWORD_REF
+            )
+            with self.subTest(base=base):
+                with self.assertRaises(ManualBackupTargetConflict):
+                    self.create_derived()
+        self.assertEqual(self.manual_targets.list(), [], "rejected creates never persist")
+
+    def test_derived_composition_and_the_worker_namespace_predicate_agree(self):
+        """Every repository the Control Plane composed is exactly one the
+        worker accepts for the managed-init opt-in: one shared predicate."""
+        from src.manual_backup_limits import is_vaultline_derived_manual_repository
+        target = self.create_derived()
+        composed = self.service.revalidate_target_storage(target.id)
+        self.assertTrue(is_vaultline_derived_manual_repository(composed))
+        # Case preservation and an rclone-shaped Settings base stay acceptable.
+        self.settings = SettingsRecord(
+            restic_repository_base="rclone:GlobalRemote:/Vault/Base", restic_password_secret_id=DEFAULT_PASSWORD_REF
+        )
+        self.assertEqual(
+            self.service.revalidate_target_storage(target.id),
+            f"rclone:{PROFILE_ALIAS}:/Vault/Base/manual-targets/{target.id}",
+        )
+        self.assertTrue(
+            is_vaultline_derived_manual_repository(self.service.revalidate_target_storage(target.id))
+        )
+
     def test_derived_repository_selection_prefers_the_profile_remote_and_preserves_case(self):
         self.settings = SettingsRecord(
             restic_repository_base=f"rclone:{SETTINGS_ALIAS}:/Vault/Base",

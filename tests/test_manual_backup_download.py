@@ -35,6 +35,7 @@ import time
 import traceback
 import unittest
 import uuid
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -60,7 +61,7 @@ from src.control_plane.application.services.manual_backup_transfer_runtime impor
     resolve_manual_backup_repository_identity,
 )
 from src.control_plane.domain.manual_backup_versions import ManualBackupVersionRecord
-from src.control_plane.domain.models import JobStatus, SecretRecord
+from src.control_plane.domain.models import JobStatus, SecretRecord, SettingsRecord
 from src.control_plane.infrastructure.repositories.manual_backup_targets import (
     InMemoryManualBackupTargetRepository,
 )
@@ -92,6 +93,7 @@ VERSION_B_BYTES = b"version-b-newer-bytes"
 PASSWORD_VALUE = "download-fixture-password"
 
 VERSIONS_PATH_FMT = "/api/v1/manual-backup-targets/{target}/versions"
+SUBMISSION_PATH_FMT = "/api/v1/manual-backup-targets/{target}/submissions"
 DOWNLOAD_PATH_FMT = "/api/v1/manual-backup-targets/{target}/versions/{job}/download"
 RETENTION_PATH_FMT = "/api/v1/manual-backup-targets/{target}/retention-run"
 CLAIM_PATH_FMT = "/api/v1/workers/{worker}/manual-backup-versions/{job}/dump"
@@ -1470,6 +1472,8 @@ class ManualBackupDownloadResticRoundtripTests(ManualBackupDownloadFixture):
         self._restic_root = tempfile.TemporaryDirectory(prefix="manual-download-restic-", dir=tempfile.gettempdir())
         self.addCleanup(self._restic_root.cleanup)
         self.repository_dir = Path(self._restic_root.name) / "repo"
+        self.derived_base = (Path(self._restic_root.name) / "derived").resolve().as_posix()
+        self.derived_repository = None  # resolved by the derived end-to-end test
         self.conf_path = Path(self._restic_root.name) / "worker-rclone.conf"
         self.conf_path.write_text(self.REAL_CONF_CONTENT, encoding="utf-8")
         self.real_profile_id = None
@@ -1522,6 +1526,28 @@ class ManualBackupDownloadResticRoundtripTests(ManualBackupDownloadFixture):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout
+
+    def derived_restic_environment(self, repository=None):
+        """Direct CLI access to the (managed-initialized) derived repository."""
+        if repository is None:
+            repository = self.derived_repository
+        return {
+            **{
+                key: value for key, value in os.environ.items()
+                if not key.upper().startswith(("RESTIC_", "RCLONE_"))
+            },
+            "RESTIC_REPOSITORY": repository,
+            "RESTIC_PASSWORD": PASSWORD_VALUE,
+            "RCLONE_CONFIG": str(self.conf_path),
+        }
+
+    def derived_restic(self, *args, assert_ok=True):
+        result = subprocess.run(
+            ["restic", *args], env=self.derived_restic_environment(), capture_output=True, timeout=120,
+        )
+        if assert_ok:
+            self.assertEqual(result.returncode, 0, result.stderr)
+        return result
 
     def real_snapshot(self, contents):
         from src.worker_agent.infrastructure.adapters.manual_backup_runtime import (
@@ -1666,6 +1692,121 @@ class ManualBackupDownloadResticRoundtripTests(ManualBackupDownloadFixture):
             blob = json.dumps(job.result_summary or {}) + "".join(job.log_lines or [])
             self.assertNotIn("b64_content", blob)
             self.assertNotIn("version-", blob)
+
+    def test_derived_managed_repository_auto_init_write_confirm_and_download(self):
+        """T2/S2 real end-to-end: profile-only rclone file plus Settings base
+        and default password resolve a fresh derived repository; the actual
+        signed worker auto-initializes it, writes and confirms two versions
+        through real Restic, and the authorized download serves the exact
+        original bytes via real dump claims."""
+        import uuid as uuid_module
+        from src.control_plane.application.services.manual_backup_transfer_runtime import (
+            build_manual_backup_transfer_runtime,
+        )
+
+        settings = self.cp.settings_repository.get() or SettingsRecord()
+        # A well-formed rclone base in Settings keeps the drive-letter host
+        # path out of the other-scheme rejection, exactly as S1 documents.
+        self.cp.settings_repository.save(replace(settings, **{
+            "restic_repository_base": f"rclone:local:{self.derived_base}",
+            "restic_password_secret_id": self.password_secret.id,
+        }))
+        # The same trusted resolvers main.build_application wires for S1.
+        self.targets.profile_rclone_remote_resolver = main_module._profile_rclone_remote_alias_resolver(self.cp)
+        self.targets.settings_provider = self.cp.get_settings
+        self.targets.legacy_effective_repository_resolver = main_module._legacy_effective_repository_resolver(self.cp)
+
+        conf_secret = self.cp.secret_repository.save(SecretRecord(
+            name="derived-rclone-conf", scope="storage_profiles", secret_type="file",
+            ciphertext=self.cp.secret_codec.encrypt(self.REAL_CONF_CONTENT),
+        ))
+        derived_profile = self.cp.create_storage_profile(
+            name="derived-profile", backend_type="rclone", environment={}, secret_refs={},
+            file_secret_refs={"/run/secrets/rclone.conf": conf_secret.id},
+        )
+        derived_target = self.targets.create_target(
+            "admin1", "admin", name="derived-router", worker_id=WORKER_ID,
+            storage_profile_id=derived_profile.id, allowed_usernames=["operator1"],
+        )
+        uuid_module.UUID(derived_target.id)  # the generated immutable id drives the namespace
+        expected_repository = f"rclone:local:{self.derived_base}/manual-targets/{derived_target.id}"
+        self.derived_repository = expected_repository
+        identity = self.targets.resolve_storage_identity(derived_target.id)
+        self.assertTrue(identity.derived)
+        self.assertEqual(identity.repository, expected_repository)
+
+        # Rebind the write/export responder to the fixture's own version store
+        # and trusted target service (the app-internal build used its own
+        # memory collaborators); the confirmation hook follows.
+        self.cp._manual_backup_confirmation_hooked = False
+        self.application.manual_backup_transfer_runtime = build_manual_backup_transfer_runtime(
+            self.cp, targets=self.targets, versions=self.versions, clock=self.clock,
+        )
+        self.assertTrue(self.cp._manual_backup_confirmation_hooked)
+
+        payloads = (b"derived-original-\x00\x80\xff-bytes", b"derived-revised-bytes\r\n")
+        self.start_worker_engine()
+        self.assert_engine_serving()
+
+        def upload(payload):
+            status, raw, _ = self.request(
+                "POST", SUBMISSION_PATH_FMT.format(target=derived_target.id), payload,
+                actor="operator1",
+                extra_headers={"Content-Type": "application/octet-stream", METADATA_HEADER: encode_metadata({"filename": "derived.cfg"})},
+            )
+            self.assertEqual(status, 202, raw)
+            return json.loads(raw)["job_id"]
+
+        def await_snapshot(job_id, timeout=180.0):
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                if self.engine_errors:
+                    self.fail("simulated worker engine errors:\n" + "\n".join(self.engine_errors))
+                job = self.download_service.jobs.get(job_id)
+                record = self.versions.get_submission(job_id)
+                if (
+                    job is not None
+                    and JobStatus.normalize(job.status) == JobStatus.SUCCEEDED
+                    and record is not None and not record.is_pending
+                    and isinstance(record.snapshot_id, str) and len(record.snapshot_id) == 64
+                ):
+                    return record.snapshot_id
+                if job is not None and JobStatus.normalize(job.status) == JobStatus.FAILED:
+                    self.fail(
+                        "manual write job failed: "
+                        + json.dumps(job.result_summary or {})
+                        + f" log_lines={list(job.log_lines or [])}"
+                    )
+                time.sleep(0.1)
+            self.fail(f"manual write job {job_id} never confirmed")
+
+        job_id_a = upload(payloads[0])
+        job_id_b = upload(payloads[1])
+        snapshot_a = await_snapshot(job_id_a)
+        snapshot_b = await_snapshot(job_id_b)
+        self.assertNotEqual(snapshot_a, snapshot_b)
+
+        # Exactly one managed repository under the namespace, and Restic sees
+        # a correct-password config there.
+        namespace = Path(self.derived_base) / "manual-targets"
+        self.assertEqual([entry.name for entry in namespace.iterdir()], [derived_target.id])
+        self.assertEqual(self.derived_restic("cat", "config").returncode, 0)
+        snapshots = json.loads(self.derived_restic("snapshots", "--json").stdout)
+        self.assertCountEqual((snapshot["id"] for snapshot in snapshots), (snapshot_a, snapshot_b))
+        for snapshot_id, payload in ((snapshot_a, payloads[0]), (snapshot_b, payloads[1])):
+            dumped = subprocess.run(
+                ["restic", "dump", snapshot_id, "/manual-export"],
+                env=self.derived_restic_environment(), capture_output=True, timeout=120,
+            )
+            self.assertEqual(dumped.returncode, 0, dumped.stderr)
+            self.assertEqual(dumped.stdout, payload)
+
+        # The authorized download serves each version's exact original bytes
+        # through the real dump lane and the real worker.
+        raw, _ = self.download_assert(200, derived_target, job_id_a)
+        self.assertEqual(raw, payloads[0])
+        raw, _ = self.download_assert(200, derived_target, job_id_b)
+        self.assertEqual(raw, payloads[1])
 
     def test_retention_only_applies_when_explicitly_dispatched(self):
         payloads = [f"retention-check-{index}".encode("utf-8") for index in range(3)]

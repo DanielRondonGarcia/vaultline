@@ -18,6 +18,7 @@ import email
 import io
 import json
 import unittest
+from unittest.mock import patch
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -45,7 +46,10 @@ from src.control_plane.application.services.manual_backup_staging import (
 from src.control_plane.application.services.manual_backup_targets import (
     ManualBackupTargetService,
 )
+from src.control_plane.application.services import manual_backup_transfer_runtime as transfer_runtime
 from src.control_plane.application.services.manual_backup_transfer_runtime import (
+    MANUAL_BACKUP_INIT_REPOSITORY_ENVIRONMENT_KEY,
+    MANUAL_BACKUP_INIT_REPOSITORY_ENVIRONMENT_VALUE,
     build_manual_backup_transfer_runtime,
     resolve_manual_backup_repository_identity,
 )
@@ -547,6 +551,83 @@ class ManualDerivedEnvironmentTests(unittest.TestCase):
             replace(fixture.cp.settings_repository.get(), restic_password_secret_id=other_password.id)
         )
         self.assertNotEqual(fixture.fingerprint(fixture.target), changed_base)
+
+    def test_write_responder_environment_adds_the_strict_init_marker_only_for_derived(self):
+        """T2: the manager-init marker travels only in the write/export
+        responder environment, only for a Vaultline-derived repository, and
+        the shared (dump/retention) resolver never gains it."""
+        derived_fixture = ManualBackupFixture(derived=True)
+        runtime = build_manual_backup_transfer_runtime(
+            derived_fixture.cp, targets=derived_fixture.target_service,
+            versions=derived_fixture.versions, clock=derived_fixture.clock,
+        )
+        job_id = runtime.submissions.submit(
+            "admin", ROLE_ADMIN, derived_fixture.target.id, CONTENTS, filename="edge.cfg"
+        )
+        resolved = runtime.resolve_worker_environment(job_id)
+
+        self.assertEqual(
+            resolved[MANUAL_BACKUP_INIT_REPOSITORY_ENVIRONMENT_KEY],
+            MANUAL_BACKUP_INIT_REPOSITORY_ENVIRONMENT_VALUE,
+        )
+        self.assertEqual(MANUAL_BACKUP_INIT_REPOSITORY_ENVIRONMENT_VALUE, "1")
+        self.assertEqual(
+            resolved["RESTIC_REPOSITORY"], derived_fixture.derived_repository()
+        )
+        # The shared per-lease resolver keeps the exact three trusted keys.
+        shared = resolve_manual_backup_worker_environment(
+            derived_fixture.cp, derived_fixture.target_service, derived_fixture.target
+        )
+        self.assertEqual(
+            set(shared), {"RESTIC_REPOSITORY", "RESTIC_PASSWORD", "RCLONE_CONF_CONTENT"}
+        )
+
+        explicit_fixture = ManualBackupFixture(with_rclone_conf=True)
+        runtime = build_manual_backup_transfer_runtime(
+            explicit_fixture.cp, targets=explicit_fixture.target_service,
+            versions=explicit_fixture.versions, clock=explicit_fixture.clock,
+        )
+        job_id = runtime.submissions.submit(
+            "admin", ROLE_ADMIN, explicit_fixture.target.id, CONTENTS, filename="edge.cfg"
+        )
+        resolved = runtime.resolve_worker_environment(job_id)
+        self.assertNotIn(MANUAL_BACKUP_INIT_REPOSITORY_ENVIRONMENT_KEY, resolved)
+        self.assertEqual(
+            set(resolved), {"RESTIC_REPOSITORY", "RESTIC_PASSWORD", "RCLONE_CONF_CONTENT"}
+        )
+
+    def test_resolution_fails_closed_when_the_storage_changes_during_credential_resolution(self):
+        """The last access check runs after the slow credential derivation: a
+        storage change between staging and resolution serves nothing."""
+        fixture = ManualBackupFixture(derived=True)
+        runtime = build_manual_backup_transfer_runtime(
+            fixture.cp, targets=fixture.target_service, versions=fixture.versions, clock=fixture.clock,
+        )
+        job_id = runtime.submissions.submit(
+            "admin", ROLE_ADMIN, fixture.target.id, CONTENTS, filename="edge.cfg"
+        )
+        original = transfer_runtime.resolve_manual_backup_worker_environment
+
+        def mutating_derivation(control_plane_service, targets, target):
+            moved = replace(fixture.cp.settings_repository.get(), restic_repository_base="/vaultline/moved-after-staging")
+            fixture.cp.settings_repository.save(moved)
+            return original(control_plane_service, targets, target)
+
+        with patch.object(
+            transfer_runtime, "resolve_manual_backup_worker_environment", mutating_derivation
+        ):
+            self.assertIsNone(runtime.resolve_worker_environment(job_id))
+        # Nothing was consumed: the staged submission stays pending.
+        self.assertTrue(fixture.versions.get_submission(job_id).is_pending)
+
+    def test_the_init_marker_matches_the_worker_transport_contract(self):
+        from src.worker_agent.infrastructure.api_client.control_plane_client import (
+            MANUAL_BACKUP_INIT_REPOSITORY_ENVIRONMENT_KEY as WORKER_KEY,
+            MANUAL_BACKUP_INIT_REPOSITORY_ENVIRONMENT_VALUE as WORKER_VALUE,
+        )
+
+        self.assertEqual(WORKER_KEY, MANUAL_BACKUP_INIT_REPOSITORY_ENVIRONMENT_KEY)
+        self.assertEqual(WORKER_VALUE, MANUAL_BACKUP_INIT_REPOSITORY_ENVIRONMENT_VALUE)
 
     def test_derived_submission_and_confirmation_publish_exactly_once(self):
         fixture = ManualBackupFixture(derived=True)

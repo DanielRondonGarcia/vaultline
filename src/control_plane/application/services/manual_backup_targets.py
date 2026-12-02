@@ -69,6 +69,10 @@ from src.control_plane.application.ports.ports import (
 )
 from src.control_plane.auth import ROLE_ADMIN, ROLE_OPERATOR, ROLE_ORDER, ROLE_VIEWER
 from src.control_plane.domain.manual_backup_targets import ManualBackupTargetRecord
+from src.manual_backup_limits import (
+    MANUAL_BACKUP_DERIVED_NAMESPACE,
+    is_vaultline_derived_manual_repository,
+)
 
 RESTIC_REPOSITORY_ENVIRONMENT_KEY = "RESTIC_REPOSITORY"
 RESTIC_PASSWORD_SECRET_REF = "RESTIC_PASSWORD"
@@ -94,8 +98,12 @@ RESERVED_CREDENTIAL_KEYS = frozenset(
 UNSPECIFIED = object()
 
 #: Derived repositories are namespaced under this immutable, id-scoped folder:
-#: ``rclone:<profile remote>:<Settings base>/manual-targets/<target id>``.
-DERIVED_TARGETS_NAMESPACE = "manual-targets"
+#: ``rclone:<profile remote>:<Settings base>/manual-targets/<target id>``. The
+#: exact accepted shape — and every constraint the worker's managed-init guard
+#: enforces (alias, traversal, control characters, case, generated UUID) — is
+#: the shared predicate in ``src/manual_backup_limits``, so a target can never
+#: be created with a repository whose writes would refuse the opt-in.
+DERIVED_TARGETS_NAMESPACE = MANUAL_BACKUP_DERIVED_NAMESPACE
 #: A well-formed rclone base in Settings: ``rclone:<remote>:<path>``. Only the
 #: scheme is case-insensitive; the Settings remote is never used for derived
 #: repositories (the selected profile's own remote alias wins) and the path
@@ -653,9 +661,17 @@ class ManualBackupTargetService:
             return None
         base_prefix = base_path.rstrip("/")
         suffix = f"{DERIVED_TARGETS_NAMESPACE}/{target_id}"
-        if base_prefix:
-            return f"rclone:{alias}:{base_prefix}/{suffix}"
-        return f"rclone:{alias}:{suffix}"
+        repository = (
+            f"rclone:{alias}:{base_prefix}/{suffix}"
+            if base_prefix
+            else f"rclone:{alias}:{suffix}"
+        )
+        # T2: the composed value must be the exact shared managed shape — an
+        # alias or Settings base the worker guard cannot accept is a safe
+        # create-time rejection instead of a create-success/write-fail.
+        if not is_vaultline_derived_manual_repository(repository):
+            return None
+        return repository
 
     @staticmethod
     def _is_safe_repository_subpath(path: str) -> bool:

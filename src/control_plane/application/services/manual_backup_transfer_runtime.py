@@ -19,6 +19,7 @@ Boundary of this unit:
 """
 
 import hashlib
+import hmac
 import json
 import logging
 import threading
@@ -48,6 +49,15 @@ MAX_INFLIGHT_MANUAL_UPLOADS = 4
 #: Idle purge cadence: expired staged data is erased periodically, whether or
 #: not any request ever arrives.
 MANUAL_PURGE_INTERVAL_SECONDS = 60
+
+#: T2: the strict managed-initialization marker joins the transient per-lease
+#: export environment ONLY here — in the write/export responder — and ONLY
+#: for a Vaultline-derived repository (``manual-targets/<generated-UUID>``).
+#: Explicit repositories never carry it, and the shared dump/retention
+#: environment resolution never adds it. The value is permanently fixed; the
+#: worker's environment decoder validates exactly this value.
+MANUAL_BACKUP_INIT_REPOSITORY_ENVIRONMENT_KEY = "MANUAL_BACKUP_INIT_REPOSITORY"
+MANUAL_BACKUP_INIT_REPOSITORY_ENVIRONMENT_VALUE = "1"
 
 logger = logging.getLogger(__name__)
 
@@ -111,6 +121,70 @@ def _eligible_worker_validator(control_plane_service):
     return eligible
 
 
+def resolve_manual_write_worker_environment(control_plane_service, targets, versions, job_id):
+    """Trusted write/export responder environment for one live lease (T2).
+
+    Resolves the shared three-key per-lease environment through the trusted
+    confirmation resolver (already bound to the validated stage/job/target/
+    profile and the exact canonical repository), then additionally:
+
+    - adds the strict ``MANUAL_BACKUP_INIT_REPOSITORY`` marker (value ``"1"``)
+      only for a Vaultline-derived repository, bound to the exact canonical
+      repository the target service just revalidated for this lease — never
+      for an explicitly declared repository;
+    - rechecks access AFTER the slow credential derivation: the current
+      validated repository fingerprint must equal the staged submission's
+      exact fingerprint and the submission must still be pending — a changed
+      storage configuration during resolution serves nothing.
+
+    Fails closed (``None``) on every drift, missing collaborator or
+    resolution failure; a resolved value is never logged or persisted.
+    """
+    try:
+        submission = versions.get_submission(job_id)
+        if submission is None or not submission.is_pending:
+            return None
+        target = targets.manual_targets.get(submission.target_id)
+        if target is None or not target.enabled:
+            return None
+        resolved = resolve_manual_backup_worker_environment(
+            control_plane_service, targets, target
+        )
+        if not isinstance(resolved, dict) or not resolved.get("RESTIC_REPOSITORY"):
+            return None
+        # Bind the marker to the exact canonical repository revalidated for
+        # this target right now: any drift against the resolved environment
+        # serves nothing.
+        identity = targets.resolve_storage_identity(target.id)
+        if not isinstance(identity, ManualBackupStorageIdentity):
+            return None
+        if identity.repository != resolved["RESTIC_REPOSITORY"]:
+            return None
+        if identity.derived:
+            resolved[MANUAL_BACKUP_INIT_REPOSITORY_ENVIRONMENT_KEY] = (
+                MANUAL_BACKUP_INIT_REPOSITORY_ENVIRONMENT_VALUE
+            )
+        # Last access check after the slow credential derivation: the staged
+        # submission's validated fingerprint must still match the current
+        # validated storage identity (it covers the profile binding, the
+        # canonical repository, the effective password reference, the file
+        # references and the derived flag).
+        current_fingerprint = resolve_manual_backup_repository_identity(targets, target)
+        latest = versions.get_submission(job_id)
+        if (
+            current_fingerprint is None
+            or latest is None
+            or not latest.is_pending
+            or not isinstance(latest.repository_fingerprint, str)
+            or not latest.repository_fingerprint
+            or not hmac.compare_digest(current_fingerprint, latest.repository_fingerprint)
+        ):
+            return None
+        return resolved
+    except Exception:
+        return None
+
+
 class ManualBackupTransferRuntime:
     """Upload slots plus the request-independent idle purge lane."""
 
@@ -137,11 +211,14 @@ class ManualBackupTransferRuntime:
     def resolve_worker_environment(self, job_id: str) -> Optional[Dict[str, str]]:
         """Trusted accessor for the signed worker export route: resolve the
         transient per-lease worker environment through T7 revalidation for a
-        still-pending submission. ``None`` (unknown job, missing or already
-        confirmed submission, missing or disabled target, unresolvable or
-        changed storage) fails closed; a resolved value is returned only to
-        the transport that will encode it for this exact lease and never
-        logged, rested or attached to any durable state."""
+        still-pending submission, with the T2 strict managed-init marker for
+        derived repositories and a post-derivation fingerprint recheck
+        (:meth:`resolve_manual_write_worker_environment`). ``None`` (unknown
+        job, missing or already confirmed submission, missing or disabled
+        target, unresolvable, drifted or changed storage) fails closed; a
+        resolved value is returned only to the transport that will encode it
+        for this exact lease and never logged, rested or attached to any
+        durable state."""
         resolver = self.environment_resolver
         if not callable(resolver):
             return None
@@ -234,13 +311,9 @@ def build_manual_backup_transfer_runtime(
     )
 
     def environment_resolver(job_id: str) -> Optional[Dict[str, str]]:
-        submission = versions.get_submission(job_id)
-        if submission is None or not submission.is_pending:
-            return None
-        target = targets.manual_targets.get(submission.target_id)
-        if target is None or not target.enabled:
-            return None
-        return resolve_manual_backup_worker_environment(control_plane_service, targets, target)
+        return resolve_manual_write_worker_environment(
+            control_plane_service, targets, versions, job_id
+        )
 
     runtime = ManualBackupTransferRuntime(
         submission_service,

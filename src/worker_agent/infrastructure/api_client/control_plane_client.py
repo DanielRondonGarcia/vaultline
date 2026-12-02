@@ -25,6 +25,15 @@ MANUAL_BACKUP_ENVIRONMENT_HEADER_BOUND_BYTES = 8 * 1024
 _MANUAL_BACKUP_ENVIRONMENT_KEYS = frozenset(
     {"RESTIC_REPOSITORY", "RESTIC_PASSWORD", "RCLONE_CONF_CONTENT"}
 )
+#: T2: the strict managed-initialization marker is an OPTIONAL, additional
+#: environment key carried ONLY by the write/export responder for a
+#: Vaultline-derived repository. Its value is permanently fixed; any other
+#: value makes the whole header invalid.
+MANUAL_BACKUP_INIT_REPOSITORY_ENVIRONMENT_KEY = "MANUAL_BACKUP_INIT_REPOSITORY"
+MANUAL_BACKUP_INIT_REPOSITORY_ENVIRONMENT_VALUE = "1"
+_ALL_MANUAL_BACKUP_ENVIRONMENT_KEYS = frozenset(
+    _MANUAL_BACKUP_ENVIRONMENT_KEYS | {MANUAL_BACKUP_INIT_REPOSITORY_ENVIRONMENT_KEY}
+)
 _MANUAL_EXPORT_ENVIRONMENT_INVALID = "the manual backup environment header is missing or invalid"
 _URLSAFE_BASE64 = bytes.maketrans(b"-_", b"+/")
 
@@ -49,9 +58,11 @@ def _decode_manual_environment_header(raw_value: Any) -> Dict[str, str]:
     bound whose keys are exactly ``RESTIC_REPOSITORY`` and
     ``RESTIC_PASSWORD`` (both non-empty strings; ``RESTIC_REPOSITORY`` must
     be an explicit ``rclone:`` repository) plus, optionally, one non-empty
-    string ``RCLONE_CONF_CONTENT``. Anything else — missing, oversized,
-    non-canonical, duplicate keys, any extra or unknown key, wrong types or
-    empty values — raises the static, content-free
+    string ``RCLONE_CONF_CONTENT`` and, optionally, the strict
+    ``MANUAL_BACKUP_INIT_REPOSITORY`` marker whose only valid value is the
+    fixed ``"1"``. Anything else — missing, oversized, non-canonical,
+    duplicate keys, any extra or unknown key, wrong types, empty values or a
+    non-fixed marker value — raises the static, content-free
     :class:`ManualExportEnvironmentError`.
     """
     invalid = ManualExportEnvironmentError(_MANUAL_EXPORT_ENVIRONMENT_INVALID)
@@ -70,7 +81,7 @@ def _decode_manual_environment_header(raw_value: Any) -> Dict[str, str]:
         parsed = json.loads(decoded.decode("utf-8"), object_pairs_hook=_reject_duplicate_keys)
     except (UnicodeError, ValueError, TypeError):
         raise invalid from None
-    if not isinstance(parsed, dict) or set(parsed) - _MANUAL_BACKUP_ENVIRONMENT_KEYS:
+    if not isinstance(parsed, dict) or set(parsed) - _ALL_MANUAL_BACKUP_ENVIRONMENT_KEYS:
         raise invalid
     if "RESTIC_REPOSITORY" not in parsed or "RESTIC_PASSWORD" not in parsed:
         raise invalid
@@ -78,6 +89,12 @@ def _decode_manual_environment_header(raw_value: Any) -> Dict[str, str]:
         if not isinstance(value, str) or not value:
             raise invalid
     if not parsed["RESTIC_REPOSITORY"].startswith("rclone:"):
+        raise invalid
+    marker = parsed.get(MANUAL_BACKUP_INIT_REPOSITORY_ENVIRONMENT_KEY)
+    if (
+        marker is not None
+        and (not isinstance(marker, str) or marker != MANUAL_BACKUP_INIT_REPOSITORY_ENVIRONMENT_VALUE)
+    ):
         raise invalid
     return parsed
 

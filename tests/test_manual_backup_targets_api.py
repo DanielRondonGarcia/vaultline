@@ -140,7 +140,11 @@ class ManualBackupTargetsRouteTestCase(unittest.TestCase):
         )
         policy = service.create_retention_policy(name="policy-1", keep_daily=7)
         self.profile_id, self.policy_id = profile.id, policy.id
+        self.password_secret_id = secret.id
         self._profile_seq = 0
+        # The build_application-assembled target service keeps the real injected
+        # resolvers so the real wiring can be exercised explicitly.
+        self.built_target_service = self.application.manual_backup_target_service
         self.service = ManualBackupTargetService(
             manual_targets=InMemoryManualBackupTargetRepository(),
             workers=service.worker_repository,
@@ -672,6 +676,82 @@ class ManualBackupTargetsRouteTestCase(unittest.TestCase):
         self.assertEqual(self.service.manual_targets.get(target.id), before)
 
     # --- closed routes, scoped version routes and isolation ------------------
+
+    def test_derived_profile_target_resolves_through_the_real_build_wiring(self):
+        """S1: an rclone profile in this picker list is accepted, with the
+        repository derived through the real build_application-wired resolvers.
+        Nothing new is exposed over HTTP: the response stays metadata-only and
+        the exact repository is only observable through the trusted service
+        accessor."""
+        self.application.manual_backup_target_service = self.built_target_service
+        self.addCleanup(setattr, self.application, "manual_backup_target_service", self.service)
+        cp = self.application.control_plane_service
+        conf_secret = cp.secret_repository.save(
+            SecretRecord(
+                name="profile-rclone-conf",
+                scope="storage_profiles",
+                secret_type="file",
+                ciphertext=cp.secret_codec.encrypt("[TeamRemote]\ntype = local\n"),
+            )
+        )
+        derived_profile = cp.create_storage_profile(
+            name="derived-profile",
+            backend_type="rclone",
+            environment={},
+            secret_refs={},
+            file_secret_refs={"/run/secrets/rclone.conf": conf_secret.id},
+        )
+        cp.update_settings(
+            restic_repository_base="/vaultline/manual-testing",
+            restic_password_secret_id=self.password_secret_id,
+        )
+        status, payload, _ = self.request(
+            "POST",
+            "/api/v1/manual-backup-targets",
+            self.create_body(storage_profile_id=derived_profile.id),
+        )
+        self.assertEqual(status, 201)
+        target_id = payload["id"]
+        identity = self.application.manual_backup_target_service.resolve_storage_identity(target_id)
+        self.assertTrue(identity.derived)
+        self.assertEqual(
+            identity.repository,
+            f"rclone:TeamRemote:/vaultline/manual-testing/manual-targets/{target_id}",
+        )
+        self.assertEqual(identity.password_ref, self.password_secret_id)
+        # Metadata only: no repository, base path or secret reference echoes back.
+        self.assertNotIn("TeamRemote", json.dumps(payload))
+        self.assertNotIn("manual-testing", json.dumps(payload))
+        # A second target from a different derived profile gets a distinct id-scoped path.
+        second_conf = cp.secret_repository.save(
+            SecretRecord(
+                name="profile-rclone-conf-b",
+                scope="storage_profiles",
+                secret_type="file",
+                ciphertext=cp.secret_codec.encrypt("[OtherRemote]\ntype = local\n"),
+            )
+        )
+        second_profile = cp.create_storage_profile(
+            name="derived-profile-b",
+            backend_type="rclone",
+            environment={},
+            secret_refs={},
+            file_secret_refs={"/run/secrets/rclone.conf": second_conf.id},
+        )
+        status, second_payload, _ = self.request(
+            "POST",
+            "/api/v1/manual-backup-targets",
+            self.create_body(name="second", storage_profile_id=second_profile.id),
+        )
+        self.assertEqual(status, 201)
+        second_identity = self.application.manual_backup_target_service.resolve_storage_identity(
+            second_payload["id"]
+        )
+        self.assertEqual(
+            second_identity.repository,
+            f"rclone:OtherRemote:/vaultline/manual-testing/manual-targets/{second_payload['id']}",
+        )
+        self.assertNotEqual(identity.repository, second_identity.repository)
 
     def test_upload_routes_stay_closed_and_version_history_routes_answer_scoped_404(self):
         """Updated T5 pins (S3): the version history and download routes exist.

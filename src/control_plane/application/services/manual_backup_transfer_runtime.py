@@ -37,7 +37,7 @@ from src.control_plane.application.services.manual_backup_submissions import (
     ManualBackupSubmissionService,
 )
 from src.control_plane.application.services.manual_backup_targets import (
-    RESTIC_PASSWORD_SECRET_REF,
+    ManualBackupStorageIdentity,
 )
 
 #: At most this many manual export uploads may be in flight (body read up to
@@ -57,36 +57,46 @@ def resolve_manual_backup_repository_identity(target_service, target) -> Optiona
 
     Fails closed (``None``) for any stale, conflicting or unvalidatable
     configuration. The identity covers the explicit profile binding, the
-    directly declared repository value, the RESTIC_PASSWORD secret reference
-    and the current file secret reference identities; only identifiers are
-    hashed — never secret content, never its decrypted return value. File
-    reference paths are administrative aliases: only their normalized
-    ``basename`` participates, so an equivalent path does not invalidate a
-    live lease while a different configuration does.
+    canonical repository value (explicit declaration or — since S1 — the
+    derived ``manual-targets/<id>`` composition revalidated through the T7
+    service), the *effective* RESTIC_PASSWORD secret reference (the profile's
+    own reference, or the Settings default for derived-only fallback) and the
+    current file secret reference identities; only identifiers are hashed —
+    never secret content, never its decrypted return value. File reference
+    paths are administrative aliases: only their normalized ``basename``
+    participates, so an equivalent path does not invalidate a live lease while
+    a different configuration does. Explicitly declared repositories keep
+    their exact earlier fingerprint representation unchanged.
     """
     try:
-        repository = target_service.revalidate_target_storage(target.id)
+        identity = target_service.resolve_storage_identity(target.id)
+        if (
+            not isinstance(identity, ManualBackupStorageIdentity)
+            or not isinstance(identity.repository, str)
+            or not identity.repository
+            or not isinstance(identity.password_ref, str)
+            or not identity.password_ref
+        ):
+            return None
         profile = target_service.storage_profiles.get(target.storage_profile_id)
-        if profile is None or not isinstance(repository, str) or not repository:
+        if profile is None:
             return None
-        secret_refs = profile.secret_refs if isinstance(profile.secret_refs, dict) else {}
         file_secret_refs = profile.file_secret_refs if isinstance(profile.file_secret_refs, dict) else {}
-        password_ref = secret_refs.get(RESTIC_PASSWORD_SECRET_REF)
-        if not isinstance(password_ref, str) or not password_ref.strip():
-            return None
         files = sorted(
             f"{str(path).strip().rstrip('/').rpartition('/')[2].casefold()}={file_ref.strip()}"
             for path, file_ref in file_secret_refs.items()
             if isinstance(file_ref, str) and file_ref.strip()
         )
-        identity = {
+        identity_fields = {
             "profile": target.storage_profile_id,
-            "repository": repository,
-            "password_ref": password_ref.strip(),
+            "repository": identity.repository,
+            "password_ref": identity.password_ref,
             "file_refs": files,
         }
+        if identity.derived:
+            identity_fields["derived"] = True
         return hashlib.sha256(
-            json.dumps(identity, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            json.dumps(identity_fields, sort_keys=True, separators=(",", ":")).encode("utf-8")
         ).hexdigest()
     except Exception:
         return None

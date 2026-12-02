@@ -92,6 +92,8 @@ OTHER_SNAPSHOT_ID = "b" * 64
 PASSWORD = "manual-password-1"
 REPOSITORY = "rclone:manual-remote:manual-repo"
 CONF_CONTENT = "[remote]\ntype = local\n"
+DERIVED_REMOTE_ALIAS = "remote"
+DERIVED_SETTINGS_BASE = "/vaultline/manual-testing"
 CONTENTS = b"export-data-\x00\x80\xff\r\n"
 NOW = datetime(2025, 3, 1, 12, 30, 0, tzinfo=timezone.utc)
 CONFIRMED_AT = datetime(2025, 3, 1, 13, 45, 0, tzinfo=timezone.utc)
@@ -136,7 +138,7 @@ class ConflictingConfirmVersions(InMemoryManualBackupVersionRepository):
 class ManualBackupFixture:
     """Real in-memory Control Plane collaborators for the confirmation flow."""
 
-    def __init__(self, confirmed_at=CONFIRMED_AT, with_rclone_conf=True):
+    def __init__(self, confirmed_at=CONFIRMED_AT, with_rclone_conf=True, derived=False):
         self.cp = ControlPlaneService(
             worker_repository=InMemoryWorkerRepository(),
             inventory_repository=InMemoryInventoryRepository(),
@@ -156,18 +158,43 @@ class ManualBackupFixture:
             SecretRecord(name="manual-restic-password", scope="storage_profiles", secret_type="generic",
                          ciphertext=self.cp.secret_codec.encrypt(PASSWORD))
         )
-        self.profile = self.cp.create_storage_profile(
-            name="manual-profile",
-            backend_type="rclone",
-            environment={"RESTIC_REPOSITORY": REPOSITORY},
-            secret_refs={"RESTIC_PASSWORD": self.password_secret.id},
-        )
-        if with_rclone_conf:
-            self.conf_secret = self.cp.secret_repository.save(
-                SecretRecord(name="rclone-conf", scope="global_settings", secret_type="generic",
+        if derived:
+            # S1: an rclone storage profile without any direct RESTIC_REPOSITORY
+            # declaration: the repository is derived from the profile's own
+            # rclone.conf remote alias, the Settings base path and the target id.
+            profile_conf_secret = self.cp.secret_repository.save(
+                SecretRecord(name="profile-rclone-conf", scope="storage_profiles", secret_type="file",
                              ciphertext=self.cp.secret_codec.encrypt(CONF_CONTENT))
             )
-            self.cp.settings_repository.save(SettingsRecord(rclone_conf_secret_id=self.conf_secret.id))
+            self.profile = self.cp.create_storage_profile(
+                name="manual-profile",
+                backend_type="rclone",
+                environment={},
+                secret_refs={},
+                file_secret_refs={"/run/secrets/rclone.conf": profile_conf_secret.id},
+            )
+            # Settings supply the repository base and the default password
+            # reference (profile precedence leaves the profile ref absent here).
+            self.cp.settings_repository.save(
+                SettingsRecord(
+                    restic_repository_base="/vaultline/manual-testing",
+                    restic_password_secret_id=self.password_secret.id,
+                )
+            )
+        else:
+            self.profile = self.cp.create_storage_profile(
+                name="manual-profile",
+                backend_type="rclone",
+                environment={"RESTIC_REPOSITORY": REPOSITORY},
+                secret_refs={"RESTIC_PASSWORD": self.password_secret.id},
+            )
+            if with_rclone_conf:
+                self.conf_secret = self.cp.secret_repository.save(
+                    SecretRecord(name="rclone-conf", scope="global_settings", secret_type="generic",
+                                 ciphertext=self.cp.secret_codec.encrypt(CONF_CONTENT))
+                )
+                self.cp.settings_repository.save(SettingsRecord(rclone_conf_secret_id=self.conf_secret.id))
+        self.settings_base = DERIVED_SETTINGS_BASE
         self.target_service = ManualBackupTargetService(
             manual_targets=InMemoryManualBackupTargetRepository(),
             workers=self.cp.worker_repository,
@@ -175,6 +202,9 @@ class ManualBackupFixture:
             retention_policies=self.cp.retention_policy_repository,
             secrets=self.cp.secret_repository,
             legacy_targets=self.cp.target_repository,
+            profile_rclone_remote_resolver=self._profile_remote_alias,
+            settings_provider=self.cp.get_settings,
+            legacy_effective_repository_resolver=self._legacy_effective_repository,
         )
         self.target = self.target_service.create_target(
             "admin", ROLE_ADMIN, name="edge", worker_id=WORKER_ID, storage_profile_id=self.profile.id
@@ -203,6 +233,21 @@ class ManualBackupFixture:
                 submitted_at=NOW,
             )
         )
+
+    def derived_repository(self, target=None):
+        """The exact derived repository for this fixture's derived target."""
+        target = target or self.target
+        return f"rclone:{DERIVED_REMOTE_ALIAS}:{self.settings_base}/manual-targets/{target.id}"
+
+    def _profile_remote_alias(self, profile):
+        """The shared Control Plane resolution, reduced to the alias only."""
+        resolved = self.cp._profile_rclone_remote(profile)
+        return resolved["remote_name"] if resolved else None
+
+    def _legacy_effective_repository(self, legacy_target):
+        """The shared Control Plane resolution over a legacy target record."""
+        repository, _ = self.cp._resolve_effective_repository(legacy_target)
+        return repository if isinstance(repository, str) and repository.strip() else None
 
     def create_manual_job(self, job_id=JOB_ID, status=JobStatus.IN_PROGRESS, **overrides):
         fields = dict(
@@ -454,6 +499,84 @@ class ManualWorkerEnvironmentTests(unittest.TestCase):
         fixture.cp.secret_codec = object()  # broken codec: no credential material can be resolved
         resolved = resolve_manual_backup_worker_environment(fixture.cp, fixture.target_service, fixture.target)
         self.assertIsNone(resolved)
+
+
+class ManualDerivedEnvironmentTests(unittest.TestCase):
+    """Derived repositories flow through the same trusted worker environment."""
+
+    def test_worker_environment_uses_revalidated_repo_profile_conf_and_settings_password(self):
+        fixture = ManualBackupFixture(derived=True)
+        resolved = resolve_manual_backup_worker_environment(
+            fixture.cp, fixture.target_service, fixture.target
+        )
+        self.assertEqual(resolved.get("RESTIC_REPOSITORY"), fixture.derived_repository())
+        self.assertEqual(resolved.get("RESTIC_PASSWORD"), PASSWORD)
+        # The profile's own rclone.conf content, never the global settings one.
+        self.assertEqual(resolved.get("RCLONE_CONF_CONTENT"), CONF_CONTENT)
+        self.assertEqual(set(resolved), {"RESTIC_REPOSITORY", "RESTIC_PASSWORD", "RCLONE_CONF_CONTENT"})
+        # The repository never carries the durable job state.
+        blob = "".join(
+            str(value)
+            for record in fixture.cp.job_repository.list()
+            for value in (record.payload, record.result_summary, record.log_lines)
+        )
+        self.assertNotIn(fixture.derived_repository(), blob)
+
+    def test_derived_fingerprint_uses_the_effective_ref_and_canonical_repository(self):
+        fixture = ManualBackupFixture(derived=True)
+        first = fixture.fingerprint(fixture.target)
+        self.assertEqual(first, fixture.fingerprint(fixture.target))
+        # An identical revalidation keeps the fingerprint stable.
+        self.assertEqual(
+            first,
+            resolve_manual_backup_repository_identity(fixture.target_service, fixture.target),
+        )
+        # A Settings base change moves the canonical repository identity.
+        settings = fixture.cp.settings_repository.get()
+        fixture.cp.settings_repository.save(
+            replace(settings, restic_repository_base="/vaultline/moved-base")
+        )
+        changed_base = fixture.fingerprint(fixture.target)
+        self.assertNotEqual(changed_base, first)
+        # A changed effective (default) password reference also changes it.
+        other_password = fixture.cp.secret_repository.save(
+            SecretRecord(name="other-password", scope="storage_profiles", secret_type="generic",
+                         ciphertext=fixture.cp.secret_codec.encrypt("another-not-a-secret"))
+        )
+        fixture.cp.settings_repository.save(
+            replace(fixture.cp.settings_repository.get(), restic_password_secret_id=other_password.id)
+        )
+        self.assertNotEqual(fixture.fingerprint(fixture.target), changed_base)
+
+    def test_derived_submission_and_confirmation_publish_exactly_once(self):
+        fixture = ManualBackupFixture(derived=True)
+        runtime = build_manual_backup_transfer_runtime(
+            fixture.cp, targets=fixture.target_service, versions=fixture.versions, clock=fixture.clock,
+        )
+        content = b"derived-export\x00\xff"
+        job_id = runtime.submissions.submit(
+            "admin", ROLE_ADMIN, fixture.target.id, content, filename="edge.cfg"
+        )
+        job = fixture.cp.job_repository.get(job_id)
+        self.assertEqual(job.payload, {})
+        # The assigned worker claims the payload-free submission, then reports
+        # the succeeded manual write over the existing status flow.
+        claimed = fixture.cp.job_repository.claim_pending_for_worker(
+            WORKER_ID, priority_commands=(MANUAL_BACKUP_WRITE_COMMAND,)
+        )
+        self.assertEqual([item.id for item in claimed], [job_id])
+        fixture.cp.update_job_status(
+            WORKER_ID, job_id, JobStatus.SUCCEEDED,
+            result_summary={"snapshot_id": SNAPSHOT_ID, "state": "succeeded"},
+            log_lines=["manual backup snapshot written"],
+            lease_token=claimed[0].lease_token,
+        )
+        record = fixture.versions.get_submission(job_id)
+        self.assertFalse(record.is_pending)
+        self.assertEqual(record.snapshot_id, SNAPSHOT_ID)
+        blob = json.dumps(record.__dict__, default=str)
+        self.assertNotIn(fixture.derived_repository(), blob)
+        self.assertNotIn(PASSWORD, blob)
 
 
 class SubmissionPayloadPurityTests(unittest.TestCase):

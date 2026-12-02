@@ -13,14 +13,30 @@ Design limits the caller must keep in mind:
   runtime paths are never stored here; submissions are only *authorized* —
   enqueue, dispatch, staged byte transfer and version publication belong to
   other slices (T4).
-- The storage profile must declare its repository explicitly and directly: an
-  exact lowercase ``rclone:`` value without surrounding whitespace, passed
-  through verbatim to the worker runtime adapter (T1). The global settings,
+- The storage profile must declare its rclone repository directly and without
+  surrounding whitespace. Only the scheme is lowercased for the worker; the
+  rest is passed verbatim. The global settings,
   host configuration and heuristic remote-alias resolution are never
   consulted, reserved credential-override keys are rejected case-insensitively
   in both profile maps, and different rclone aliases can never prove actual
   storage separation — only exact, directly observable configuration values
   are compared for reuse.
+- S1: an rclone profile that does not declare ``RESTIC_REPOSITORY`` at all
+  resolves instead through three trusted, injected components only: the
+  Control Plane's own profile-scoped rclone.conf resolution reduced to the
+  validated remote alias alone (never conf content, never the global
+  configuration), the configured Settings base path (a safe POSIX path or a
+  well-formed ``rclone:`` base, case preserved; traversal, other schemes and
+  missing settings are rejected), and the generated immutable target id under
+  the ``manual-targets/<id>`` namespace. The id is generated before create
+  validation and re-used unchanged for updates and revalidations, so the
+  repository is name-independent and never rewritten. Empty or invalid
+  *explicitly supplied* repository values keep their fail-closed rejection
+  with no fallback. The effective RESTIC_PASSWORD reference is the profile's
+  own reference when present, and only for derived repositories falls back to
+  the Settings default reference; existence is checked without ever
+  decrypting or reading secret material. Raw secret, credential, path or
+  alias data never enters error messages.
 - Secrets are referenced by identifier only ``secret_refs['RESTIC_PASSWORD']``
   and existence is checked without ever decrypting or reading secret
   material. Raw secret or credential data never enters error messages.
@@ -36,9 +52,10 @@ Design limits the caller must keep in mind:
 - There is deliberately no delete operation on this boundary.
 """
 
+import re
 import threading
 from dataclasses import dataclass
-from typing import List, Optional, Tuple, Union
+from typing import Any, Callable, List, Optional, Tuple, Union
 
 from src.control_plane.application.ports.manual_backup_targets import (
     ManualBackupTargetRepository,
@@ -55,8 +72,7 @@ from src.control_plane.domain.manual_backup_targets import ManualBackupTargetRec
 
 RESTIC_REPOSITORY_ENVIRONMENT_KEY = "RESTIC_REPOSITORY"
 RESTIC_PASSWORD_SECRET_REF = "RESTIC_PASSWORD"
-#: The exact lowercase prefix the T1 worker runtime adapter expects; the
-#: repository value is passed through verbatim, so nothing else is normalized.
+#: Canonical scheme expected by the worker runtime adapter.
 RCLONE_REPOSITORY_PREFIX = "rclone:"
 RCLONE_CONF_FILENAME = "rclone.conf"
 #: Reserved RESTIC credential override destinations, matched
@@ -76,6 +92,36 @@ RESERVED_CREDENTIAL_KEYS = frozenset(
 
 #: Sentinel for ``update_target`` fields the caller did not pass.
 UNSPECIFIED = object()
+
+#: Derived repositories are namespaced under this immutable, id-scoped folder:
+#: ``rclone:<profile remote>:<Settings base>/manual-targets/<target id>``.
+DERIVED_TARGETS_NAMESPACE = "manual-targets"
+#: A well-formed rclone base in Settings: ``rclone:<remote>:<path>``. Only the
+#: scheme is case-insensitive; the Settings remote is never used for derived
+#: repositories (the selected profile's own remote alias wins) and the path
+#: keeps its exact case.
+RCLONE_BASE_PATTERN = re.compile(r"rclone:(?P<remote>[^:]*):(?P<path>.*)\Z", re.IGNORECASE)
+#: Any other URL scheme in a Settings base is rejected for derived repositories.
+GENERIC_SCHEME_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
+
+
+class ManualBackupStorageIdentity:
+    """Trusted, non-HTTP storage identity of one manual backup target.
+
+    ``repository`` is the exact canonical ``rclone:`` repository the worker
+    runtime uses; ``password_ref`` identifies the effective RESTIC_PASSWORD
+    secret reference (profile reference first, Settings default only for
+    derived repositories); ``derived`` distinguishes Vaultline-managed derived
+    repositories (the T2 initialization gate) from explicitly declared ones.
+    Never serialized in any HTTP response.
+    """
+
+    __slots__ = ("repository", "password_ref", "derived")
+
+    def __init__(self, repository: str, password_ref: str, derived: bool):
+        self.repository = repository
+        self.password_ref = password_ref
+        self.derived = derived
 
 
 class ManualBackupTargetError(Exception):
@@ -122,6 +168,9 @@ class ManualBackupTargetService:
         retention_policies: RetentionPolicyRepository,
         secrets: SecretRepository,
         legacy_targets: TargetRepository,
+        profile_rclone_remote_resolver: Optional[Callable[[Any], Optional[str]]] = None,
+        settings_provider: Optional[Callable[[], Any]] = None,
+        legacy_effective_repository_resolver: Optional[Callable[[Any], Optional[str]]] = None,
     ):
         self.manual_targets = manual_targets
         self.workers = workers
@@ -129,6 +178,18 @@ class ManualBackupTargetService:
         self.retention_policies = retention_policies
         self.secrets = secrets
         self.legacy_targets = legacy_targets
+        #: The Control Plane's own profile-scoped rclone.conf resolution,
+        #: reduced to the validated remote alias only (no conf content, no
+        #: global configuration fallback).
+        self.profile_rclone_remote_resolver = profile_rclone_remote_resolver
+        #: Read-only Settings accessor for the repository base path and the
+        #: default Restic password reference (derived repositories only).
+        self.settings_provider = settings_provider
+        #: The Control Plane's existing legacy-target effective repository
+        #: resolution, used only for deterministic, observable exclusivity
+        #: comparisons; absent collaborators simply cannot observe a legacy
+        #: repository and never invent one.
+        self.legacy_effective_repository_resolver = legacy_effective_repository_resolver
         self._write_lock = threading.Lock()
 
     # ---- admin management (ROLE_ADMIN only) ---------------------------------
@@ -159,8 +220,11 @@ class ManualBackupTargetService:
             )
             self._require_worker(worker_id)
             self._require_policy(retention_policy_id)
-            profile, repository = self._validated_profile(storage_profile_id)
-            self._assert_storage_is_exclusive(profile.id, repository)
+            # The immutable identifier is generated before any storage
+            # validation: derived repositories are namespaced under
+            # manual-targets/<id>, so the id is the exact value every later
+            # update and revalidation composes. A rejected create discards the
+            # unsaved record object entirely — nothing is persisted.
             record = ManualBackupTargetRecord(
                 name=normalized_name,
                 worker_id=worker_id,
@@ -169,6 +233,8 @@ class ManualBackupTargetService:
                 allowed_usernames=usernames,
                 enabled=enabled,
             )
+            identity = self._validated_profile(storage_profile_id, target_id=record.id)
+            self._assert_storage_is_exclusive(storage_profile_id, identity)
             return self.manual_targets.save(record)
 
     def update_target(
@@ -219,13 +285,16 @@ class ManualBackupTargetService:
                 raise ManualBackupTargetConflict("enabled must be a boolean")
             self._require_worker(changes["worker_id"])
             self._require_policy(changes["retention_policy_id"])
-            # Revalidate against the current configuration so a later edit
-            # elsewhere (profile or a legacy target) fails closed.
-            profile, repository = self._validated_profile(existing.storage_profile_id)
-            self._assert_storage_is_exclusive(profile.id, repository, exclude_target_id=existing.id)
+            # The immutable id keeps driving derived repository composition.
             updated = ManualBackupTargetRecord(
                 id=existing.id, storage_profile_id=existing.storage_profile_id, **changes
             )
+            identity = self._validated_profile(existing.storage_profile_id, target_id=updated.id)
+            self._assert_storage_is_exclusive(
+                existing.storage_profile_id, identity, exclude_target_id=updated.id
+            )
+            # Revalidate against the current configuration so a later edit
+            # elsewhere (profile or a legacy target) fails closed.
             return self.manual_targets.save(updated)
 
     # ---- reads ---------------------------------------------------------------
@@ -306,18 +375,28 @@ class ManualBackupTargetService:
         stale or conflicting storage configuration fails closed with
         :class:`ManualBackupTargetUnavailable` without touching stored state.
         """
+        return self.resolve_storage_identity(target_id).repository
+
+    def resolve_storage_identity(self, target_id: str) -> ManualBackupStorageIdentity:
+        """Trusted accessor for the full storage identity (never over HTTP).
+
+        Revalidates exactly like :meth:`revalidate_target_storage` and returns
+        the repository together with the effective RESTIC_PASSWORD secret
+        reference and whether the repository is a managed derived one — the
+        T2 initialization gate. The same conflict/unavailable mapping applies.
+        """
         target_id = self._normalise_identifier(target_id, "target_id")
         target = self.manual_targets.get(target_id)
         if target is None:
             raise ManualBackupTargetConflict("unknown manual backup target")
         try:
-            profile, repository = self._validated_profile(target.storage_profile_id)
+            identity = self._validated_profile(target.storage_profile_id, target_id=target.id)
             self._assert_storage_is_exclusive(
-                profile.id, repository, exclude_target_id=target.id
+                target.storage_profile_id, identity, exclude_target_id=target.id
             )
         except ManualBackupTargetConflict as error:
             raise ManualBackupTargetUnavailable(str(error)) from error
-        return repository
+        return identity
 
     # ---- identity ----------------------------------------------------------------
 
@@ -390,17 +469,31 @@ class ManualBackupTargetService:
         if policy_id is not None and self.retention_policies.get(policy_id) is None:
             raise ManualBackupTargetConflict("the referenced retention policy does not exist")
 
-    def _validated_profile(self, profile_id: str) -> Tuple[object, str]:
-        """Validate the manual target's storage profile; return the repository.
+    @staticmethod
+    def _canonicalize_rclone_scheme(repository: str) -> str:
+        scheme, separator, location = repository.partition(":")
+        if separator and scheme.lower() == "rclone":
+            return RCLONE_REPOSITORY_PREFIX + location
+        return repository
 
-        The repository must be declared directly on the profile as an exact
-        lowercase ``rclone:`` value without surrounding whitespace, and is
-        returned verbatim for the T1 worker runtime adapter. No global or
-        host fallback exists, no secret is decrypted or read, and override
-        shapes are rejected as conflicts: reserved RESTIC credential keys —
-        including file- and command-based password/repository destinations —
-        are rejected case-insensitively in both profile maps, and any file
-        mount other than an rclone configuration is rejected.
+    def _validated_profile(self, profile_id: str, *, target_id: str) -> ManualBackupStorageIdentity:
+        """Validate the manual target's storage profile; return its identity.
+
+        An explicit ``RESTIC_REPOSITORY`` must be declared on the profile
+        without surrounding whitespace and keeps its exact earlier behavior:
+        only the scheme is normalized, the remote and path keep their exact
+        case for the worker runtime, and an empty or invalid explicitly
+        supplied value is rejected with no fallback of any kind. When the key
+        is genuinely absent, the repository is derived from the profile's own
+        verified rclone remote alias (injected Control Plane resolution only),
+        the configured Settings base path and the immutable target id under
+        ``manual-targets/<id>``. No global or host fallback exists, no secret
+        is decrypted or read, and override shapes are rejected as conflicts:
+        reserved RESTIC credential keys — including file- and command-based
+        password/repository destinations — are rejected case-insensitively in
+        both profile maps, and any file mount other than an rclone
+        configuration is rejected. Error messages never carry path, alias,
+        repository or credential values.
         """
         profile = self.storage_profiles.get(profile_id)
         if profile is None:
@@ -427,24 +520,33 @@ class ManualBackupTargetService:
                         "credentials outside RESTIC_REPOSITORY / RESTIC_PASSWORD"
                     )
 
-        repository = environment.get(RESTIC_REPOSITORY_ENVIRONMENT_KEY)
-        if (
-            not isinstance(repository, str)
-            or repository != repository.strip()
-            or not repository.startswith(RCLONE_REPOSITORY_PREFIX)
-            or not repository[len(RCLONE_REPOSITORY_PREFIX) :]
-        ):
-            raise ManualBackupTargetConflict(
-                "the storage profile must declare RESTIC_REPOSITORY as an exact lowercase "
-                "rclone: repository value; no global or host fallback exists"
+        configured_repository = environment.get(RESTIC_REPOSITORY_ENVIRONMENT_KEY)
+        if RESTIC_REPOSITORY_ENVIRONMENT_KEY in environment:
+            repository = (
+                self._canonicalize_rclone_scheme(configured_repository)
+                if isinstance(configured_repository, str)
+                else ""
             )
-        password_ref = secret_refs.get(RESTIC_PASSWORD_SECRET_REF)
-        if not isinstance(password_ref, str) or not password_ref.strip():
-            raise ManualBackupTargetConflict(
-                "the storage profile secret references must include RESTIC_PASSWORD"
-            )
+            derived = False
+            if (
+                repository != repository.strip()
+                or not repository.startswith(RCLONE_REPOSITORY_PREFIX)
+                or not repository[len(RCLONE_REPOSITORY_PREFIX) :]
+            ):
+                raise ManualBackupTargetConflict(
+                    "the storage profile must declare RESTIC_REPOSITORY as an explicit rclone: repository"
+                )
+        else:
+            repository = self._derived_repository(profile, target_id)
+            derived = True
+            if repository is None:
+                raise ManualBackupTargetConflict(
+                    "the storage profile does not provide a usable rclone remote and Settings "
+                    "repository base path for a manual backup target"
+                )
+        password_ref = self._effective_password_ref(secret_refs, derived=derived)
         # Existence only: secret content is never decrypted or read here.
-        if self.secrets.get(password_ref.strip()) is None:
+        if self.secrets.get(password_ref) is None:
             raise ManualBackupTargetConflict("the referenced RESTIC_PASSWORD secret does not exist")
         for container_path in file_secret_refs:
             basename = str(container_path).strip().rstrip("/").rpartition("/")[2].lower()
@@ -452,24 +554,144 @@ class ManualBackupTargetService:
                 raise ManualBackupTargetConflict(
                     "storage profile file secret mounts other than an rclone.conf repository configuration are not allowed"
                 )
-        return profile, repository
+        return ManualBackupStorageIdentity(
+            repository=repository, password_ref=password_ref, derived=derived
+        )
+
+    # ---- derived repository resolution (S1) -------------------------------------
+
+    def _effective_password_ref(self, secret_refs: dict, *, derived: bool) -> str:
+        """The effective RESTIC_PASSWORD reference: profile first, then Settings.
+
+        An explicitly declared repository still requires the profile's own
+        reference exactly as before. Only a derived repository may fall back
+        to the Settings default reference. Existence of the chosen reference
+        is enforced by the caller without decryption.
+        """
+        profile_password_ref = secret_refs.get(RESTIC_PASSWORD_SECRET_REF)
+        if isinstance(profile_password_ref, str) and profile_password_ref.strip():
+            return profile_password_ref.strip()
+        if not derived:
+            raise ManualBackupTargetConflict(
+                "the storage profile secret references must include RESTIC_PASSWORD"
+            )
+        settings_password_ref = self._settings_password_ref()
+        if settings_password_ref is None:
+            raise ManualBackupTargetConflict(
+                "the storage profile and Settings provide no usable RESTIC_PASSWORD secret reference"
+            )
+        return settings_password_ref
+
+    def _settings_password_ref(self) -> Optional[str]:
+        settings = self._safe_settings()
+        if settings is None:
+            return None
+        value = getattr(settings, "restic_password_secret_id", None)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+        return None
+
+    def _safe_settings(self):
+        """Read-only Settings access; any failure is the same safe absence."""
+        if not callable(self.settings_provider):
+            return None
+        try:
+            return self.settings_provider() or None
+        except Exception:
+            return None
+
+    def _profile_remote_alias(self, profile) -> Optional[str]:
+        """The profile's own verified rclone remote alias, injected only.
+
+        The resolver is the Control Plane's profile-scoped rclone.conf
+        resolution reduced to the alias; conf content is never returned to
+        this service and the global rclone configuration is never consulted.
+        Any resolution failure is the same safe absence.
+        """
+        resolver = self.profile_rclone_remote_resolver
+        if not callable(resolver):
+            return None
+        try:
+            alias = resolver(profile)
+        except Exception:
+            return None
+        if not isinstance(alias, str):
+            return None
+        alias = alias.strip()
+        if not alias or ":" in alias or "/" in alias:
+            return None
+        return alias
+
+    def _derived_repository(self, profile, target_id) -> Optional[str]:
+        """Compose the derived repository, or ``None`` when unusable.
+
+        ``rclone:<profile remote>:<Settings base>/manual-targets/<target id>``
+        — the Settings remote (if any) is never substituted for the selected
+        profile's own remote, paths keep their case, and traversal segments,
+        non-rclone schemes, unsafe characters and absent settings are all safe
+        rejections. No value is ever guessed or heuristically repaired.
+        """
+        alias = self._profile_remote_alias(profile)
+        if alias is None:
+            return None
+        settings = self._safe_settings()
+        base = getattr(settings, "restic_repository_base", None) if settings is not None else None
+        if not isinstance(base, str) or not base or base != base.strip():
+            return None
+        rclone_base = RCLONE_BASE_PATTERN.match(base)
+        if rclone_base:
+            base_path = rclone_base.group("path")
+        elif GENERIC_SCHEME_PATTERN.match(base):
+            # Any non-rclone scheme can never be joined as a safe base here.
+            return None
+        else:
+            base_path = base
+        if not self._is_safe_repository_subpath(base_path):
+            return None
+        target_id = target_id.strip() if isinstance(target_id, str) else ""
+        if not target_id or "/" in target_id or target_id in (".", ".."):
+            return None
+        base_prefix = base_path.rstrip("/")
+        suffix = f"{DERIVED_TARGETS_NAMESPACE}/{target_id}"
+        if base_prefix:
+            return f"rclone:{alias}:{base_prefix}/{suffix}"
+        return f"rclone:{alias}:{suffix}"
+
+    @staticmethod
+    def _is_safe_repository_subpath(path: str) -> bool:
+        """Safe POSIX base path: case preserved, no traversal or control chars."""
+        if "\\" in path or "\x00" in path:
+            return False
+        if any(ord(character) < 32 or ord(character) == 127 for character in path):
+            return False
+        segments = path.split("/")
+        meaningful = segments[1:] if segments and segments[0] == "" else segments
+        return all(segment not in ("", ".", "..") for segment in meaningful)
 
     # ---- storage exclusivity ------------------------------------------------------
 
     def _assert_storage_is_exclusive(
-        self, profile_id: str, repository: str, *, exclude_target_id: Optional[str] = None
+        self,
+        profile_id: str,
+        identity: ManualBackupStorageIdentity,
+        *,
+        exclude_target_id: Optional[str] = None,
     ) -> None:
         """Reject directly observable reuse across all other visible targets.
 
-        Only exact, directly observable values are compared after whitespace
-        normalization, including for already stored records: the assigned
-        profile identifier, the direct profile repository declaration of
-        other manual targets and of directly configured assigned profiles of
-        legacy targets, and a legacy target's explicit runtime repository
-        override. Different rclone aliases cannot prove upstream storage
-        separation, so they are neither trusted nor resolved heuristically.
+        Only directly observable values are compared after normalizing
+        surrounding whitespace and the rclone scheme in stored records: the assigned
+        profile identifier, the full repository of every other manual target
+        (its direct profile declaration, or its derived
+        ``manual-targets/<other id>`` composition), and — for legacy targets —
+        directly configured assigned profile repositories, a legacy target's
+        explicit runtime repository override, and where injected, the legacy
+        target's observably resolved effective repository. Different rclone
+        aliases cannot prove upstream storage separation, so they are neither
+        trusted nor resolved heuristically; unresolvable collaborators simply
+        cannot observe a value and never invent one.
         """
-        claimed = repository.strip()
+        claimed = self._canonicalize_rclone_scheme(identity.repository.strip())
         for other in self.manual_targets.list():
             if exclude_target_id is not None and other.id == exclude_target_id:
                 continue
@@ -477,7 +699,7 @@ class ManualBackupTargetService:
                 raise ManualBackupTargetConflict(
                     "this storage profile is already assigned to another manual backup target"
                 )
-            other_repository = self._direct_repository(other.storage_profile_id)
+            other_repository = self._observable_repository(other.storage_profile_id, other.id)
             if other_repository is not None and other_repository == claimed:
                 raise ManualBackupTargetConflict(
                     "this repository is already assigned to another manual backup target"
@@ -496,10 +718,39 @@ class ManualBackupTargetService:
                 legacy.runtime_environment if isinstance(legacy.runtime_environment, dict) else {}
             )
             runtime_repository = runtime_environment.get(RESTIC_REPOSITORY_ENVIRONMENT_KEY)
-            if isinstance(runtime_repository, str) and runtime_repository.strip() == claimed:
+            if (
+                isinstance(runtime_repository, str)
+                and self._canonicalize_rclone_scheme(runtime_repository.strip()) == claimed
+            ):
                 raise ManualBackupTargetConflict(
                     "this repository is already assigned to another backup target"
                 )
+            if callable(self.legacy_effective_repository_resolver):
+                try:
+                    effective = self.legacy_effective_repository_resolver(legacy)
+                except Exception:
+                    effective = None
+                if (
+                    isinstance(effective, str)
+                    and effective.strip()
+                    and self._canonicalize_rclone_scheme(effective.strip()) == claimed
+                ):
+                    raise ManualBackupTargetConflict(
+                        "this repository is already assigned to another backup target"
+                    )
+
+    def _observable_repository(self, profile_id: str, target_id: Optional[str] = None) -> Optional[str]:
+        """The full repository of another manual target's profile, read-only."""
+        profile = self.storage_profiles.get(profile_id)
+        if profile is None:
+            return None
+        environment = profile.environment if isinstance(profile.environment, dict) else {}
+        if RESTIC_REPOSITORY_ENVIRONMENT_KEY in environment:
+            return self._direct_repository(profile_id)
+        try:
+            return self._derived_repository(profile, target_id or "")
+        except Exception:
+            return None
 
     def _direct_repository(self, profile_id: str) -> Optional[str]:
         profile = self.storage_profiles.get(profile_id)
@@ -508,7 +759,7 @@ class ManualBackupTargetService:
         environment = profile.environment if isinstance(profile.environment, dict) else {}
         repository = environment.get(RESTIC_REPOSITORY_ENVIRONMENT_KEY)
         if isinstance(repository, str) and repository.strip():
-            return repository.strip()
+            return self._canonicalize_rclone_scheme(repository.strip())
         return None
 
     # ---- views --------------------------------------------------------------------

@@ -23,7 +23,11 @@ backup targets and is independent of HTTP:
   explicitly dispatched, admin-gated manual retention path. A target needs a
   configured retention policy; nothing auto-enables retention and snapshots
   not addressed by the policy stay unchanged (``restic forget`` semantics
-  over a repository exclusive to this target).
+  over a repository exclusive to this target). Known confirmed versions
+  participate in the fail-closed storage binding: any fingerprint mismatch
+  against the verified current identity — and any confirmed version that
+  appears meanwhile — refuses dispatch and the live claim, so retention can
+  never act on a repository the target's own history does not vouch for.
 
 Hard limits the Control Plane relies on:
 
@@ -375,7 +379,11 @@ class ManualBackupDownloadService:
 
     def resolve_retention_environment(self, worker_id: str, job_id: str, lease_token: str) -> Optional[Dict[str, str]]:
         """Signed retention gate: the manual target's current T7-revalidated
-        environment for a live lease. Uniform ``None`` on any miss; only
+        environment for a live lease whose storage fingerprint still matches
+        the one pinned at dispatch and that every known confirmed version
+        vouches for. Uniform ``None`` on any miss — including a changed or
+        unresolvable storage binding between dispatch and claim, or a
+        meanwhile-confirmed version with a mismatching fingerprint — and only
         enabled targets participate in retention."""
         job = self._gate(job_id, worker_id, lease_token, MANUAL_BACKUP_VERSION_RETENTION_COMMAND)
         if job is None:
@@ -389,7 +397,44 @@ class ManualBackupDownloadService:
             return None
         if not _same_text(target.worker_id, worker_id):
             return None
+        pinned_fingerprint = payload.get("repository_fingerprint")
+        if not _is_text(pinned_fingerprint):
+            return None
+        current_fingerprint = self._safe_fingerprint(target)
+        if current_fingerprint is None or not hmac.compare_digest(
+            str(pinned_fingerprint), current_fingerprint
+        ):
+            return None
+        # A confirmed version that appeared meanwhile (with any fingerprint
+        # mismatching the verified current identity) closes the live claim too.
+        if not self._known_versions_match_storage(target.id, current_fingerprint):
+            return None
         return self.target_environment(target)
+
+    def _known_versions_match_storage(self, target_id: str, current_fingerprint: str) -> bool:
+        """Known confirmed versions all vouch for the verified current storage.
+
+        Only version *metadata* fingerprints are compared (constant-time
+        against ``current_fingerprint``): no version content, no snapshot data
+        and no export bytes are ever read or exported here. An empty history
+        keeps the previous valid behavior. A missing or unreadable fingerprint
+        on a confirmed record, or a failing version store read, is the same
+        fail-closed outcome — retention never guesses.
+        """
+        try:
+            records = self.versions.list_confirmed(target_id)
+        except Exception:
+            return False
+        for record in records or []:
+            stored = getattr(record, "repository_fingerprint", None)
+            if not isinstance(stored, str) or not stored:
+                return False
+            try:
+                if not hmac.compare_digest(stored, current_fingerprint):
+                    return False
+            except (TypeError, ValueError):
+                return False
+        return True
 
     # ---- explicit retention (S2, no silent auto-enable) ------------------------
 
@@ -414,7 +459,16 @@ class ManualBackupDownloadService:
             raise ManualBackupRetentionMissingPolicy()
         if not target.enabled:
             raise ManualBackupDownloadUnavailable()
-        if self._safe_fingerprint(target) is None:
+        # The dispatch pins the current storage fingerprint: the claim gate
+        # revalidates it, so a changed (or unresolvable) storage binding
+        # between dispatch and claim always fails closed instead of running
+        # retention against an unauthorized repository.
+        fingerprint = self._safe_fingerprint(target)
+        if fingerprint is None:
+            raise ManualBackupDownloadUnavailable()
+        # Known confirmed versions must all vouch for the verified current
+        # storage fingerprint; any known mismatch fails closed before dispatch.
+        if not self._known_versions_match_storage(target.id, fingerprint):
             raise ManualBackupDownloadUnavailable()
         try:
             command_parts = build_restic_forget_command(
@@ -432,7 +486,11 @@ class ManualBackupDownloadService:
             id=str(uuid4()),
             worker_id=target.worker_id,
             command=MANUAL_BACKUP_VERSION_RETENTION_COMMAND,
-            payload={"manual_target_id": target.id, "forget_args": command_parts[1:]},
+            payload={
+                "manual_target_id": target.id,
+                "forget_args": command_parts[1:],
+                "repository_fingerprint": fingerprint,
+            },
             requested_by=MANUAL_BACKUP_JOB_REQUESTED_BY,
             target_id=None,
             trigger=MANUAL_BACKUP_JOB_TRIGGER,

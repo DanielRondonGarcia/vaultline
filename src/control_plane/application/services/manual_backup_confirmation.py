@@ -73,14 +73,22 @@ def resolve_manual_backup_worker_environment(
     Read-only reuse of the Control Plane service's existing runtime
     dependency resolution over a manual-target-shaped record (its profile,
     secret references, file mounts and global settings), with the exact
-    validated ``rclone:`` repository revalidated through the target service.
-    Fails closed (``None``) for any missing credential, unvalidatable
-    storage or dependency error; no resolved value is ever logged.
+    canonical ``rclone:`` repository revalidated through the target service.
+    The RESTIC_PASSWORD always follows the effective reference precedence
+    resolved by the target service — the selected profile's own secret
+    reference first, and only a derived repository may fall back to the
+    Settings default reference; the target-shaped record never carries its
+    own credential override, so no arbitrary fallback exists. For a derived
+    repository the selected profile's own rclone.conf content is the one
+    carried (the profile-scoped file mount suppresses any global Settings
+    rclone.conf substitution). Fails closed (``None``) for any missing
+    credential, unvalidatable storage or dependency error; no resolved value
+    is ever logged.
     """
     if control_plane_service is None or targets is None or target is None:
         return None
     try:
-        repository = targets.revalidate_target_storage(target.id)
+        repository = targets.resolve_storage_identity(target.id).repository
         if not isinstance(repository, str) or not repository.startswith("rclone:"):
             return None
         shell = SimpleNamespace(

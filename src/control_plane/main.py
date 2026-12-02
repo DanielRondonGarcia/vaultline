@@ -2506,6 +2506,42 @@ def _build_dashboard_read_service(control_plane_service, scheduler, interval_sec
     )
 
 
+def _profile_rclone_remote_alias_resolver(control_plane_service):
+    """T1: the Control Plane's own profile-scoped rclone.conf resolution,
+    reduced to the validated remote alias only for the manual-target service —
+    conf content never crosses this boundary and the global rclone
+    configuration is never consulted for a derived manual repository."""
+
+    def resolve(profile):
+        try:
+            resolved = control_plane_service._profile_rclone_remote(profile)
+        except Exception:
+            return None
+        if not isinstance(resolved, dict):
+            return None
+        alias = resolved.get("remote_name")
+        return alias if isinstance(alias, str) and alias.strip() else None
+
+    return resolve
+
+
+def _legacy_effective_repository_resolver(control_plane_service):
+    """T1: the Control Plane's existing legacy-target effective repository
+    resolution, used only for deterministic manual exclusivity comparisons
+    (pure resolution, no side effects, no changes to its generic behavior)."""
+
+    def resolve(legacy_target):
+        try:
+            repository, _ = control_plane_service._resolve_effective_repository(legacy_target)
+        except Exception:
+            return None
+        if isinstance(repository, str) and repository.strip():
+            return repository
+        return None
+
+    return resolve
+
+
 def build_application() -> ControlPlaneApplication:
     control_plane_service = _build_service()
     scheduler_interval = int(os.environ.get("SCHEDULER_INTERVAL_SECONDS", "60"))
@@ -2544,6 +2580,10 @@ def build_application() -> ControlPlaneApplication:
         manual_version_repository = InMemoryManualBackupVersionRepository()
     else:
         manual_version_repository = SQLiteManualBackupVersionRepository(_sqlite_database_path())
+    # S1: derived manual repositories resolve through the Control Plane's own
+    # profile-scoped rclone remote (alias only) and the configured Settings
+    # base/default password reference; the legacy effective resolver only
+    # feeds deterministic exclusivity comparisons.
     manual_backup_target_service = ManualBackupTargetService(
         manual_targets=manual_target_repository,
         workers=control_plane_service.worker_repository,
@@ -2551,6 +2591,9 @@ def build_application() -> ControlPlaneApplication:
         retention_policies=control_plane_service.retention_policy_repository,
         secrets=control_plane_service.secret_repository,
         legacy_targets=control_plane_service.target_repository,
+        profile_rclone_remote_resolver=_profile_rclone_remote_alias_resolver(control_plane_service),
+        settings_provider=control_plane_service.get_settings,
+        legacy_effective_repository_resolver=_legacy_effective_repository_resolver(control_plane_service),
     )
     # Submission coordinator assembled over the shared mode repositories, the
     # application-owned upload slots and the idle purge lane. Export of staged

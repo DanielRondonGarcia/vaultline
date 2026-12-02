@@ -26,6 +26,7 @@ from src.control_plane.domain.models import (
     BackupTargetRecord,
     RetentionPolicyRecord,
     SecretRecord,
+    SettingsRecord,
     StorageProfileRecord,
     WorkerRecord,
 )
@@ -43,6 +44,11 @@ from src.control_plane.infrastructure.repositories.manual_backup_targets import 
 MANUAL_REPOSITORY = "rclone:daniel.actsis:manual-backups"
 OTHER_REPOSITORY = "rclone:other-remote:manual-backups"
 REPOSITORY_SECRET_MARKER = "credential-marker-not-a-secret"
+SETTINGS_BASE = "/srv/Backups/Base"
+PROFILE_ALIAS = "TeamRemote"
+SETTINGS_ALIAS = "GlobalRemote"
+DEFAULT_PASSWORD_REF = "default-secret"
+SECOND_PASSWORD_REF = "secret-2"
 
 ADMIN = "admin-user"
 OPERATOR = "operator-user"
@@ -511,10 +517,17 @@ class ManualBackupTargetServiceTestCase(unittest.TestCase):
             [record.name for record in self.manual_targets.list() if record.name == "x"], []
         )
 
-    def test_profile_repository_must_be_exact_lowercase_rclone_without_surrounding_whitespace(self):
+    def test_profile_repository_scheme_is_normalized_without_changing_the_remote_or_path(self):
+        configured = "RCLONE:TeamRemote:Configs/RouterA"
+        self.storage_profiles.save(make_profile("mixed-case", environment={"RESTIC_REPOSITORY": configured}))
+        target = self.service.create_target(
+            ADMIN, ROLE_ADMIN, name="Router", worker_id="worker-a", storage_profile_id="mixed-case"
+        )
+        self.assertEqual(self.service.revalidate_target_storage(target.id), "rclone:TeamRemote:Configs/RouterA")
+        self.assertEqual(self.storage_profiles.get("mixed-case").environment["RESTIC_REPOSITORY"], configured)
+
+    def test_profile_repository_rejects_surrounding_whitespace(self):
         for repository in (
-            "Rclone:daniel.actsis:manual-backups",
-            "RCLONE:daniel.actsis:manual-backups",
             " rclone:daniel.actsis:manual-backups",
             "rclone:daniel.actsis:manual-backups ",
             "\trclone:daniel.actsis:manual-backups\n",
@@ -594,7 +607,12 @@ class ManualBackupTargetServiceTestCase(unittest.TestCase):
             self.service.create_target(ADMIN, ROLE_ADMIN, name="same-profile", worker_id="worker-a", storage_profile_id="profile-1", retention_policy_id=None)
         with self.assertRaises(ManualBackupTargetConflict):
             self.service.create_target(ADMIN, ROLE_ADMIN, name="same-repo", worker_id="worker-a", storage_profile_id="profile-2", retention_policy_id=None)
-        # No heuristic alias resolution: only the exact repository string conflicts.
+        # Existing profiles cannot circumvent exclusivity by changing the scheme's case.
+        self.storage_profiles.save(make_profile("profile-1", environment={"RESTIC_REPOSITORY": MANUAL_REPOSITORY.replace("rclone:", "Rclone:", 1)}))
+        with self.assertRaisesRegex(ManualBackupTargetConflict, "repository is already assigned"):
+            self.service.create_target(ADMIN, ROLE_ADMIN, name="case-only", worker_id="worker-a", storage_profile_id="profile-2")
+        self.assertEqual(self.manual_targets.list(), [first])
+        # No heuristic alias resolution: only the normalized repository string conflicts.
         self.service.create_target(ADMIN, ROLE_ADMIN, name="different-repo", worker_id="worker-a", storage_profile_id="profile-3", retention_policy_id=None)
         # Updating the first target revalidates excluding itself, so it stays valid.
         self.service.update_target(ADMIN, ROLE_ADMIN, first.id, name="renamed")
@@ -676,11 +694,13 @@ class ManualBackupTargetServiceTestCase(unittest.TestCase):
         self.storage_profiles.save(make_profile("claim-profile", environment={"RESTIC_REPOSITORY": claim_repository}))
         self.storage_profiles.save(make_profile("same-repo-profile", environment={"RESTIC_REPOSITORY": claim_repository}))
         self.storage_profiles.save(make_profile("padded-repo-profile", environment={"RESTIC_REPOSITORY": f" {claim_repository} "}))
+        self.storage_profiles.save(make_profile("mixed-case-profile", environment={"RESTIC_REPOSITORY": "RCLONE:" + claim_repository.removeprefix("rclone:")}))
         self.storage_profiles.save(make_profile("other-repo-profile", environment={"RESTIC_REPOSITORY": OTHER_REPOSITORY}))
         claim = dict(name="probe", worker_id="worker-a", storage_profile_id="claim-profile", retention_policy_id=None)
         for legacy_profile_id, expect_conflict in (
             ("same-repo-profile", True),
             ("padded-repo-profile", True),
+            ("mixed-case-profile", True),
             ("other-repo-profile", False),
         ):
             legacy = self.legacy_targets.save(
@@ -783,6 +803,259 @@ class ManualBackupTargetServiceTestCase(unittest.TestCase):
         self.assertEqual(len(successes), 1)
         self.assertEqual(counters["conflicts"], 3)
         self.assertEqual(len(self.manual_targets.list()), 1)
+
+
+class StubRemoteAliasResolver:
+    """Profile-scoped stub for the injected rclone remote-alias resolver."""
+
+    def __init__(self, aliases):
+        self.aliases = dict(aliases)
+        self.calls = []
+
+    def __call__(self, profile):
+        self.calls.append(profile)
+        return self.aliases.get(profile.id)
+
+
+class StubLegacyRepositoryResolver:
+    """Stub for the injected legacy effective-repository resolver."""
+
+    def __init__(self, mapping):
+        self.mapping = dict(mapping)
+        self.calls = []
+
+    def __call__(self, legacy_target):
+        self.calls.append(legacy_target.id)
+        return self.mapping.get(legacy_target.id)
+
+
+class ManualBackupDerivedRepositoryTests(unittest.TestCase):
+    """Derived manual repositories: profile remote + Settings base + target id.
+
+    Rclone storage profiles without a direct RESTIC_REPOSITORY declaration
+    resolve to ``rclone:<profile remote>:<Settings base>/manual-targets/<id>``
+    using the selected profile's own verified remote alias only, the effective
+    RESTIC_PASSWORD reference (profile reference first, Settings default only
+    as a derived fallback) and the immutable target identifier generated
+    before creation. Explicit declarations keep their exact earlier behavior.
+    """
+
+    def setUp(self):
+        self.manual_targets = InMemoryManualBackupTargetRepository()
+        self.legacy_targets = InMemoryTargetRepository()
+        self.workers = InMemoryWorkerRepository()
+        self.storage_profiles = InMemoryStorageProfileRepository()
+        self.retention_policies = InMemoryRetentionPolicyRepository()
+        self.secrets = InMemorySecretRepository()
+        self.workers.save(make_worker())
+        self.secrets.save(make_secret(DEFAULT_PASSWORD_REF))
+        self.secrets.save(make_secret(SECOND_PASSWORD_REF))
+        self.remote_resolver = StubRemoteAliasResolver(
+            {"derived-profile": PROFILE_ALIAS, "derived-profile-b": PROFILE_ALIAS, "other-alias-profile": "OtherRemote"}
+        )
+        self.legacy_resolver = StubLegacyRepositoryResolver({})
+        self.settings = SettingsRecord(
+            restic_repository_base=SETTINGS_BASE,
+            restic_password_secret_id=DEFAULT_PASSWORD_REF,
+        )
+        self.service = ManualBackupTargetService(
+            manual_targets=self.manual_targets,
+            workers=self.workers,
+            storage_profiles=self.storage_profiles,
+            retention_policies=self.retention_policies,
+            secrets=self.secrets,
+            legacy_targets=self.legacy_targets,
+            profile_rclone_remote_resolver=self.remote_resolver,
+            settings_provider=lambda: self.settings,
+            legacy_effective_repository_resolver=self.legacy_resolver,
+        )
+
+    # --- helpers -----------------------------------------------------------
+
+    def save_derived_profile(self, profile_id="derived-profile", secret_refs=None, environment=None):
+        self.storage_profiles.save(
+            make_profile(
+                profile_id,
+                environment={} if environment is None else environment,
+                secret_refs=secret_refs if secret_refs is not None else {},
+                file_secret_refs={"/run/secrets/rclone.conf": "conf-secret-1"},
+            )
+        )
+
+    def create_derived(self, profile_id="derived-profile", **overrides):
+        self.save_derived_profile(profile_id)
+        call = dict(
+            name="derived-target", worker_id="worker-a",
+            storage_profile_id=profile_id, retention_policy_id=None,
+        )
+        call.update(overrides)
+        return self.service.create_target(ADMIN, ROLE_ADMIN, **call)
+
+    def derived_repository(self, target, *, base=SETTINGS_BASE, alias=PROFILE_ALIAS):
+        return f"rclone:{alias}:{base}/manual-targets/{target.id}"
+
+    # --- resolution ----------------------------------------------------------
+
+    def test_derived_repository_uses_profile_alias_settings_base_and_immutable_target_id(self):
+        target = self.create_derived()
+        expected = self.derived_repository(target)
+        self.assertEqual(self.service.revalidate_target_storage(target.id), expected)
+        identity = self.service.resolve_storage_identity(target.id)
+        self.assertEqual(identity.repository, expected)
+        # Derived-only fallback: no profile RESTIC_PASSWORD reference, so the
+        # Settings default secret reference is the effective one.
+        self.assertEqual(identity.password_ref, DEFAULT_PASSWORD_REF)
+        self.assertTrue(identity.derived)
+        # The path is name-independent and immutable: a later rename keeps it.
+        updated = self.service.update_target(ADMIN, ROLE_ADMIN, target.id, name="renamed")
+        self.assertEqual(updated.id, target.id)
+        self.assertEqual(self.service.revalidate_target_storage(updated.id), expected)
+
+    def test_derived_repository_selection_prefers_the_profile_remote_and_preserves_case(self):
+        self.settings = SettingsRecord(
+            restic_repository_base=f"rclone:{SETTINGS_ALIAS}:/Vault/Base",
+            restic_password_secret_id=DEFAULT_PASSWORD_REF,
+        )
+        profile_alias_target = self.create_derived("derived-profile")
+        other_alias_target = self.create_derived("other-alias-profile", name="other")
+        self.assertEqual(
+            self.service.revalidate_target_storage(profile_alias_target.id),
+            self.derived_repository(profile_alias_target, base="/Vault/Base"),
+        )
+        self.assertEqual(
+            self.service.revalidate_target_storage(other_alias_target.id),
+            f"rclone:OtherRemote:/Vault/Base/manual-targets/{other_alias_target.id}",
+        )
+        self.assertNotIn(SETTINGS_ALIAS, self.service.revalidate_target_storage(profile_alias_target.id))
+
+    def test_derived_password_prefers_the_profile_reference_over_the_settings_default(self):
+        self.save_derived_profile(secret_refs={"RESTIC_PASSWORD": SECOND_PASSWORD_REF})
+        target = self.service.create_target(
+            ADMIN, ROLE_ADMIN, name="x", worker_id="worker-a",
+            storage_profile_id="derived-profile", retention_policy_id=None,
+        )
+        self.assertEqual(self.service.resolve_storage_identity(target.id).password_ref, SECOND_PASSWORD_REF)
+
+    def test_derived_fails_closed_for_unusable_bases_aliases_and_settings(self):
+        for base in (
+            "", "   ", f" {SETTINGS_BASE}", SETTINGS_BASE + "\n",
+            "/srv/../escape", "backups/..", "a/../../b",
+            "s3:bucket/somewhere", "smb://host/share", "rest:http://x",
+        ):
+            self.settings = SettingsRecord(restic_repository_base=base, restic_password_secret_id=DEFAULT_PASSWORD_REF)
+            with self.subTest(base=base):
+                with self.assertRaises(ManualBackupTargetConflict):
+                    self.create_derived()
+        # Missing settings and a missing/unresolvable profile remote alias.
+        self.settings = SettingsRecord(restic_repository_base=SETTINGS_BASE, restic_password_secret_id=DEFAULT_PASSWORD_REF)
+        self.service.settings_provider = lambda: None
+        with self.assertRaises(ManualBackupTargetConflict):
+            self.create_derived()
+        self.service.settings_provider = lambda: self.settings
+        self.remote_resolver.aliases.clear()
+        with self.assertRaises(ManualBackupTargetConflict):
+            self.create_derived()
+        def broken_resolver(profile):
+            raise RuntimeError("resolver unavailable")
+        self.service.profile_rclone_remote_resolver = broken_resolver
+        with self.assertRaises(ManualBackupTargetConflict):
+            self.create_derived()
+        self.assertEqual(self.manual_targets.list(), [], "rejected creates never persist")
+
+    def test_derived_fails_closed_without_any_restic_password_reference(self):
+        self.settings = SettingsRecord(restic_repository_base=SETTINGS_BASE, restic_password_secret_id=None)
+        with self.assertRaises(ManualBackupTargetConflict):
+            self.create_derived()
+        # An unknown Settings default secret fails the existence-only check.
+        self.settings = SettingsRecord(restic_repository_base=SETTINGS_BASE, restic_password_secret_id="unknown-default")
+        with self.assertRaises(ManualBackupTargetConflict):
+            self.create_derived()
+        self.assertEqual(self.manual_targets.list(), [])
+
+    def test_explicit_repositories_keep_exact_behavior_with_resolvers_injected(self):
+        for repository in ("", "   ", "s3:bucket/restic", "rclone:", f" {MANUAL_REPOSITORY}"):
+            self.save_derived_profile(environment={"RESTIC_REPOSITORY": repository})
+            with self.subTest(repository=repository):
+                with self.assertRaises(ManualBackupTargetConflict):
+                    self.service.create_target(
+                        ADMIN, ROLE_ADMIN, name="x", worker_id="worker-a",
+                        storage_profile_id="derived-profile", retention_policy_id=None,
+                    )
+        self.assertEqual(self.manual_targets.list(), [])
+        self.save_derived_profile(
+            environment={"RESTIC_REPOSITORY": MANUAL_REPOSITORY},
+            secret_refs={"RESTIC_PASSWORD": SECOND_PASSWORD_REF},
+        )
+        saved = self.service.create_target(
+            ADMIN, ROLE_ADMIN, name="x", worker_id="worker-a",
+            storage_profile_id="derived-profile", retention_policy_id=None,
+        )
+        identity = self.service.resolve_storage_identity(saved.id)
+        self.assertEqual(identity.repository, MANUAL_REPOSITORY)
+        self.assertFalse(identity.derived)
+        self.assertEqual(identity.password_ref, SECOND_PASSWORD_REF)
+
+    # --- exclusive storage ---------------------------------------------------
+
+    def test_derived_targets_stay_exclusive_across_profiles_and_repositories(self):
+        first = self.create_derived("derived-profile")
+        derived_repo = self.derived_repository(first)
+        # The same profile is never assigned twice.
+        with self.assertRaises(ManualBackupTargetConflict):
+            self.create_derived("derived-profile")
+        # A different derived profile resolves to a distinct immutable path.
+        second = self.create_derived("derived-profile-b", name="second")
+        self.assertNotEqual(self.service.revalidate_target_storage(first.id), self.service.revalidate_target_storage(second.id))
+        # An explicit manual target claiming the exact derived repository conflicts.
+        self.storage_profiles.save(
+            make_profile("explicit-copy", environment={"RESTIC_REPOSITORY": derived_repo})
+        )
+        with self.assertRaises(ManualBackupTargetConflict):
+            self.create_derived("explicit-copy", name="explicit")
+        self.assertEqual(len(self.manual_targets.list()), 2)
+
+    def test_derived_repository_revalidation_fails_closed_on_legacy_overrides(self):
+        target = self.create_derived()
+        derived_repo = self.derived_repository(target)
+        legacy = self.legacy_targets.save(
+            BackupTargetRecord(
+                name="legacy", worker_id="worker-a",
+                runtime_environment={"RESTIC_REPOSITORY": derived_repo},
+            )
+        )
+        with self.assertRaises(ManualBackupTargetUnavailable):
+            self.service.revalidate_target_storage(target.id)
+        with self.assertRaises(ManualBackupTargetConflict):
+            self.service.update_target(ADMIN, ROLE_ADMIN, target.id, name="renamed")
+        self.assertEqual(self.manual_targets.get(target.id).name, "derived-target")
+        self.legacy_targets.save(dataclasses.replace(legacy, runtime_environment={}))
+        self.assertEqual(self.service.revalidate_target_storage(target.id), derived_repo)
+
+    def test_derived_repository_conflicts_with_observed_legacy_effective_repositories(self):
+        target = self.create_derived()
+        derived_repo = self.derived_repository(target)
+        legacy = self.legacy_targets.save(
+            BackupTargetRecord(name="legacy", worker_id="worker-a", storage_profile_id="legacy-profile")
+        )
+        # A deterministically observable legacy effective repository equal to
+        # the derived repository is a conflict; a distinct one is not.
+        self.legacy_resolver.mapping[legacy.id] = derived_repo
+        with self.assertRaises(ManualBackupTargetUnavailable):
+            self.service.revalidate_target_storage(target.id)
+        self.legacy_resolver.mapping[legacy.id] = OTHER_REPOSITORY
+        self.assertEqual(self.service.revalidate_target_storage(target.id), derived_repo)
+        self.legacy_resolver.mapping[legacy.id] = " " + derived_repo + " "
+        with self.assertRaises(ManualBackupTargetUnavailable):
+            self.service.revalidate_target_storage(target.id)
+
+    def test_resolvers_receive_records_only_and_effective_settings_changes_fail_closed(self):
+        target = self.create_derived()
+        self.assertTrue(all(getattr(p, "id", None) for p in self.remote_resolver.calls))
+        self.assertEqual(getattr(self.remote_resolver.calls[-1], "id", None), "derived-profile")
+        # A later Settings edit that drops the base fails closed on revalidation.
+        self.settings = SettingsRecord(restic_repository_base="", restic_password_secret_id=DEFAULT_PASSWORD_REF)
+        with self.assertRaises(ManualBackupTargetUnavailable):
+            self.service.revalidate_target_storage(target.id)
 
 
 if __name__ == "__main__":

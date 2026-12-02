@@ -790,6 +790,69 @@ class ManualBackupDownloadServiceTests(ManualBackupDownloadFixture):
         self.assertEqual(job.payload["forget_args"], ["forget", "--keep-last", "2"])
         self.assertIsNone(job.target_id)
 
+    def test_retention_dispatch_refs_known_confirmed_version_fingerprint_mismatch(self):
+        policy = self.cp.create_retention_policy("keep-one", keep_last=1, prune=False)
+        self.targets.update_target("admin1", "admin", self.target.id, retention_policy_id=policy.id)
+        # Known confirmed versions under the verified current identity keep
+        # dispatch valid (only fingerprints are read — never content).
+        self.confirm_version(self.target, "job-current-fingerprint", "edge-router.cfg", SNAPSHOT_A)
+        job_id = self.download_service.dispatch_retention("admin1", "admin", self.target.id)
+        self.assertIsNotNone(self.download_service.jobs.get(job_id))
+        retention_job_count = len(self.jobs_for_command(MANUAL_BACKUP_VERSION_RETENTION_COMMAND))
+        # A confirmed version recorded under a different (older) storage
+        # identity makes the known history mismatch: retention fails closed,
+        # permanently, before dispatch and nothing else is read or changed.
+        stale = ManualBackupVersionRecord(
+            job_id="job-stale-fingerprint",
+            target_id=self.target.id,
+            uploader_username="operator1",
+            filename="edge-router-stale.cfg",
+            repository_fingerprint="0" * 64,
+        )
+        self.versions.register(stale)
+        self.clock.advance(1)
+        self.versions.confirm("job-stale-fingerprint", SNAPSHOT_B, self.clock())
+        with self.assertRaises(ManualBackupDownloadUnavailable):
+            self.download_service.dispatch_retention("admin1", "admin", self.target.id)
+        self.assertEqual(
+            len(self.jobs_for_command(MANUAL_BACKUP_VERSION_RETENTION_COMMAND)),
+            retention_job_count,
+            "a mismatching known version adds no new retention job",
+        )
+        stale_record = self.versions.get_confirmed(self.target.id, "job-stale-fingerprint")
+        self.assertIsNotNone(stale_record)
+        self.assertEqual(stale_record.repository_fingerprint, "0" * 64)
+
+    def test_retention_claim_refs_a_later_confirmed_version_fingerprint_mismatch(self):
+        policy = self.cp.create_retention_policy("keep-one", keep_last=1, prune=False)
+        self.targets.update_target("admin1", "admin", self.target.id, retention_policy_id=policy.id)
+        job_id = self.download_service.dispatch_retention("admin1", "admin", self.target.id)
+        job = self.download_service.jobs.claim_pending_for_worker(
+            WORKER_ID, priority_commands=(MANUAL_BACKUP_VERSION_RETENTION_COMMAND,)
+        )[0]
+        environment = self.download_service.resolve_retention_environment(WORKER_ID, job_id, job.lease_token)
+        self.assertEqual(environment["RESTIC_REPOSITORY"], "rclone:download:manual-a")
+        # A version confirmed meanwhile under the same verified identity keeps
+        # the live lease valid...
+        self.confirm_version(self.target, "job-claim-current", "edge-router.cfg", SNAPSHOT_A)
+        environment = self.download_service.resolve_retention_environment(WORKER_ID, job_id, job.lease_token)
+        self.assertEqual(environment["RESTIC_REPOSITORY"], "rclone:download:manual-a")
+        # ...but a confirmed version whose fingerprint mismatches the current
+        # verified storage identity must close the same claim.
+        stale = ManualBackupVersionRecord(
+            job_id="job-claim-stale",
+            target_id=self.target.id,
+            uploader_username="operator1",
+            filename="edge-router-stale.cfg",
+            repository_fingerprint="0" * 64,
+        )
+        self.versions.register(stale)
+        self.clock.advance(1)
+        self.versions.confirm("job-claim-stale", SNAPSHOT_B, self.clock())
+        self.assertIsNone(
+            self.download_service.resolve_retention_environment(WORKER_ID, job_id, job.lease_token)
+        )
+
     def test_retention_environment_gate(self):
         policy = self.cp.create_retention_policy("keep-one", keep_last=1, prune=False)
         self.targets.update_target("admin1", "admin", self.target.id, retention_policy_id=policy.id)
@@ -801,6 +864,32 @@ class ManualBackupDownloadServiceTests(ManualBackupDownloadFixture):
         environment = self.download_service.resolve_retention_environment(WORKER_ID, job_id, job.lease_token)
         self.assertEqual(set(environment), {"RESTIC_REPOSITORY", "RESTIC_PASSWORD"})
         self.assertEqual(environment["RESTIC_REPOSITORY"], "rclone:download:manual-a")
+
+    def test_retention_dispatch_pins_the_storage_fingerprint_in_the_payload(self):
+        policy = self.cp.create_retention_policy("keep-one", keep_last=1, prune=False)
+        self.targets.update_target("admin1", "admin", self.target.id, retention_policy_id=policy.id)
+        job_id = self.download_service.dispatch_retention("admin1", "admin", self.target.id)
+        job = self.download_service.jobs.get(job_id)
+        self.assertEqual(job.payload["repository_fingerprint"], fingerprint_of(self.targets, self.target))
+
+    def test_retention_claim_fails_closed_after_storage_changes_between_dispatch_and_claim(self):
+        policy = self.cp.create_retention_policy("keep-one", keep_last=1, prune=False)
+        self.targets.update_target("admin1", "admin", self.target.id, retention_policy_id=policy.id)
+        job_id = self.download_service.dispatch_retention("admin1", "admin", self.target.id)
+        job = self.download_service.jobs.claim_pending_for_worker(
+            WORKER_ID, priority_commands=(MANUAL_BACKUP_VERSION_RETENTION_COMMAND,)
+        )[0]
+        environment = self.download_service.resolve_retention_environment(WORKER_ID, job_id, job.lease_token)
+        self.assertEqual(environment["RESTIC_REPOSITORY"], "rclone:download:manual-a")
+        # A storage edit moves the repository identity after dispatch; the claim
+        # must fail closed instead of acting on an unauthorized repository.
+        self.cp.update_storage_profile(
+            self.profile_id, environment={"RESTIC_REPOSITORY": "rclone:download:changed"}
+        )
+        self.assertIsNone(self.download_service.resolve_retention_environment(WORKER_ID, job_id, job.lease_token))
+        # An unresolvable storage identity after the change also stays closed.
+        self.cp.update_storage_profile(self.profile_id, secret_refs={})
+        self.assertIsNone(self.download_service.resolve_retention_environment(WORKER_ID, job_id, job.lease_token))
 
     # ---- volatile lane bounds ----------------------------------------------------------------
 

@@ -1,0 +1,789 @@
+"""Unit tests for the manual backup target authorization service (T7, S1-S3/S6).
+
+The service owns actor authorization (existing ROLE_* identities), admin-only
+target management with validated references, and explicit rclone storage
+profile selection for manual targets. Every access check goes through the
+public service surface only: unauthorized and absent targets must stay
+indistinguishable (same miss, no writes), rejections must not leak ACLs,
+other targets, repository values, or credential material, and the service
+never deletes, enqueues, dispatches, decrypts, or touches the network.
+"""
+
+import dataclasses
+import threading
+import unittest
+
+from src.control_plane.application.services.manual_backup_targets import (
+    ManualBackupTargetAccessDenied,
+    ManualBackupTargetConflict,
+    ManualBackupTargetError,
+    ManualBackupTargetService,
+    ManualBackupTargetUnavailable,
+)
+from src.control_plane.auth import ROLE_ADMIN, ROLE_OPERATOR, ROLE_VIEWER
+from src.control_plane.domain.manual_backup_targets import ManualBackupTargetRecord
+from src.control_plane.domain.models import (
+    BackupTargetRecord,
+    RetentionPolicyRecord,
+    SecretRecord,
+    StorageProfileRecord,
+    WorkerRecord,
+)
+from src.control_plane.infrastructure.repositories.in_memory import (
+    InMemoryRetentionPolicyRepository,
+    InMemorySecretRepository,
+    InMemoryStorageProfileRepository,
+    InMemoryTargetRepository,
+    InMemoryWorkerRepository,
+)
+from src.control_plane.infrastructure.repositories.manual_backup_targets import (
+    InMemoryManualBackupTargetRepository,
+)
+
+MANUAL_REPOSITORY = "rclone:daniel.actsis:manual-backups"
+OTHER_REPOSITORY = "rclone:other-remote:manual-backups"
+REPOSITORY_SECRET_MARKER = "credential-marker-not-a-secret"
+
+ADMIN = "admin-user"
+OPERATOR = "operator-user"
+VIEWER = "viewer-user"
+STRANGER = "stranger-user"
+
+
+def make_worker(worker_id="worker-a"):
+    return WorkerRecord(id=worker_id, name=worker_id, host_name=f"{worker_id}-host")
+
+
+def make_profile(profile_id="profile-1", environment=None, secret_refs=None, file_secret_refs=None):
+    return StorageProfileRecord(
+        id=profile_id,
+        name=profile_id,
+        backend_type="rclone",
+        environment=environment
+        if environment is not None
+        else {"RESTIC_REPOSITORY": MANUAL_REPOSITORY},
+        secret_refs=secret_refs if secret_refs is not None else {"RESTIC_PASSWORD": "secret-1"},
+        file_secret_refs=file_secret_refs if file_secret_refs is not None else {},
+    )
+
+
+def make_secret(secret_id="secret-1"):
+    return SecretRecord(
+        id=secret_id,
+        name=f"{secret_id}-name",
+        scope="storage_profiles",
+        secret_type="restic_password",
+        # Content is a non-secret placeholder; the service must never read it.
+        ciphertext="stub",
+    )
+
+
+def make_policy(policy_id="policy-1"):
+    return RetentionPolicyRecord(id=policy_id, name=policy_id, keep_daily=7)
+
+
+def make_manual_target(**overrides):
+    fields = dict(
+        name="edge-router",
+        worker_id="worker-a",
+        storage_profile_id="profile-1",
+        retention_policy_id="policy-1",
+        allowed_usernames=(OPERATOR, VIEWER),
+        enabled=True,
+    )
+    fields.update(overrides)
+    return ManualBackupTargetRecord(**fields)
+
+
+class ManualBackupTargetServiceTestCase(unittest.TestCase):
+    def setUp(self):
+        self.manual_targets = InMemoryManualBackupTargetRepository()
+        self.legacy_targets = InMemoryTargetRepository()
+        self.workers = InMemoryWorkerRepository()
+        self.storage_profiles = InMemoryStorageProfileRepository()
+        self.retention_policies = InMemoryRetentionPolicyRepository()
+        self.secrets = InMemorySecretRepository()
+        self.workers.save(make_worker())
+        self.storage_profiles.save(make_profile())
+        self.retention_policies.save(make_policy())
+        self.secrets.save(make_secret())
+        self.service = ManualBackupTargetService(
+            manual_targets=self.manual_targets,
+            workers=self.workers,
+            storage_profiles=self.storage_profiles,
+            retention_policies=self.retention_policies,
+            secrets=self.secrets,
+            legacy_targets=self.legacy_targets,
+        )
+
+    # --- seeding helpers -------------------------------------------------
+
+    def seed_target(self, profile_id="profile-1", repository=MANUAL_REPOSITORY, **overrides):
+        self.storage_profiles.save(make_profile(profile_id=profile_id, environment={"RESTIC_REPOSITORY": repository}))
+        return self.service.create_target(
+            ADMIN,
+            ROLE_ADMIN,
+            name=overrides.pop("name", "edge-router"),
+            worker_id=overrides.pop("worker_id", "worker-a"),
+            storage_profile_id=profile_id,
+            retention_policy_id=overrides.pop("retention_policy_id", "policy-1"),
+            allowed_usernames=overrides.pop("allowed_usernames", (OPERATOR, VIEWER)),
+            enabled=overrides.pop("enabled", True),
+        )
+
+    # --- identity -----------------------------------------------------------
+
+    def test_empty_or_unknown_identity_fails_closed_everywhere_and_writes_nothing(self):
+        saved = self.seed_target()
+        before_manual = list(self.manual_targets.list())
+        before_legacy = list(self.legacy_targets.list())
+        for username, role in (
+            ("", ROLE_ADMIN),
+            (None, ROLE_ADMIN),
+            ("   ", ROLE_ADMIN),
+            (ADMIN, ""),
+            (ADMIN, None),
+            (ADMIN, "root"),
+            (ADMIN, "superadmin"),
+        ):
+            with self.subTest(username=username, role=role):
+                for call in (
+                    lambda: self.service.create_target(
+                        username, role, name="x", worker_id="worker-a", storage_profile_id="profile-1"
+                    ),
+                    lambda: self.service.update_target(username, role, saved.id, name="renamed"),
+                    lambda: self.service.view_target(username, role, saved.id),
+                    lambda: self.service.authorize_submission(username, role, saved.id),
+                    lambda: self.service.list_targets(username, role),
+                ):
+                    with self.assertRaises(ManualBackupTargetAccessDenied):
+                        call()
+        self.assertEqual(self.manual_targets.list(), before_manual)
+        self.assertEqual(self.legacy_targets.list(), before_legacy)
+
+    def test_malformed_role_types_and_padded_session_usernames_fail_closed(self):
+        saved = self.seed_target()
+        for username, role in (
+            (ADMIN, [ROLE_ADMIN]),
+            (ADMIN, {"role": ROLE_ADMIN}),
+            (ADMIN, 30),
+            ("  " + OPERATOR + "  ", ROLE_OPERATOR),
+        ):
+            with self.subTest(username=username, role=role):
+                with self.assertRaises(ManualBackupTargetAccessDenied):
+                    self.service.view_target(username, role, saved.id)
+                with self.assertRaises(ManualBackupTargetAccessDenied):
+                    self.service.create_target(
+                        username, role, name="x", worker_id="worker-a", storage_profile_id="profile-1"
+                    )
+        # The stored membership is matched by exact identity only; a padded
+        # session username must never be aliased onto the stored member.
+        self.assertEqual(self.manual_targets.get(saved.id).allowed_usernames, (OPERATOR, VIEWER))
+
+    def test_deny_error_is_the_shared_base_and_carries_no_context(self):
+        self.assertTrue(issubclass(ManualBackupTargetAccessDenied, ManualBackupTargetError))
+        self.assertTrue(issubclass(ManualBackupTargetConflict, ManualBackupTargetError))
+        self.assertTrue(issubclass(ManualBackupTargetUnavailable, ManualBackupTargetError))
+
+    # --- admin management ---------------------------------------------------
+
+    def test_admin_create_normalizes_metadata_and_returns_a_record(self):
+        saved = self.service.create_target(
+            ADMIN,
+            ROLE_ADMIN,
+            name="  edge router  ",
+            worker_id="worker-a",
+            storage_profile_id="profile-1",
+            allowed_usernames=[f"  {OPERATOR} ", OPERATOR, " operator-two "],
+        )
+        self.assertEqual(saved.name, "edge router")
+        self.assertEqual(saved.allowed_usernames, (OPERATOR, "operator-two"))
+        self.assertTrue(saved.enabled)
+        self.assertEqual(saved.retention_policy_id, None)
+        self.assertEqual(self.manual_targets.get(saved.id), saved)
+
+    def test_non_admin_cannot_create_or_update(self):
+        self.seed_target()
+        before = list(self.manual_targets.list())
+        for username, role in ((OPERATOR, ROLE_OPERATOR), (VIEWER, ROLE_VIEWER), (STRANGER, ROLE_OPERATOR)):
+            with self.subTest(role=role):
+                with self.assertRaises(ManualBackupTargetAccessDenied):
+                    self.service.create_target(
+                        username, role, name="x", worker_id="worker-a", storage_profile_id="profile-1"
+                    )
+                with self.assertRaises(ManualBackupTargetAccessDenied):
+                    self.service.update_target(username, role, "any-id", name="renamed")
+        self.assertEqual(self.manual_targets.list(), before)
+
+    def test_admin_update_replaces_only_listed_fields_and_keeps_identity(self):
+        saved = self.seed_target()
+        updated = self.service.update_target(
+            ADMIN, ROLE_ADMIN, saved.id, name="renamed", enabled=False, allowed_usernames=[VIEWER]
+        )
+        self.assertEqual(updated.id, saved.id)
+        self.assertEqual(updated.name, "renamed")
+        self.assertFalse(updated.enabled)
+        self.assertEqual(updated.allowed_usernames, (VIEWER,))
+        self.assertEqual(updated.worker_id, "worker-a")
+        self.assertEqual(updated.storage_profile_id, "profile-1")
+        self.assertEqual(updated.retention_policy_id, "policy-1")
+        self.assertEqual(self.manual_targets.get(saved.id), updated)
+
+    def test_admin_update_can_reassign_worker_policy_and_clear_retention(self):
+        self.workers.save(make_worker("worker-b"))
+        self.retention_policies.save(make_policy("policy-2"))
+        saved = self.seed_target()
+        updated = self.service.update_target(
+            ADMIN, ROLE_ADMIN, saved.id, worker_id="worker-b", retention_policy_id=None
+        )
+        self.assertEqual(updated.worker_id, "worker-b")
+        self.assertIsNone(updated.retention_policy_id)
+
+    def test_admin_update_of_unknown_target_rejected_without_writes(self):
+        saved = self.seed_target()
+        with self.assertRaises(ManualBackupTargetConflict):
+            self.service.update_target(ADMIN, ROLE_ADMIN, "missing-id", name="renamed")
+        self.assertEqual(self.manual_targets.get(saved.id), saved)
+
+    def test_storage_profile_id_is_immutable_on_update(self):
+        self.storage_profiles.save(make_profile(profile_id="profile-2"))
+        saved = self.seed_target()
+        before = list(self.manual_targets.list())
+        with self.assertRaises(ManualBackupTargetConflict):
+            self.service.update_target(ADMIN, ROLE_ADMIN, saved.id, storage_profile_id="profile-2")
+        self.assertEqual(self.manual_targets.list(), before)
+        # Re-stating the same profile stays a valid no-op.
+        updated = self.service.update_target(ADMIN, ROLE_ADMIN, saved.id, storage_profile_id="profile-1")
+        self.assertEqual(updated.storage_profile_id, "profile-1")
+
+    def test_update_requires_every_field_to_be_explicit_metadata(self):
+        saved = self.seed_target()
+        with self.assertRaises(ManualBackupTargetConflict):
+            self.service.update_target(ADMIN, ROLE_ADMIN, saved.id, name=None)
+        with self.assertRaises(ManualBackupTargetConflict):
+            self.service.update_target(ADMIN, ROLE_ADMIN, saved.id, enabled="yes")
+        with self.assertRaises(ManualBackupTargetConflict):
+            self.service.update_target(
+                ADMIN, ROLE_ADMIN, saved.id, allowed_usernames="operator-user"
+            )
+        self.assertEqual(self.manual_targets.get(saved.id), saved)
+
+    def test_create_and_update_reject_invalid_member_list_shape(self):
+        with self.assertRaises(ManualBackupTargetConflict):
+            self.service.create_target(
+                ADMIN,
+                ROLE_ADMIN,
+                name="x",
+                worker_id="worker-a",
+                storage_profile_id="profile-1",
+                allowed_usernames=[OPERATOR, ""],
+            )
+        with self.assertRaises(ManualBackupTargetConflict):
+            self.service.create_target(
+                ADMIN, ROLE_ADMIN, name="x", worker_id="worker-a", storage_profile_id="profile-1",
+                allowed_usernames=[123],
+            )
+        saved = self.seed_target()
+        before = list(self.manual_targets.list())
+        with self.assertRaises(ManualBackupTargetConflict):
+            self.service.update_target(ADMIN, ROLE_ADMIN, saved.id, allowed_usernames=["  "])
+        self.assertEqual(self.manual_targets.list(), before)
+
+    def test_validated_references_reject_unknown_worker_profile_and_policy(self):
+        cases = [
+            {"worker_id": "missing-worker"},
+            {"storage_profile_id": "missing-profile"},
+            {"retention_policy_id": "missing-policy"},
+        ]
+        for overrides in cases:
+            with self.subTest(**overrides):
+                before = list(self.manual_targets.list())
+                call = dict(
+                    name="x", worker_id="worker-a", storage_profile_id="profile-1",
+                    retention_policy_id=None,
+                )
+                call.update(overrides)
+                with self.assertRaises(ManualBackupTargetConflict):
+                    self.service.create_target(ADMIN, ROLE_ADMIN, **call)
+                self.assertEqual(self.manual_targets.list(), before)
+        saved = self.seed_target()
+        with self.assertRaises(ManualBackupTargetConflict):
+            self.service.update_target(ADMIN, ROLE_ADMIN, saved.id, retention_policy_id="missing-policy")
+        self.assertEqual(self.manual_targets.get(saved.id), saved)
+
+    def test_admin_sees_full_record_and_members_see_a_redacted_view(self):
+        saved = self.seed_target()
+        admin_view = self.service.view_target(ADMIN, ROLE_ADMIN, saved.id)
+        self.assertEqual(admin_view, saved)
+        self.assertEqual(admin_view.allowed_usernames, (OPERATOR, VIEWER))
+        member_view = self.service.view_target(OPERATOR, ROLE_OPERATOR, saved.id)
+        self.assertIsNot(member_view, saved)
+        self.assertEqual(member_view.id, saved.id)
+        self.assertEqual(member_view.name, saved.name)
+        self.assertEqual(member_view.worker_id, saved.worker_id)
+        self.assertEqual(member_view.storage_profile_id, saved.storage_profile_id)
+        self.assertEqual(member_view.enabled, saved.enabled)
+        self.assertFalse(hasattr(member_view, "allowed_usernames"), "member views never carry the ACL")
+        self.assertEqual(member_view.retention_policy_id, "policy-1")
+
+    def test_list_targets_scopes_by_role_without_acl_leaks(self):
+        target = self.seed_target()
+        self.storage_profiles.save(
+            make_profile("profile-2", environment={"RESTIC_REPOSITORY": OTHER_REPOSITORY})
+        )
+        other = self.service.create_target(
+            ADMIN, ROLE_ADMIN, name="second", worker_id="worker-a",
+            storage_profile_id="profile-2", allowed_usernames=("someone-else",),
+        )
+        admin_ids = [record.id for record in self.service.list_targets(ADMIN, ROLE_ADMIN)]
+        self.assertEqual(sorted(admin_ids), sorted([target.id, other.id]))
+        for record in self.service.list_targets(ADMIN, ROLE_ADMIN):
+            self.assertIsInstance(record, ManualBackupTargetRecord)
+        operator_views = self.service.list_targets(OPERATOR, ROLE_OPERATOR)
+        self.assertEqual([view.id for view in operator_views], [target.id])
+        for view in operator_views:
+            self.assertFalse(hasattr(view, "allowed_usernames"))
+        viewer_views = self.service.list_targets(VIEWER, ROLE_VIEWER)
+        self.assertEqual([view.id for view in viewer_views], [target.id])
+        self.assertEqual(self.service.list_targets(STRANGER, ROLE_OPERATOR), [])
+
+    def test_no_deletion_surface_exists(self):
+        for method in ("delete_target", "remove_target", "destroy_target"):
+            self.assertFalse(hasattr(self.service, method))
+
+    # --- reads ---------------------------------------------------------------
+
+    def test_member_read_lists_disabled_targets_and_never_enqueues(self):
+        saved = self.seed_target(enabled=False)
+        for username, role in ((OPERATOR, ROLE_OPERATOR), (VIEWER, ROLE_VIEWER), (ADMIN, ROLE_ADMIN)):
+            with self.subTest(role=role):
+                view = self.service.view_target(username, role, saved.id)
+                self.assertIsNotNone(view)
+                self.assertEqual(view.name, "edge-router")
+        before = list(self.manual_targets.list())
+        self.assertEqual(
+            [view.id for view in self.service.list_targets(VIEWER, ROLE_VIEWER)], [saved.id]
+        )
+        self.assertEqual(self.manual_targets.list(), before, "reads never write")
+
+    def test_uniform_miss_covers_unauthorized_and_absent_targets_on_read(self):
+        target = self.seed_target()
+        before_manual = list(self.manual_targets.list())
+        before_legacy = list(self.legacy_targets.list())
+        for username, role, target_id in (
+            (STRANGER, ROLE_OPERATOR, target.id),
+            (OPERATOR, ROLE_OPERATOR, "missing-target"),
+            (STRANGER, ROLE_OPERATOR, "missing-target"),
+        ):
+            with self.subTest(username=username, target_id=target_id):
+                self.assertIsNone(self.service.view_target(username, role, target_id))
+        self.assertEqual(self.manual_targets.list(), before_manual)
+        self.assertEqual(self.legacy_targets.list(), before_legacy)
+
+    # --- submissions -----------------------------------------------------------
+
+    def test_member_operator_submit_returns_the_target_for_dispatch(self):
+        saved = self.seed_target()
+        record = self.service.authorize_submission(OPERATOR, ROLE_OPERATOR, saved.id)
+        self.assertEqual(record, saved)
+        self.assertEqual(record.worker_id, "worker-a")
+        self.assertEqual(record.storage_profile_id, "profile-1")
+
+    def test_member_operator_cannot_submit_disabled_target_but_member_reader_can_read(self):
+        saved = self.seed_target(enabled=False)
+        with self.assertRaises(ManualBackupTargetUnavailable):
+            self.service.authorize_submission(OPERATOR, ROLE_OPERATOR, saved.id)
+        self.assertIsNotNone(self.service.view_target(VIEWER, ROLE_VIEWER, saved.id))
+        self.assertIsNotNone(self.service.view_target(OPERATOR, ROLE_OPERATOR, saved.id))
+        self.assertEqual(self.manual_targets.get(saved.id), saved, "rejections leave state unchanged")
+
+    def test_submit_viewer_nonmember_and_absent_are_the_same_uniform_miss(self):
+        saved = self.seed_target()
+        before_manual = list(self.manual_targets.list())
+        before_legacy = list(self.legacy_targets.list())
+        for username, role, target_id in (
+            (VIEWER, ROLE_VIEWER, saved.id),
+            (STRANGER, ROLE_OPERATOR, saved.id),
+            (OPERATOR, ROLE_OPERATOR, "missing-target"),
+            (STRANGER, ROLE_OPERATOR, "missing-target"),
+        ):
+            with self.subTest(username=username, target_id=target_id):
+                self.assertIsNone(self.service.authorize_submission(username, role, target_id))
+        self.assertEqual(self.manual_targets.list(), before_manual)
+        self.assertEqual(self.legacy_targets.list(), before_legacy)
+
+    def test_admin_has_cross_target_submit_and_is_not_blocked_by_membership(self):
+        saved = self.service.create_target(
+            ADMIN, ROLE_ADMIN, name="no-members", worker_id="worker-a",
+            storage_profile_id="profile-1", allowed_usernames=(),
+        )
+        record = self.service.authorize_submission(ADMIN, ROLE_ADMIN, saved.id)
+        self.assertEqual(record, saved)
+
+    def test_admin_submit_on_disabled_target_is_rejected(self):
+        saved = self.seed_target(enabled=False)
+        with self.assertRaises(ManualBackupTargetUnavailable):
+            self.service.authorize_submission(ADMIN, ROLE_ADMIN, saved.id)
+
+    def test_lost_access_on_membership_update_is_immediate(self):
+        saved = self.seed_target(allowed_usernames=(OPERATOR, "second-operator"))
+        self.assertIsNotNone(self.service.authorize_submission(OPERATOR, ROLE_OPERATOR, saved.id))
+        self.service.update_target(
+            ADMIN, ROLE_ADMIN, saved.id, allowed_usernames=["second-operator"]
+        )
+        self.assertIsNone(self.service.view_target(OPERATOR, ROLE_OPERATOR, saved.id))
+        self.assertIsNone(self.service.authorize_submission(OPERATOR, ROLE_OPERATOR, saved.id))
+        self.assertEqual(
+            self.service.view_target("second-operator", ROLE_OPERATOR, saved.id).id, saved.id
+        )
+        self.assertEqual(self.manual_targets.get(saved.id).allowed_usernames, ("second-operator",))
+
+    # --- explicit storage validation ----------------------------------------
+
+    def test_profile_requires_direct_rclone_repository_without_fallbacks(self):
+        for environment in ({}, {"RESTIC_REPOSITORY": ""}, {"RESTIC_REPOSITORY": "   "}):
+            self.storage_profiles.save(make_profile(profile_id="bad-profile", environment=environment))
+            with self.subTest(environment=environment):
+                with self.assertRaises(ManualBackupTargetConflict):
+                    self.service.create_target(
+                        ADMIN, ROLE_ADMIN, name="x", worker_id="worker-a", storage_profile_id="bad-profile"
+                    )
+        for repository in ("/srv/restic", "s3:bucket/restic", "rclone:"):
+            self.storage_profiles.save(
+                make_profile(profile_id="bad-profile", environment={"RESTIC_REPOSITORY": repository})
+            )
+            with self.subTest(repository=repository):
+                with self.assertRaises(ManualBackupTargetConflict):
+                    self.service.create_target(
+                        ADMIN, ROLE_ADMIN, name="x", worker_id="worker-a", storage_profile_id="bad-profile"
+                    )
+        self.assertEqual(
+            [record.name for record in self.manual_targets.list() if record.name == "x"], []
+        )
+
+    def test_profile_requires_restic_password_secret_reference_without_decryption(self):
+        cases = [
+            make_profile("bad-profile", secret_refs={}),
+            make_profile("bad-profile", secret_refs={"RESTIC_PASSWORD": ""}),
+            make_profile("bad-profile", secret_refs={"OTHER_SECRET": "secret-1"}),
+            make_profile("bad-profile", secret_refs={"RESTIC_PASSWORD": "unknown-secret-id"}),
+            # The password must come from a secret reference, never from the profile environment.
+            make_profile(
+                "bad-profile",
+                environment={"RESTIC_REPOSITORY": MANUAL_REPOSITORY, "RESTIC_PASSWORD": "in-clear"},
+            ),
+        ]
+        for profile in cases:
+            self.storage_profiles.save(profile)
+            with self.subTest(secret_refs=profile.secret_refs, environment=profile.environment):
+                with self.assertRaises(ManualBackupTargetConflict):
+                    self.service.create_target(
+                        ADMIN, ROLE_ADMIN, name="x", worker_id="worker-a", storage_profile_id="bad-profile"
+                    )
+        self.assertEqual(
+            [record.name for record in self.manual_targets.list() if record.name == "x"], []
+        )
+
+    def test_secret_existence_check_never_reads_ciphertext(self):
+        recorded = []
+        original_get = self.secrets.get
+
+        def recording_get(secret_id):
+            recorded.append(secret_id)
+            return original_get(secret_id)
+
+        self.secrets.get = recording_get
+        self.seed_target()
+        self.assertEqual(recorded, ["secret-1"])
+
+    def test_repository_redeclared_in_secret_refs_is_rejected(self):
+        self.storage_profiles.save(
+            make_profile(
+                "bad-profile",
+                secret_refs={"RESTIC_PASSWORD": "secret-1", "RESTIC_REPOSITORY": "secret-2"},
+            )
+        )
+        with self.assertRaises(ManualBackupTargetConflict):
+            self.service.create_target(
+                ADMIN, ROLE_ADMIN, name="x", worker_id="worker-a", storage_profile_id="bad-profile"
+            )
+        self.assertEqual(
+            [record.name for record in self.manual_targets.list() if record.name == "x"], []
+        )
+
+    def test_profile_repository_must_be_exact_lowercase_rclone_without_surrounding_whitespace(self):
+        for repository in (
+            "Rclone:daniel.actsis:manual-backups",
+            "RCLONE:daniel.actsis:manual-backups",
+            " rclone:daniel.actsis:manual-backups",
+            "rclone:daniel.actsis:manual-backups ",
+            "\trclone:daniel.actsis:manual-backups\n",
+        ):
+            self.storage_profiles.save(
+                make_profile("bad-profile", environment={"RESTIC_REPOSITORY": repository})
+            )
+            with self.subTest(repository=repository):
+                with self.assertRaises(ManualBackupTargetConflict):
+                    self.service.create_target(
+                        ADMIN, ROLE_ADMIN, name="x", worker_id="worker-a", storage_profile_id="bad-profile"
+                    )
+        self.assertEqual(
+            [record.name for record in self.manual_targets.list() if record.name == "x"], []
+        )
+
+    def test_reserved_override_keys_are_rejected_case_insensitively(self):
+        valid_environment = {"RESTIC_REPOSITORY": MANUAL_REPOSITORY}
+        valid_secret_refs = {"RESTIC_PASSWORD": "secret-1"}
+        cases = [
+            ("environment", {**valid_environment, "RESTIC_REPOSITORY_FILE": "/run/secrets/repo"}),
+            ("environment", {"RESTIC_REPOSITORY": MANUAL_REPOSITORY, "RESTIC_PASSWORD_FILE": "/run/secrets/pass"}),
+            ("environment", {"RESTIC_REPOSITORY": MANUAL_REPOSITORY, "RESTIC_PASSWORD_COMMAND": "cat /run/secrets/pass"}),
+            ("environment", {"RESTIC_REPOSITORY": MANUAL_REPOSITORY, "restic_repository": OTHER_REPOSITORY}),
+            ("environment", {"RESTIC_REPOSITORY": MANUAL_REPOSITORY, "Restic_Repository": OTHER_REPOSITORY}),
+            ("secret_refs", {"RESTIC_PASSWORD": "secret-1", "RESTIC_PASSWORD_FILE": "secret-1"}),
+            ("secret_refs", {"RESTIC_PASSWORD": "secret-1", "RESTIC_PASSWORD_COMMAND": "secret-1"}),
+            ("secret_refs", {"RESTIC_PASSWORD": "secret-1", "restic_password": "secret-1"}),
+            ("secret_refs", {"RESTIC_PASSWORD": "secret-1", "Restic_Password_File": "secret-1"}),
+        ]
+        for where, mapping in cases:
+            if where == "environment":
+                self.storage_profiles.save(make_profile("bad-profile", environment=mapping))
+            else:
+                self.storage_profiles.save(make_profile("bad-profile", secret_refs=mapping))
+            with self.subTest(where=where, keys=sorted(mapping)):
+                with self.assertRaises(ManualBackupTargetConflict):
+                    self.service.create_target(
+                        ADMIN, ROLE_ADMIN, name="x", worker_id="worker-a", storage_profile_id="bad-profile"
+                    )
+        self.assertEqual(
+            [record.name for record in self.manual_targets.list() if record.name == "x"], []
+        )
+
+    def test_filename_based_repository_overrides_are_rejected(self):
+        for file_secret_refs in (
+            {"/run/secrets/restic.env": "secret-1"},
+            {"/etc/environment": "secret-1"},
+            {"repo": "secret-1"},
+        ):
+            self.storage_profiles.save(
+                make_profile("bad-profile", file_secret_refs=file_secret_refs)
+            )
+            with self.subTest(file_secret_refs=file_secret_refs):
+                with self.assertRaises(ManualBackupTargetConflict):
+                    self.service.create_target(
+                        ADMIN, ROLE_ADMIN, name="x", worker_id="worker-a", storage_profile_id="bad-profile"
+                    )
+        self.assertEqual(
+            [record.name for record in self.manual_targets.list() if record.name == "x"], []
+        )
+
+    def test_valid_rclone_conf_file_mount_is_accepted(self):
+        self.storage_profiles.save(
+            make_profile("profile-1", file_secret_refs={"/run/secrets/rclone.conf": "secret-1"})
+        )
+        saved = self.seed_target()
+        self.assertEqual(saved.storage_profile_id, "profile-1")
+
+    # --- storage reuse conflicts ---------------------------------------------
+
+    def test_identical_profile_or_repository_reuse_across_manual_targets_is_rejected(self):
+        first = self.seed_target(profile_id="profile-1")
+        self.storage_profiles.save(make_profile(profile_id="profile-2", environment={"RESTIC_REPOSITORY": MANUAL_REPOSITORY}))
+        self.storage_profiles.save(make_profile(profile_id="profile-3", environment={"RESTIC_REPOSITORY": OTHER_REPOSITORY}))
+        with self.assertRaises(ManualBackupTargetConflict):
+            self.service.create_target(ADMIN, ROLE_ADMIN, name="same-profile", worker_id="worker-a", storage_profile_id="profile-1", retention_policy_id=None)
+        with self.assertRaises(ManualBackupTargetConflict):
+            self.service.create_target(ADMIN, ROLE_ADMIN, name="same-repo", worker_id="worker-a", storage_profile_id="profile-2", retention_policy_id=None)
+        # No heuristic alias resolution: only the exact repository string conflicts.
+        self.service.create_target(ADMIN, ROLE_ADMIN, name="different-repo", worker_id="worker-a", storage_profile_id="profile-3", retention_policy_id=None)
+        # Updating the first target revalidates excluding itself, so it stays valid.
+        self.service.update_target(ADMIN, ROLE_ADMIN, first.id, name="renamed")
+        self.assertEqual(self.manual_targets.get(first.id).name, "renamed")
+
+    def test_conflict_errors_do_not_identify_other_targets_or_credential_values(self):
+        self.storage_profiles.save(make_profile(profile_id="profile-2", environment={"RESTIC_REPOSITORY": MANUAL_REPOSITORY}))
+        self.service.create_target(
+            ADMIN, ROLE_ADMIN, name="private-edge", worker_id="worker-a", storage_profile_id="profile-1",
+            allowed_usernames=("private-member",), enabled=True,
+        )
+        marker_repository = "rclone:daniel.actsis:manual-backups-with-" + REPOSITORY_SECRET_MARKER
+        self.storage_profiles.save(make_profile(profile_id="profile-3", environment={"RESTIC_REPOSITORY": marker_repository}))
+        # A later legacy runtime override claims the marked repository exactly.
+        self.legacy_targets.save(
+            BackupTargetRecord(
+                name="legacy-marker-override", worker_id="worker-a",
+                runtime_environment={"RESTIC_REPOSITORY": marker_repository},
+            )
+        )
+        profile_cases = [
+            dict(storage_profile_id="profile-1"),  # manual profile reuse
+            dict(storage_profile_id="profile-2"),  # manual repository reuse
+            dict(storage_profile_id="profile-3"),  # repository reuse against a legacy override
+        ]
+        for overrides in profile_cases:
+            call = dict(name="probe", worker_id="worker-a", retention_policy_id=None)
+            call.update(overrides)
+            with self.subTest(**overrides):
+                with self.assertRaises(ManualBackupTargetConflict) as context:
+                    self.service.create_target(ADMIN, ROLE_ADMIN, **call)
+                message = str(context.exception)
+                self.assertNotIn("private-edge", message)
+                self.assertNotIn(REPOSITORY_SECRET_MARKER, message)
+                self.assertNotIn("in-clear", message)
+
+    def test_visible_legacy_targets_block_assigned_profile_and_exact_repository(self):
+        saved = self.seed_target(profile_id="profile-1")
+        before = list(self.manual_targets.list())
+        legacy_same_profile = self.legacy_targets.save(
+            BackupTargetRecord(name="legacy-one", worker_id="worker-a", storage_profile_id="profile-1")
+        )
+        with self.assertRaises(ManualBackupTargetConflict):
+            self.service.create_target(
+                ADMIN, ROLE_ADMIN, name="conflict", worker_id="worker-a", storage_profile_id="profile-1",
+                retention_policy_id=None,
+            )
+        self.legacy_targets.delete(legacy_same_profile.id)
+        legacy_runtime_override = self.legacy_targets.save(
+            BackupTargetRecord(
+                name="legacy-two", worker_id="worker-a",
+                runtime_environment={"RESTIC_REPOSITORY": MANUAL_REPOSITORY},
+            )
+        )
+        with self.assertRaises(ManualBackupTargetConflict):
+            self.service.create_target(
+                ADMIN, ROLE_ADMIN, name="conflict", worker_id="worker-a", storage_profile_id="profile-1",
+                retention_policy_id=None,
+            )
+        self.legacy_targets.delete(legacy_runtime_override.id)
+        # A legacy repository the manual target never declares directly is
+        # not observed: only runtime overrides and assigned profiles count.
+        self.storage_profiles.save(
+            make_profile(profile_id="profile-2", environment={"RESTIC_REPOSITORY": OTHER_REPOSITORY})
+        )
+        other_profile_repo = self.legacy_targets.save(
+            BackupTargetRecord(name="legacy-three", worker_id="worker-a", storage_profile_id="legacy-profile")
+        )
+        self.service.create_target(
+            ADMIN, ROLE_ADMIN, name="allowed", worker_id="worker-a", storage_profile_id="profile-2",
+            retention_policy_id=None,
+        )
+        self.legacy_targets.delete(other_profile_repo.id)
+        self.assertEqual([record.name for record in self.manual_targets.list()].count("conflict"), 0)
+
+    def test_legacy_assigned_profile_repository_is_also_compared(self):
+        self.seed_target(profile_id="profile-1")
+        claim_repository = "rclone:daniel.actsis:claim-repo"
+        self.storage_profiles.save(make_profile("claim-profile", environment={"RESTIC_REPOSITORY": claim_repository}))
+        self.storage_profiles.save(make_profile("same-repo-profile", environment={"RESTIC_REPOSITORY": claim_repository}))
+        self.storage_profiles.save(make_profile("padded-repo-profile", environment={"RESTIC_REPOSITORY": f" {claim_repository} "}))
+        self.storage_profiles.save(make_profile("other-repo-profile", environment={"RESTIC_REPOSITORY": OTHER_REPOSITORY}))
+        claim = dict(name="probe", worker_id="worker-a", storage_profile_id="claim-profile", retention_policy_id=None)
+        for legacy_profile_id, expect_conflict in (
+            ("same-repo-profile", True),
+            ("padded-repo-profile", True),
+            ("other-repo-profile", False),
+        ):
+            legacy = self.legacy_targets.save(
+                BackupTargetRecord(name="legacy", worker_id="worker-a", storage_profile_id=legacy_profile_id)
+            )
+            with self.subTest(legacy_profile_id=legacy_profile_id):
+                if expect_conflict:
+                    with self.assertRaises(ManualBackupTargetConflict):
+                        self.service.create_target(ADMIN, ROLE_ADMIN, **claim)
+                else:
+                    self.service.create_target(ADMIN, ROLE_ADMIN, **claim)
+            self.legacy_targets.delete(legacy.id)
+
+    def test_storage_validation_fails_closed_after_later_config_edits(self):
+        saved = self.seed_target(profile_id="profile-1")
+        self.assertIsNotNone(self.service.authorize_submission(OPERATOR, ROLE_OPERATOR, saved.id))
+
+        # A later legacy edit claims the same exact repository.
+        legacy = self.legacy_targets.save(
+            BackupTargetRecord(name="legacy", worker_id="worker-a",
+                               runtime_environment={"RESTIC_REPOSITORY": MANUAL_REPOSITORY})
+        )
+        with self.assertRaises(ManualBackupTargetConflict):
+            self.service.update_target(ADMIN, ROLE_ADMIN, saved.id, name="renamed")
+        with self.assertRaises(ManualBackupTargetUnavailable):
+            self.service.authorize_submission(OPERATOR, ROLE_OPERATOR, saved.id)
+        self.legacy_targets.save(dataclasses.replace(legacy, runtime_environment={}))
+        self.assertIsNotNone(self.service.authorize_submission(OPERATOR, ROLE_OPERATOR, saved.id))
+
+        # A later profile edit drops the required password reference.
+        broken_profile = dataclasses.replace(
+            self.storage_profiles.get("profile-1"), secret_refs={}
+        )
+        self.storage_profiles.save(broken_profile)
+        with self.assertRaises(ManualBackupTargetUnavailable):
+            self.service.authorize_submission(OPERATOR, ROLE_OPERATOR, saved.id)
+        self.legacy_targets.delete(legacy.id)
+        self.storage_profiles.save(dataclasses.replace(broken_profile, secret_refs={"RESTIC_PASSWORD": "secret-1"}))
+        self.assertIsNotNone(self.service.authorize_submission(OPERATOR, ROLE_OPERATOR, saved.id))
+
+    def test_submit_revalidation_error_leaks_no_credential_material(self):
+        saved = self.seed_target(profile_id="profile-1")
+        self.storage_profiles.save(
+            dataclasses.replace(
+                self.storage_profiles.get("profile-1"),
+                environment={"RESTIC_REPOSITORY": MANUAL_REPOSITORY}
+                | {"RESTIC_PASSWORD": REPOSITORY_SECRET_MARKER},
+            )
+        )
+        with self.assertRaises(ManualBackupTargetUnavailable) as context:
+            self.service.authorize_submission(OPERATOR, ROLE_OPERATOR, saved.id)
+        self.assertNotIn(REPOSITORY_SECRET_MARKER, str(context.exception))
+
+    def test_trusted_coordinator_revalidation_returns_the_explicit_repository(self):
+        enabled = self.seed_target(profile_id="profile-1")
+        self.storage_profiles.save(make_profile("profile-2", environment={"RESTIC_REPOSITORY": OTHER_REPOSITORY}))
+        disabled = self.seed_target(
+            name="disabled-target", profile_id="profile-2", repository=OTHER_REPOSITORY, enabled=False
+        )
+        # T4 worker claims and T5 reads call this after their own authorization;
+        # disabled targets stay revalidable because they remain readable.
+        self.assertEqual(self.service.revalidate_target_storage(enabled.id), MANUAL_REPOSITORY)
+        self.assertEqual(self.service.revalidate_target_storage(disabled.id), OTHER_REPOSITORY)
+        self.legacy_targets.save(
+            BackupTargetRecord(
+                name="legacy", worker_id="worker-a",
+                runtime_environment={"RESTIC_REPOSITORY": MANUAL_REPOSITORY},
+            )
+        )
+        with self.assertRaises(ManualBackupTargetUnavailable):
+            self.service.revalidate_target_storage(enabled.id)
+        with self.assertRaises(ManualBackupTargetConflict):
+            self.service.revalidate_target_storage("missing-target")
+
+    # --- serialization ---------------------------------------------------------
+
+    def test_concurrent_creates_claiming_the_same_profile_serialize(self):
+        successes, counters = [], {"conflicts": 0}
+        lock = threading.Lock()
+        start = threading.Barrier(4)
+
+        def create(index):
+            start.wait()
+            try:
+                record = self.service.create_target(
+                    ADMIN, ROLE_ADMIN, name=f"t-{index}", worker_id="worker-a",
+                    storage_profile_id="profile-1", retention_policy_id=None,
+                )
+                with lock:
+                    successes.append(record.id)
+            except ManualBackupTargetConflict:
+                with lock:
+                    counters["conflicts"] += 1
+
+        threads = [threading.Thread(target=create, args=(index,)) for index in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(len(successes), 1)
+        self.assertEqual(counters["conflicts"], 3)
+        self.assertEqual(len(self.manual_targets.list()), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

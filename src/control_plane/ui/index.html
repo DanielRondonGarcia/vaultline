@@ -2224,12 +2224,12 @@ docker compose up -d
           <form id="manualTargetCreateForm">
             <div class="form-grid">
               <div class="field"><label for="manualCreateName">Nombre</label><input id="manualCreateName" required /></div>
-              <div class="field"><label for="manualCreateStorage">Storage profile (rclone exclusivo)</label><select id="manualCreateStorage" ${(state.storageProfiles || []).length ? "" : "disabled"}>${storageOptions}</select></div>
+              <div class="field"><label for="manualCreateStorage">Storage profile</label><select id="manualCreateStorage" ${(state.storageProfiles || []).length ? "" : "disabled"}>${storageOptions}</select></div>
               <div class="field"><label for="manualCreateRetention">Retencion (opcional)</label><select id="manualCreateRetention">${retentionOptions}</select></div>
               <div class="field"><label for="manualCreateUsers">Usuarios autorizados (separados por coma, opcional)</label><input id="manualCreateUsers" /></div>
               <div class="field"><label for="manualCreateEnabled">Habilitado</label><input id="manualCreateEnabled" type="checkbox" checked /></div>
             </div>
-            <div class="helper">Usa un perfil rclone de Storage. Si no tiene un repositorio explícito, Vaultline combina el remoto del perfil con la ruta base de Settings y reserva un repositorio exclusivo para este destino.</div>
+            <div class="helper">Usa cualquier perfil rclone de Storage. Vaultline reserva un repositorio exclusivo para este destino aunque el perfil lo compartan otros backups.</div>
             ${workerId ? "" : `<div class="helper" role="status">${MANUAL_BACKUP_EXECUTOR_UNAVAILABLE}</div>`}
             <div class="btn-row"><button type="submit" class="btn primary sm" id="manualCreateSubmit"${workerId ? "" : " disabled"}>Crear target</button></div>
             <div id="manualCreateError" class="form-error" role="alert" style="display:none;"></div>

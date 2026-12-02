@@ -13,14 +13,16 @@ Design limits the caller must keep in mind:
   runtime paths are never stored here; submissions are only *authorized* —
   enqueue, dispatch, staged byte transfer and version publication belong to
   other slices (T4).
-- The storage profile must declare its rclone repository directly and without
-  surrounding whitespace. Only the scheme is lowercased for the worker; the
-  rest is passed verbatim. The global settings,
-  host configuration and heuristic remote-alias resolution are never
-  consulted, reserved credential-override keys are rejected case-insensitively
-  in both profile maps, and different rclone aliases can never prove actual
-  storage separation — only exact, directly observable configuration values
-  are compared for reuse.
+- A Storage profile is an rclone adapter and may back any number of regular
+  and manual targets; sharing it is allowed. What stays exclusive is the
+  *repository*: a manual target keeps an observable path nobody else uses.
+  Comparisons cover every other visible manual target's direct profile
+  declaration or its derived ``manual-targets/<other id>`` composition, and —
+  for legacy targets — their assigned profile repository, an explicit runtime
+  repository override, and, where injected, the legacy target's observably
+  resolved effective repository. Different rclone aliases can never prove
+  actual storage separation — only exact, directly observable configuration
+  values are compared for reuse.
 - S1: an rclone profile that does not declare ``RESTIC_REPOSITORY`` at all
   resolves instead through three trusted, injected components only: the
   Control Plane's own profile-scoped rclone.conf resolution reduced to the
@@ -242,7 +244,7 @@ class ManualBackupTargetService:
                 enabled=enabled,
             )
             identity = self._validated_profile(storage_profile_id, target_id=record.id)
-            self._assert_storage_is_exclusive(storage_profile_id, identity)
+            self._assert_storage_is_exclusive(identity)
             return self.manual_targets.save(record)
 
     def update_target(
@@ -299,7 +301,7 @@ class ManualBackupTargetService:
             )
             identity = self._validated_profile(existing.storage_profile_id, target_id=updated.id)
             self._assert_storage_is_exclusive(
-                existing.storage_profile_id, identity, exclude_target_id=updated.id
+                identity, exclude_target_id=updated.id
             )
             # Revalidate against the current configuration so a later edit
             # elsewhere (profile or a legacy target) fails closed.
@@ -400,7 +402,7 @@ class ManualBackupTargetService:
         try:
             identity = self._validated_profile(target.storage_profile_id, target_id=target.id)
             self._assert_storage_is_exclusive(
-                target.storage_profile_id, identity, exclude_target_id=target.id
+                identity, exclude_target_id=target.id
             )
         except ManualBackupTargetConflict as error:
             raise ManualBackupTargetUnavailable(str(error)) from error
@@ -688,21 +690,22 @@ class ManualBackupTargetService:
 
     def _assert_storage_is_exclusive(
         self,
-        profile_id: str,
         identity: ManualBackupStorageIdentity,
         *,
         exclude_target_id: Optional[str] = None,
     ) -> None:
-        """Reject directly observable reuse across all other visible targets.
+        """Reject directly observable repository reuse across all other targets.
 
-        Only directly observable values are compared after normalizing
-        surrounding whitespace and the rclone scheme in stored records: the assigned
-        profile identifier, the full repository of every other manual target
-        (its direct profile declaration, or its derived
-        ``manual-targets/<other id>`` composition), and — for legacy targets —
-        directly configured assigned profile repositories, a legacy target's
-        explicit runtime repository override, and where injected, the legacy
-        target's observably resolved effective repository. Different rclone
+        A Storage profile is an rclone adapter and may back any number of
+        regular and manual targets; sharing it is allowed. What stays
+        exclusive is the *repository*: a manual target keeps an observable
+        path nobody else uses. Comparisons cover every other visible manual
+        target's direct profile declaration or its derived
+        ``manual-targets/<other id>`` composition, and — for legacy targets —
+        their assigned profile repository, an explicit runtime repository
+        override, and, where injected, the legacy target's observably resolved
+        effective repository. Values are compared after normalizing
+        surrounding whitespace and the rclone scheme. Different rclone
         aliases cannot prove upstream storage separation, so they are neither
         trusted nor resolved heuristically; unresolvable collaborators simply
         cannot observe a value and never invent one.
@@ -711,20 +714,12 @@ class ManualBackupTargetService:
         for other in self.manual_targets.list():
             if exclude_target_id is not None and other.id == exclude_target_id:
                 continue
-            if other.storage_profile_id == profile_id:
-                raise ManualBackupTargetConflict(
-                    "this storage profile is already assigned to another manual backup target"
-                )
             other_repository = self._observable_repository(other.storage_profile_id, other.id)
             if other_repository is not None and other_repository == claimed:
                 raise ManualBackupTargetConflict(
                     "this repository is already assigned to another manual backup target"
                 )
         for legacy in self.legacy_targets.list():
-            if legacy.storage_profile_id == profile_id:
-                raise ManualBackupTargetConflict(
-                    "this storage profile is already assigned to another backup target"
-                )
             legacy_repository = self._direct_repository(legacy.storage_profile_id)
             if legacy_repository == claimed:
                 raise ManualBackupTargetConflict(

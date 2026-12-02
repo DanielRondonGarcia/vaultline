@@ -1043,9 +1043,6 @@ class ManualBackupDerivedRepositoryTests(unittest.TestCase):
     def test_derived_targets_stay_exclusive_across_profiles_and_repositories(self):
         first = self.create_derived("derived-profile")
         derived_repo = self.derived_repository(first)
-        # The same profile is never assigned twice.
-        with self.assertRaises(ManualBackupTargetConflict):
-            self.create_derived("derived-profile")
         # A different derived profile resolves to a distinct immutable path.
         second = self.create_derived("derived-profile-b", name="second")
         self.assertNotEqual(self.service.revalidate_target_storage(first.id), self.service.revalidate_target_storage(second.id))
@@ -1054,7 +1051,7 @@ class ManualBackupDerivedRepositoryTests(unittest.TestCase):
             make_profile("explicit-copy", environment={"RESTIC_REPOSITORY": derived_repo})
         )
         with self.assertRaises(ManualBackupTargetConflict):
-            self.create_derived("explicit-copy", name="explicit")
+            self.create_derived("explicit-copy", name="explicit", storage_profile_id="explicit-copy")
         self.assertEqual(len(self.manual_targets.list()), 2)
 
     def test_derived_repository_revalidation_fails_closed_on_legacy_overrides(self):

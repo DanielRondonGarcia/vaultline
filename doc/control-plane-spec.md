@@ -414,6 +414,8 @@ Los targets de backup manuales viven fuera de la tabla `targets`: el listado gen
 
 ##### Almacenamiento de un destino manual
 
+Un perfil rclone de **Storage** es un adaptador y puede usarse a la vez en targets normales y manuales; compartirlo está permitido. Lo exclusivo es el *repositorio*: cada destino manual mantiene una ruta que ningún otro target usa.
+
 Para un perfil rclone estándar, Vaultline utiliza su propio `rclone.conf` y la ruta base de Restic en **Settings**. Si el perfil no declara `RESTIC_REPOSITORY`, el repositorio queda bajo `<ruta-base>/manual-targets/<id-del-destino>` en el remoto de ese perfil; cambiar el nombre del destino no cambia su ruta. El secreto de contraseña de Restic del perfil tiene prioridad y, solo en este modo, puede usarse la referencia predeterminada de Settings. No se sustituye el remoto del perfil por el rclone global. En el primer respaldo, el worker puede inicializar este repositorio si aún no existe. Si Restic informa que ya existe, el worker verifica el acceso con la contraseña configurada y no lo reemplaza.
 
 Si el perfil declara `RESTIC_REPOSITORY`, se valida y usa ese valor. El perfil debe incluir su propia referencia de contraseña y el repositorio debe estar inicializado. El prefijo `rclone:` se normaliza, pero la ruta y el remoto conservan su escritura. Los destinos de equipos aislados necesitan acceso separado también en el proveedor de almacenamiento; la ruta por sí sola no sustituye permisos separados.

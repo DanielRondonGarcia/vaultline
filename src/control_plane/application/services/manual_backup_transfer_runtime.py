@@ -1,0 +1,192 @@
+"""Application-side runtime wiring for the manual backup transfer.
+
+Assembles the submission coordinator (``ManualBackupSubmissionService``)
+over an application's real repositories and validated collaborators, owns the
+application-scoped upload back-pressure slots and the idle purge lane that
+expires staged volatile data independently of HTTP requests.
+
+Boundary of this unit:
+
+- no HTTP lives here — the request surface is ``manual_backup_transfer_http``;
+- actual worker execution and terminal publication belong to their own
+  work unit;
+- the fingerprint resolver revalidates the target's storage through the
+  manual-target authorization service and hashes identifiers only (profile
+  binding, repository value and current credential/file secret references):
+  no secret is ever decrypted, materialized or returned;
+- worker dispatch eligibility reuses the Control Plane service's existing
+  ``is_worker_eligible`` validator unchanged.
+"""
+
+import hashlib
+import json
+import logging
+import threading
+from datetime import datetime, timezone
+from typing import Optional
+
+from src.control_plane.application.services.manual_backup_staging import (
+    ManualBackupStaging,
+)
+from src.control_plane.application.services.manual_backup_submissions import (
+    ManualBackupSubmissionService,
+)
+from src.control_plane.application.services.manual_backup_targets import (
+    RESTIC_PASSWORD_SECRET_REF,
+)
+
+#: At most this many manual export uploads may be in flight (body read up to
+#: the staging handoff) for the whole application; a fifth gets a nonblocking
+#: 503 instead of competing for bounded memory and the staging quota.
+MAX_INFLIGHT_MANUAL_UPLOADS = 4
+
+#: Idle purge cadence: expired staged data is erased periodically, whether or
+#: not any request ever arrives.
+MANUAL_PURGE_INTERVAL_SECONDS = 60
+
+logger = logging.getLogger(__name__)
+
+
+def resolve_manual_backup_repository_identity(target_service, target) -> Optional[str]:
+    """Trusted storage fingerprint: revalidate, then hash safe identities.
+
+    Fails closed (``None``) for any stale, conflicting or unvalidatable
+    configuration. The identity covers the explicit profile binding, the
+    directly declared repository value, the RESTIC_PASSWORD secret reference
+    and the current file secret reference identities; only identifiers are
+    hashed — never secret content, never its decrypted return value. File
+    reference paths are administrative aliases: only their normalized
+    ``basename`` participates, so an equivalent path does not invalidate a
+    live lease while a different configuration does.
+    """
+    try:
+        repository = target_service.revalidate_target_storage(target.id)
+        profile = target_service.storage_profiles.get(target.storage_profile_id)
+        if profile is None or not isinstance(repository, str) or not repository:
+            return None
+        secret_refs = profile.secret_refs if isinstance(profile.secret_refs, dict) else {}
+        file_secret_refs = profile.file_secret_refs if isinstance(profile.file_secret_refs, dict) else {}
+        password_ref = secret_refs.get(RESTIC_PASSWORD_SECRET_REF)
+        if not isinstance(password_ref, str) or not password_ref.strip():
+            return None
+        files = sorted(
+            f"{str(path).strip().rstrip('/').rpartition('/')[2].casefold()}={file_ref.strip()}"
+            for path, file_ref in file_secret_refs.items()
+            if isinstance(file_ref, str) and file_ref.strip()
+        )
+        identity = {
+            "profile": target.storage_profile_id,
+            "repository": repository,
+            "password_ref": password_ref.strip(),
+            "file_refs": files,
+        }
+        return hashlib.sha256(
+            json.dumps(identity, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+    except Exception:
+        return None
+
+
+def _eligible_worker_validator(control_plane_service):
+    """Reuse the existing eligibility validator unchanged (fail closed)."""
+
+    def eligible(worker_id: str) -> bool:
+        return bool(control_plane_service.is_worker_eligible(worker_id))
+
+    return eligible
+
+
+class ManualBackupTransferRuntime:
+    """Upload slots plus the request-independent idle purge lane."""
+
+    def __init__(
+        self,
+        submissions: ManualBackupSubmissionService,
+        *,
+        max_inflight_uploads: int = MAX_INFLIGHT_MANUAL_UPLOADS,
+        purge_interval_seconds: float = MANUAL_PURGE_INTERVAL_SECONDS,
+    ):
+        self.submissions = submissions
+        self.max_inflight_uploads = max_inflight_uploads
+        self._upload_slots = threading.Semaphore(max_inflight_uploads)
+        if not isinstance(purge_interval_seconds, (int, float)) or purge_interval_seconds <= 0:
+            raise ValueError("purge_interval_seconds must be positive")
+        self._purge_interval = purge_interval_seconds
+        self._purge_thread: Optional[threading.Thread] = None
+        self._purge_stop = threading.Event()
+
+    # ---- upload backpressure -------------------------------------------------
+
+    def acquire_upload_slot(self) -> bool:
+        """Nonblocking slot acquire; one slot per in-flight upload."""
+        return self._upload_slots.acquire(blocking=False)
+
+    def release_upload_slot(self) -> None:
+        """Always paired in a finally block by the HTTP boundary."""
+        try:
+            self._upload_slots.release()
+        except ValueError:
+            pass
+
+    # ---- idle purge lane -------------------------------------------------------
+
+    def purge_once(self) -> int:
+        """One bounded pass of expired staged data; errors are contained."""
+        try:
+            return self.submissions.purge()
+        except Exception as error:
+            logger.error("manual backup idle purge failed (%s)", type(error).__name__)
+            return 0
+
+    def start_purge_lane(self) -> None:
+        if self._purge_thread is not None and self._purge_thread.is_alive():
+            return
+        self._purge_stop.clear()
+        self._purge_thread = threading.Thread(
+            target=self._purge_loop, daemon=True, name="cp-manual-backup-purge"
+        )
+        self._purge_thread.start()
+
+    def stop_purge_lane(self) -> None:
+        self._purge_stop.set()
+        if self._purge_thread is not None:
+            self._purge_thread.join(timeout=5)
+
+    def _purge_loop(self) -> None:
+        # The first pass waits one full interval: startup performs no scan.
+        if self._purge_stop.wait(self._purge_interval):
+            return
+        while not self._purge_stop.is_set():
+            self.purge_once()
+            if self._purge_stop.wait(self._purge_interval):
+                return
+
+
+def build_manual_backup_transfer_runtime(
+    control_plane_service,
+    *,
+    targets,
+    versions,
+    staging=None,
+    clock=None,
+    max_inflight_uploads: int = MAX_INFLIGHT_MANUAL_UPLOADS,
+    purge_interval_seconds: float = MANUAL_PURGE_INTERVAL_SECONDS,
+) -> ManualBackupTransferRuntime:
+    """Assemble the coordinator over the application's existing collaborators."""
+    submission_service = ManualBackupSubmissionService(
+        targets=targets,
+        manual_targets=targets.manual_targets,
+        versions=versions,
+        jobs=control_plane_service.job_repository,
+        staging=staging if staging is not None else ManualBackupStaging(),
+        repository_fingerprint=lambda target: resolve_manual_backup_repository_identity(
+            targets, target
+        ),
+        eligible_worker=_eligible_worker_validator(control_plane_service),
+        clock=clock if clock is not None else (lambda: datetime.now(timezone.utc)),
+    )
+    return ManualBackupTransferRuntime(
+        submission_service,
+        max_inflight_uploads=max_inflight_uploads,
+        purge_interval_seconds=purge_interval_seconds,
+    )

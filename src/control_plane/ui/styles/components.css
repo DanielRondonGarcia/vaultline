@@ -1457,6 +1457,31 @@ a.btn:focus-visible { outline: 0; box-shadow: 0 0 0 2px var(--background), 0 0 0
 .manual-config-meta-row:first-child { border-top: 0; padding-top: 0; }
 .manual-config-label { color: var(--muted-foreground); font-size: 12px; }
 .manual-config-value { text-align: right; overflow-wrap: anywhere; font-size: 13px; }
+/* Zona de riesgo del destino: accion admin-only de eliminación con
+   confirmación accesible; separada del resto de la Configuración. */
+.manual-danger-zone {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 6px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+.manual-danger-zone h4 { margin: 0; font-size: 13px; }
+.manual-danger-help { margin: 0; color: var(--muted-foreground); font-size: 12px; line-height: 1.5; }
+.manual-delete-target-modal { max-width: 480px; }
+.manual-delete-target-modal .modal-body { gap: 10px; }
+.manual-delete-target-modal .modal-body p { margin: 0; overflow-wrap: anywhere; }
+.manual-delete-target-modal #manualDeleteError { margin: 0; }
+.manual-delete-target-modal .modal-footer .btn { flex: 0 1 auto; }
+/* Durante el DELETE en vuelo × / Cancelar quedan deshabilitados. */
+.manual-delete-target-modal .modal-header .close:disabled { opacity: .45; cursor: not-allowed; }
+.manual-delete-target-modal .modal-header .close:hover:disabled { background: none; color: var(--muted-foreground); }
+@media (max-width: 640px) {
+  .manual-danger-zone .btn { width: 100%; min-height: 44px; }
+  .manual-delete-target-modal .modal-footer { gap: 8px; }
+  .manual-delete-target-modal .modal-footer .btn { flex: 1 1 120px; }
+}
 /* Vista previa: dialog accesible nativo, contenido solo por textContent. */
 dialog.manual-preview-dialog {
   width: min(560px, calc(100vw - 32px));

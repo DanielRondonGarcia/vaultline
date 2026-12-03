@@ -2006,6 +2006,7 @@ vaultline-worker service status`;
         <details class="form-section manual-config-details" id="manualTargetConfigSection"><summary>Configuración del destino</summary><div class="form-body">
           ${manualTargetConfigMetaMarkup(target)}
           ${manualEditFormMarkup(target)}
+          ${manualDeleteTargetZoneMarkup(target)}
         </div></details>`;
     }
 
@@ -2059,6 +2060,18 @@ vaultline-worker service status`;
       const raw = hash.slice("manualbackups/".length).split("/")[0];
       if (!raw) return null;
       try { return decodeURIComponent(raw); } catch (_) { return raw; }
+    }
+
+    function manualDeleteTargetZoneMarkup(target) {
+      // Accion de administrador (S2): vive dentro de la Configuración del
+      // destino, también para destinos deshabilitados; la guarda real
+      // (versiones confirmadas / trabajos en curso) es del backend.
+      return `
+          <div class="manual-danger-zone" id="manualDangerZone">
+            <h4>Eliminar destino</h4>
+            <p class="manual-danger-help">Solo se puede eliminar un destino sin versiones confirmadas ni trabajos en curso. Se elimina únicamente el destino en Vaultline: no se borra nada de Restic ni se toca el perfil de almacenamiento.</p>
+            <div class="btn-row"><button type="button" class="btn danger sm" id="manualDeleteTargetButton">Eliminar destino</button></div>
+          </div>`;
     }
 
     function manualTargetSubmissionStatusMarkup() {
@@ -2680,6 +2693,183 @@ vaultline-worker service status`;
       }
     }
 
+    // === Eliminación del destino manual (T2): acción admin con confirmación
+    // accesible y DELETE acotado con supresión de duplicados en vuelo. ===
+    const MANUAL_DELETE_FAILED = "manual-delete-failed";
+    const MANUAL_DELETE_NOTICES = {
+      hasVersions: "El destino todavía tiene versiones confirmadas: no se puede eliminar.",
+      hasActiveJobs: "El destino tiene trabajos en curso: espera a que finalicen antes de eliminarlo.",
+      missing: "Este destino ya no existe. Vuelve a la lista de destinos y actualízala.",
+      forbidden: "No tienes permiso para eliminar destinos.",
+      generic: "No se pudo eliminar el destino. Inténtalo de nuevo.",
+    };
+    let manualDeleteInFlight = null;
+
+    async function manualDeleteTargetRequest(path) {
+      const resp = await fetch(path, { method: "DELETE" });
+      if (resp.status === 401) { window.location.href = "/login"; throw new Error("auth"); }
+      if (resp.status === 204) return null;
+      let payload = null;
+      try { payload = await resp.json(); } catch (_) { payload = null; }
+      const error = new Error(MANUAL_DELETE_FAILED);
+      error.status = resp.status;
+      // Solo se conserva el código semantico del API (L3); los mensajes del
+      // servidor nunca llegan a la interfaz.
+      error.code = payload && typeof payload.code === "string" ? payload.code : null;
+      throw error;
+    }
+
+    async function deleteManualTarget(targetId, options = {}) {
+      // El destino es la llave de supresión: un DELETE idéntico en vuelo se
+      // reutiliza; jamás se emiten dos solicitudes iguales pendientes.
+      const key = String(targetId);
+      if (manualDeleteInFlight && manualDeleteInFlight.targetId === key) {
+        return manualDeleteInFlight.promise;
+      }
+      const deleteImpl = typeof options.deleteImpl === "function"
+        ? options.deleteImpl
+        : manualDeleteTargetRequest;
+      const promise = (async () => {
+        try {
+          // Solo la resolución del 204 sin cuerpo (deleteImpl resuelve) es
+          // éxito; todo estado HTTP fallido lanza sin hacer eco del servidor.
+          await deleteImpl(`/api/v1/manual-backup-targets/${encodeURIComponent(key)}`);
+          return { deleted: true };
+        } catch (error) {
+          if (error && error.message === "auth") throw error;
+          const wrapped = new Error(MANUAL_DELETE_FAILED);
+          wrapped.status = error && typeof error.status === "number" ? error.status : null;
+          wrapped.code = error && typeof error.code === "string" ? error.code : null;
+          throw wrapped;
+        }
+      })();
+      manualDeleteInFlight = { targetId: key, promise };
+      try {
+        return await promise;
+      } finally {
+        if (manualDeleteInFlight && manualDeleteInFlight.promise === promise) manualDeleteInFlight = null;
+      }
+    }
+
+    function manualDeleteTargetNotice(error) {
+      // Mensajes estáticos en español (L3): nunca se interpola la respuesta
+      // cruda del servidor.
+      const status = error && typeof error.status === "number" ? error.status : null;
+      const code = error && typeof error.code === "string" ? error.code : null;
+      if (status === 409 && code === "manual_backup_target_has_versions") return MANUAL_DELETE_NOTICES.hasVersions;
+      if (status === 409 && code === "manual_backup_target_has_active_jobs") return MANUAL_DELETE_NOTICES.hasActiveJobs;
+      if (status === 404) return MANUAL_DELETE_NOTICES.missing;
+      if (status === 403) return MANUAL_DELETE_NOTICES.forbidden;
+      return MANUAL_DELETE_NOTICES.generic;
+    }
+
+    function openManualTargetDeleteModal(target, triggerButton, options = {}) {
+      // El rol se revalida aquí: la zona de riesgo ya es admin-only, pero la
+      // apertura resiste sesiones degradadas mientras el detalle está abierto.
+      if (!target || state.currentRole !== "admin") return null;
+      const overlay = document.getElementById("modalOverlay");
+      if (!overlay) return null;
+      const previousFocus = triggerButton || document.activeElement;
+      overlay.innerHTML = `
+        <div class="modal manual-delete-target-modal" role="dialog" aria-modal="true" aria-labelledby="manualDeleteTitle" aria-describedby="manualDeleteHelp">
+          <div class="modal-header"><h3 id="manualDeleteTitle">Eliminar destino</h3><button type="button" class="close" id="manualDeleteClose" aria-label="Cerrar la confirmación de eliminación">&times;</button></div>
+          <div class="modal-body">
+            <p id="manualDeleteHelp">¿Eliminar el destino <strong id="manualDeleteTargetName"></strong>? Esta acción no se puede deshacer y solo es posible si el destino no tiene versiones confirmadas ni trabajos en curso.</p>
+            <p class="helper">Se elimina únicamente el destino en Vaultline. No se borra nada de Restic ni se toca el perfil de almacenamiento.</p>
+            <div id="manualDeleteError" class="form-error" role="alert" style="display:none;"></div>
+          </div>
+          <div class="modal-footer">
+            <button type="button" class="btn" id="manualDeleteCancel">Cancelar</button>
+            <button type="button" class="btn danger" id="manualDeleteConfirm">Eliminar destino</button>
+          </div>
+        </div>`;
+      overlay.classList.add("open");
+      const nameElement = document.getElementById("manualDeleteTargetName");
+      // El nombre del destino se nombra por textContent: nunca se interpola
+      // en el marcado del dialogo.
+      if (nameElement) nameElement.textContent = target.name;
+      let closed = false;
+      let pending = false;
+      const errorBox = document.getElementById("manualDeleteError");
+      const confirmButton = document.getElementById("manualDeleteConfirm");
+      const cancelButton = document.getElementById("manualDeleteCancel");
+      const closeButton = document.getElementById("manualDeleteClose");
+      // Mientras el DELETE está en vuelo la ventana no se descarta por ningún
+      // camino (Cancelar, ×, fondo o Escape): descartar antes ocultaría el
+      // aviso del fallo; los controles de cierre se deshabilitan visualmente.
+      const setPendingState = value => {
+        pending = value;
+        if (cancelButton) cancelButton.disabled = value;
+        if (closeButton) closeButton.disabled = value;
+      };
+      const setNotice = message => {
+        if (!errorBox) return;
+        errorBox.textContent = message;
+        errorBox.style.display = "";
+      };
+      const clearNotice = () => {
+        if (!errorBox) return;
+        errorBox.textContent = "";
+        errorBox.style.display = "none";
+      };
+      const close = force => {
+        if (closed || (pending && !force)) return;
+        closed = true;
+        overlay.classList.remove("open");
+        overlay.innerHTML = "";
+        overlay.onclick = null;
+        overlay.onkeydown = null;
+        if (previousFocus && typeof previousFocus.focus === "function") previousFocus.focus();
+      };
+      if (closeButton && typeof closeButton.addEventListener === "function") {
+        closeButton.addEventListener("click", () => close());
+      }
+      if (cancelButton && typeof cancelButton.addEventListener === "function") {
+        cancelButton.addEventListener("click", () => close());
+      }
+      overlay.onclick = event => { if (event.target === overlay) close(); };
+      // Cancelar con Escape nunca emite DELETE; close() retiene mientras el
+      // DELETE está pendiente.
+      overlay.onkeydown = event => {
+        if (event.key === "Escape") {
+          event.preventDefault();
+          close();
+        }
+      };
+      // El foco por defecto cae en Cancelar: la acción destructiva exige una
+      // elección explicita.
+      if (cancelButton && typeof cancelButton.focus === "function") cancelButton.focus();
+      if (!confirmButton || typeof confirmButton.addEventListener !== "function") return;
+      confirmButton.addEventListener("click", async () => {
+        if (pending || closed) return;
+        setPendingState(true);
+        const originalLabel = confirmButton.textContent;
+        confirmButton.disabled = true;
+        confirmButton.textContent = "Eliminando...";
+        clearNotice();
+        try {
+          // Solo 204 (resolución sin cuerpo) da éxito; nunca se asume tras
+          // un HTTP fallido.
+          const result = await deleteManualTarget(target.id, { deleteImpl: options.deleteImpl });
+          if (!result || !result.deleted) throw new Error(MANUAL_DELETE_FAILED);
+          const stillOnThisDetail = currentManualDetailTargetId() === String(target.id);
+          // El cierre forzado del exito ocurre con pending: ningún camino de
+          // descarte pudo cerrarla antes.
+          close(true);
+          // Si el usuario navego a otra ruta mientras la respuesta demoraba,
+          // la nueva ruta no se sobreescribe.
+          if (stillOnThisDetail) window.location.hash = "#/manualbackups";
+          if (state.currentView === "manualbackups") await reloadManualTargets();
+        } catch (error) {
+          setPendingState(false);
+          confirmButton.disabled = false;
+          confirmButton.textContent = originalLabel;
+          if (error && error.message === "auth") return;
+          setNotice(manualDeleteTargetNotice(error));
+        }
+      });
+    }
+
     function bindManualDetail(target) {
       const trigger = document.getElementById("manualNewVersionButton");
       if (trigger && typeof trigger.addEventListener === "function") {
@@ -2706,6 +2896,12 @@ vaultline-worker service status`;
         if (retentionBtn && !retentionBtn.disabled) {
           retentionBtn.addEventListener("click", () => { void handleManualRetention(target); });
         }
+      }
+      const deleteTrigger = document.getElementById("manualDeleteTargetButton");
+      if (deleteTrigger && typeof deleteTrigger.addEventListener === "function") {
+        deleteTrigger.addEventListener("click", () => {
+          openManualTargetDeleteModal(target, deleteTrigger);
+        });
       }
     }
 

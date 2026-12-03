@@ -2871,5 +2871,605 @@ return { created, patched, calls: calls, jobId };
         self.assertEqual((patched["name"], patched["enabled"]), ("core-router-renamed", False))
 
 
+class ManualBackupUIDeleteTests(ManualBackupUIFixture):
+    """T2 (S1/S2): admin-only `Eliminar destino` affordance in the existing
+    detail Configuración area, verified exclusively against stubs (the live
+    app DELETE is never called).
+
+    - the danger-zone trigger renders for admins on enabled and disabled
+      targets only, and the modal opener is role-gated a second time;
+    - the accessible confirmation names the target through textContent,
+      documents that only Vaultline's destination registry record is removed
+      (no Restic data, no storage profile change) and defaults focus to
+      `Cancelar`;
+    - both Cancelar and Escape close and restore focus without ever issuing
+      the DELETE request;
+    - a confirmed action sends exactly one request (duplicates suppressed
+      while pending), navigates to `#/manualbackups` and reloads the list
+      only after the 204-shaped resolution;
+    - 409 codes map to clear static Spanish inline notices (never raw server
+      messages), and missing/other statuses degrade safely in place;
+    - a success resolved after the user navigated elsewhere never overrides
+      the new route.
+    """
+
+    DELETE_DIALOG_ENV_JS = r'''
+    const dialogLog = { classAdded: 0, classRemoved: 0, innerHtmlWrites: [], focusOrder: [] };
+    let overlayInner = "";
+    elementsRegistry["modalOverlay"] = fakeElement({
+      classList: {
+        add: () => { dialogLog.classAdded += 1; },
+        remove: () => { dialogLog.classRemoved += 1; },
+        contains: () => false,
+      },
+    });
+    Object.defineProperties(elementsRegistry["modalOverlay"], {
+      innerHTML: {
+        get: () => overlayInner,
+        set: value => { overlayInner = value; dialogLog.innerHtmlWrites.push(value); },
+      },
+    });
+    const cancelClickHandlers = [];
+    const closeClickHandlers = [];
+    const confirmClickHandlers = [];
+    const registerDialogElement = (id, extra = {}) => {
+      elementsRegistry[id] = fakeElement(extra);
+    };
+    registerDialogElement("manualDeleteClose", {
+      addEventListener: (type, handler) => { if (type === "click") closeClickHandlers.push(handler); },
+    });
+    registerDialogElement("manualDeleteCancel", {
+      focus: () => { dialogLog.focusOrder.push("cancel"); },
+      addEventListener: (type, handler) => { if (type === "click") cancelClickHandlers.push(handler); },
+    });
+    registerDialogElement("manualDeleteConfirm", {
+      addEventListener: (type, handler) => { if (type === "click") confirmClickHandlers.push(handler); },
+    });
+    registerDialogElement("manualDeleteError", { style: { display: "none" } });
+    registerDialogElement("manualDeleteTargetName");
+    '''
+
+    SAFE_NAME_JS = json.dumps('<img src=x onerror=alert(1)> &amp; destino')
+
+    def delete_script(self, page_html, target_id, extra):
+        target_js = (
+            "state.manualTargets = [{ id: " + json.dumps(target_id)
+            + ", name: " + self.SAFE_NAME_JS
+            + ", enabled: true, worker_id: 'worker-a', storage_profile_id: 'profile-1',"
+            " retention_policy_id: null, allowed_usernames: [] }];"
+        )
+        body = "\n".join(
+            (
+                "apiRouter = () => ({ items: [] });",
+                target_js,
+                self.DELETE_DIALOG_ENV_JS,
+                extra,
+            )
+        )
+        return run_node_json(self.ui_script(page_html, body))
+
+    def test_delete_affordance_is_admin_only_and_covers_disabled_targets(self):
+        self.require_node()
+        page = self.ui_page("admin1")
+        button_handlers = None
+        extra = r'''
+    state.currentRole = 'admin';
+    const disabledTarget = { id: 't-2', name: 'legacy-router', enabled: false, worker_id: 'worker-a', storage_profile_id: 'profile-1', retention_policy_id: null, allowed_usernames: [] };
+    // Capture the trigger binding done by bindManualDetail.
+    const deleteButtonClicks = [];
+    elementsRegistry['manualDeleteTargetButton'] = fakeElement({
+      addEventListener: (type, handler) => { if (type === 'click') deleteButtonClicks.push(handler); },
+    });
+    const detailFor = async target => {
+      state.manualTargets = [state.manualTargets[0], disabledTarget];
+      window.location.hash = '#/manualbackups/' + target.id;
+      await renderManualBackups(contentElement);
+      return contentElement.innerHTML;
+    };
+    // Operators never see the affordance, even when rendering their own detail.
+    state.currentRole = 'operator';
+    window.location.hash = '#/manualbackups/t-1';
+    await renderManualBackups(contentElement);
+    const operatorEnabled = contentElement.innerHTML;
+    window.location.hash = '#/manualbackups/t-2';
+    await renderManualBackups(contentElement);
+    const operatorDisabled = contentElement.innerHTML;
+    // The opener is role-gated independently of the markup.
+    state.currentRole = 'admin';
+    window.location.hash = '#/manualbackups/t-1';
+    await renderManualBackups(contentElement);
+    state.currentRole = 'operator';
+    const beforeGate = dialogLog.classAdded;
+    openManualTargetDeleteModal(state.manualTargets[0], null);
+    const gateOpenCount = dialogLog.classAdded - beforeGate;
+    state.currentRole = 'admin';
+    const adminEnabled = await detailFor(state.manualTargets[0]);
+    const adminDisabled = await detailFor(disabledTarget);
+    window.location.hash = '#/manualbackups';
+    await renderManualBackups(contentElement);
+    const listMarkup = contentElement.innerHTML;
+    deleteButtonClicks[deleteButtonClicks.length - 1]();
+    return {
+      operatorEnabled,
+      operatorDisabled,
+      adminEnabled,
+      adminDisabled,
+      listMarkup,
+      gateOpenCount,
+      dialogOpened: dialogLog.classAdded - beforeGate === 1,
+      overlayMarkup: overlayInner,
+    };
+'''
+        result = self.delete_script(page, 't-1', extra)
+        operator_enabled = result["operatorEnabled"]
+        operator_disabled = result["operatorDisabled"]
+        admin_enabled = result["adminEnabled"]
+        admin_disabled = result["adminDisabled"]
+        # Operator never sees the danger zone in any detail, enabled or not.
+        for markup in (operator_enabled, operator_disabled):
+            self.assertNotIn("manualDeleteTargetButton", markup)
+            self.assertNotIn("Eliminar destino", markup)
+        # Admin sees it on both enabled and disabled targets inside the
+        # existing Configuración area, and only there.
+        for markup in (admin_enabled, admin_disabled):
+            self.assertIn("manualDangerZone", markup)
+            self.assertIn('id="manualDeleteTargetButton"', markup)
+            self.assertIn("Eliminar destino", markup)
+            self.assertIn('id="manualTargetConfigSection"', markup)
+            config_index = markup.find('id="manualTargetConfigSection"')
+            button_index = markup.find('id="manualDeleteTargetButton"')
+            self.assertTrue(0 <= config_index < button_index)
+            self.assertIn("Restic", markup)
+            self.assertIn("perfil de almacenamiento", markup)
+        # The list view never carries the affordance.
+        self.assertNotIn("manualDeleteTargetButton", result["listMarkup"])
+        # Clicking the rendered trigger opens the accessible dialog.
+        self.assertTrue(result["dialogOpened"])
+        self.assertIn('role="dialog"', result["overlayMarkup"])
+        self.assertIn('aria-modal="true"', result["overlayMarkup"])
+        self.assertIn('aria-labelledby="manualDeleteTitle"', result["overlayMarkup"])
+        # Second, in-function role gate: operator role cannot open the dialog.
+        self.assertEqual(result["gateOpenCount"], 0)
+
+    def test_confirmation_dialog_names_target_safely_and_focuses_cancel(self):
+        self.require_node()
+        page = self.ui_page("admin1")
+        extra = r'''
+    state.currentRole = 'admin';
+    const trigger = fakeElement({ focus: () => { dialogLog.focusOrder.push('trigger'); } });
+    window.location.hash = '#/manualbackups/t-1';
+    openManualTargetDeleteModal(state.manualTargets[0], trigger);
+    const nameText = elementsRegistry['manualDeleteTargetName'].textContent;
+    const cancelFocusedFirst = dialogLog.focusOrder[0] === 'cancel';
+    // Cancelar: closes, restores focus, no DELETE at all.
+    cancelClickHandlers[0]();
+    const afterCancel = {
+      classRemoved: dialogLog.classRemoved,
+      focusOrder: dialogLog.focusOrder.slice(),
+      overlayCleared: overlayInner === '',
+      hash: window.location.hash,
+    };
+    // Escape behaves the same and never sends the request.
+    dialogLog.classRemoved = 0;
+    dialogLog.focusOrder.length = 0;
+    openManualTargetDeleteModal(state.manualTargets[0], trigger);
+    let escapePrevented = null;
+    elementsRegistry['modalOverlay'].onkeydown({
+      key: 'Escape',
+      preventDefault: () => { escapePrevented = true; },
+    });
+    dialogLog.focusOrder.length = 0;
+    trigger.focus = () => { dialogLog.focusOrder.push('trigger'); };
+    // Overlay backdrop click also cancels without any DELETE.
+    openManualTargetDeleteModal(state.manualTargets[0], trigger);
+    dialogLog.classRemoved = 0;
+    elementsRegistry['modalOverlay'].onclick({ target: elementsRegistry['modalOverlay'] });
+    return {
+      overlayMarkup: dialogLog.innerHtmlWrites[0],
+      nameText,
+      cancelFocusedFirst,
+      afterCancel,
+      escapePrevented,
+      escapeRemoved: dialogLog.classRemoved === 1,
+      backdropRemoved: dialogLog.classRemoved === 1,
+    };
+'''
+        result = self.delete_script(page, 't-1', extra)
+        markup = result["overlayMarkup"]
+        # Accessible dialog contract.
+        self.assertIn('role="dialog"', markup)
+        self.assertIn('aria-modal="true"', markup)
+        self.assertIn('aria-labelledby="manualDeleteTitle"', markup)
+        self.assertIn('id="manualDeleteHelp"', markup)
+        self.assertIn('id="manualDeleteError"', markup)
+        self.assertIn("Cancelar", markup)
+        self.assertIn("Eliminar destino", markup)
+        # The destination name is named safely: textContent, never markup.
+        self.assertEqual(
+            result["nameText"], '<img src=x onerror=alert(1)> &amp; destino'
+        )
+        self.assertNotIn('<img', markup)
+        self.assertNotIn('onerror', markup)
+        # Scope statement: only Vaultline's destination, never Restic, never
+        # the profile, irreversible.
+        self.assertIn("Restic", markup)
+        self.assertIn("perfil de almacenamiento", markup)
+        self.assertIn("no se puede deshacer", markup)
+        # Default focus lands on Cancelar, focus is restored on cancel.
+        self.assertTrue(result["cancelFocusedFirst"])
+        self.assertEqual(
+            result["afterCancel"]["focusOrder"], ["cancel", "trigger"]
+        )
+        self.assertEqual(result["afterCancel"]["classRemoved"], 1)
+        self.assertTrue(result["afterCancel"]["overlayCleared"])
+        self.assertEqual(result["afterCancel"]["hash"], "#/manualbackups/t-1")
+        # Escape and backdrop clicks cancel without sending DELETE.
+        self.assertTrue(result["escapePrevented"])
+        self.assertTrue(result["escapeRemoved"])
+
+    def test_confirmed_delete_sends_one_request_and_navigates_after_204(self):
+        self.require_node()
+        page = self.ui_page("admin1")
+        extra = r'''
+    state.currentRole = 'admin';
+    state.currentView = 'manualbackups';
+    window.location.hash = '#/manualbackups/t-1';
+    const listCalls = [];
+    apiRouter = path => { listCalls.push(path); return { items: [] }; };
+    const deleteCalls = [];
+    let resolveDelete;
+    const deleteImpl = path => new Promise(resolve => {
+      deleteCalls.push(path);
+      resolveDelete = resolve;
+    });
+    const otherImpl = path => { otherCalls.push(path); return { deleted: true }; };
+    const otherCalls = [];
+    openManualTargetDeleteModal(state.manualTargets[0], null, { deleteImpl });
+    const confirmButton = elementsRegistry['manualDeleteConfirm'];
+    const pendingClick = confirmClickHandlers[0]();
+    // While pending, a second confirmation click is suppressed entirely.
+    confirmClickHandlers[0]();
+    const beforeResolveCalls = deleteCalls.length;
+    // Helper-level suppression: the in-flight promise is reused, the second
+    // injected transport is never invoked.
+    const duplicate = deleteManualTarget('t-1', { deleteImpl: otherImpl });
+    const duplicateOutcome = duplicate.then(v => ({ result: v, otherCallsAfter: otherCalls.slice() }));
+    resolveDelete();
+    await pendingClick;
+    const duplicateResult = await duplicateOutcome;
+    return {
+      deleteCalls,
+      beforeResolveCalls,
+      otherCalls,
+      listCalls,
+      duplicateResult,
+      pendingDisabled: confirmButton.disabled === true,
+      hash: window.location.hash,
+      listRendered: contentElement.innerHTML.indexOf('Targets manuales') !== -1,
+      overlayCleared: overlayInner === '',
+    };
+'''
+        result = self.delete_script(page, 't-1', extra)
+        # Exactly one DELETE request for the scoped route, encoded.
+        self.assertEqual(result["beforeResolveCalls"], 1)
+        self.assertEqual(result["deleteCalls"], ["/api/v1/manual-backup-targets/t-1"])
+        self.assertEqual(result["otherCalls"], [])
+        # Success only after the 204-shaped resolution: the navigation and
+        # reload below only happen once the stub resolved.
+        self.assertEqual(result["duplicateResult"]["result"], { "deleted": True })
+        self.assertEqual(result["duplicateResult"]["otherCallsAfter"], [])
+        self.assertTrue(result["pendingDisabled"])
+        # Successful 204: navigate to the list and reload it.
+        self.assertEqual(result["listCalls"], ["/api/v1/manual-backup-targets"])
+        self.assertEqual(result["hash"], "#/manualbackups")
+        self.assertTrue(result["listRendered"])
+        self.assertTrue(result["overlayCleared"])
+
+    def test_conflicts_map_to_static_inline_notices_and_stay_open(self):
+        self.require_node()
+        page = self.ui_page("admin1")
+        extra = r'''
+    state.currentRole = 'admin';
+    state.currentView = 'manualbackups';
+    window.location.hash = '#/manualbackups/t-1';
+    const listCalls = [];
+    apiRouter = path => { listCalls.push(path); return { items: [] }; };
+    const attempt = async (stubError, stubCode) => {
+      let handlerError;
+      dialogLog.classRemoved = 0;
+      dialogLog.innerHtmlWrites.length = 0;
+      listCalls.length = 0;
+      const deleteImpl = async () => { throw stubError; };
+      openManualTargetDeleteModal(state.manualTargets[0], null, { deleteImpl });
+      const currentHandler = confirmClickHandlers[confirmClickHandlers.length - 1];
+      const errorBox = elementsRegistry['manualDeleteError'];
+      errorBox.textContent = '';
+      errorBox.style.display = 'none';
+      try { await currentHandler(); } catch (error) { handlerError = error && error.message; }
+      const notice = {
+        text: errorBox.textContent,
+        display: errorBox.style.display,
+        confirmEnabled: elementsRegistry['manualDeleteConfirm'].disabled === false,
+        dialogStillOpen: dialogLog.classRemoved === 0,
+        hash: window.location.hash,
+        listCalls: listCalls.slice(),
+        handlerError: handlerError === undefined ? null : handlerError,
+      };
+      return notice;
+    };
+    const makeError = (message, status, code) => {
+      const error = new Error(message);
+      error.status = status;
+      if (code) error.code = code;
+      return error;
+    };
+    const raw = 'raw-server-oops';
+    const hasVersions = await attempt(makeError(raw, 409, 'manual_backup_target_has_versions'));
+    const hasJobs = await attempt(makeError(raw, 409, 'manual_backup_target_has_active_jobs'));
+    const missing = await attempt(makeError(raw, 404, null));
+    const forbidden = await attempt(makeError(raw, 403, null));
+    const serverError = await attempt(makeError(raw, 502, null));
+    const network = await attempt(new Error(raw));
+    return { hasVersions, hasJobs, missing, forbidden, serverError, network, raw };
+'''
+        result = self.delete_script(page, 't-1', extra)
+        has_versions = result["hasVersions"]
+        has_jobs = result["hasJobs"]
+        missing = result["missing"]
+        forbidden = result["forbidden"]
+        server_error = result["serverError"]
+        network = result["network"]
+        raw = result["raw"]
+        # L3 codes map to clear static Spanish inline notices, never a raw
+        # server echo.
+        self.assertEqual(
+            has_versions["text"],
+            "El destino todavía tiene versiones confirmadas: no se puede eliminar.",
+        )
+        self.assertEqual(
+            has_jobs["text"],
+            "El destino tiene trabajos en curso: espera a que finalicen antes de eliminarlo.",
+        )
+        self.assertEqual(
+            missing["text"],
+            "Este destino ya no existe. Vuelve a la lista de destinos y actualízala.",
+        )
+        self.assertEqual(forbidden["text"], "No tienes permiso para eliminar destinos.")
+        generic = "No se pudo eliminar el destino. Inténtalo de nuevo."
+        self.assertEqual(server_error["text"], generic)
+        self.assertEqual(network["text"], generic)
+        for notice in (has_versions, has_jobs, missing, forbidden, server_error, network):
+            self.assertNotIn(raw, notice["text"])
+            self.assertEqual(notice["display"], "")
+            # In place: dialog stays open, no navigation and no list reload.
+            self.assertTrue(notice["dialogStillOpen"])
+            self.assertEqual(notice["hash"], "#/manualbackups/t-1")
+            self.assertEqual(notice["listCalls"], [])
+            # The confirm stays available for a later retry.
+            self.assertTrue(notice["confirmEnabled"])
+            # The handler itself never escapes the failure to the caller.
+            self.assertIsNone(notice["handlerError"])
+
+    def test_dismiss_paths_wait_for_pending_delete_then_recover(self):
+        """Verified regression: Cancel/×/backdrop/Escape must not dismiss the
+        dialog while the DELETE transport is pending (nor send another
+        request) — dismissing early hid the later error notice. After the
+        failure, the existing notice shows and the dismiss paths (and the
+        confirm) are re-enabled; Cancel then closes and restores focus."""
+        self.require_node()
+        page = self.ui_page("admin1")
+        extra = r'''
+    state.currentRole = 'admin';
+    window.location.hash = '#/manualbackups/t-1';
+    const deleteCalls = [];
+    let rejectDelete;
+    let resolveDelete;
+    const deleteImpl = path => new Promise((resolve, reject) => {
+      deleteCalls.push(path);
+      rejectDelete = reject;
+      resolveDelete = resolve;
+    });
+    const makeError = (status, code) => {
+      const error = new Error('raw-server-oops');
+      error.status = status;
+      error.code = code;
+      return error;
+    };
+    const trigger = fakeElement({ focus: () => { dialogLog.focusOrder.push('trigger'); } });
+    openManualTargetDeleteModal(state.manualTargets[0], trigger, { deleteImpl });
+    const pendingClick = confirmClickHandlers[0]();
+    const beforeDismiss = deleteCalls.length;
+    // Direct Cancel during pending: no dismiss, no second request.
+    cancelClickHandlers[0]();
+    const cancelWhilePending = {
+      removed: dialogLog.classRemoved,
+      calls: deleteCalls.length,
+      disabled: elementsRegistry['manualDeleteCancel'].disabled === true,
+    };
+    // × close button: same.
+    closeClickHandlers[0]();
+    const closeWhilePending = {
+      removed: dialogLog.classRemoved,
+      calls: deleteCalls.length,
+      disabled: elementsRegistry['manualDeleteClose'].disabled === true,
+    };
+    // Backdrop click: same.
+    if (typeof elementsRegistry['modalOverlay'].onclick === 'function') {
+      elementsRegistry['modalOverlay'].onclick({ target: elementsRegistry['modalOverlay'] });
+    }
+    const backdropWhilePending = { removed: dialogLog.classRemoved, calls: deleteCalls.length };
+    // Escape: same, route untouched.
+    if (typeof elementsRegistry['modalOverlay'].onkeydown === 'function') {
+      elementsRegistry['modalOverlay'].onkeydown({ key: 'Escape', preventDefault: () => {} });
+    }
+    const escapeWhilePending = {
+      removed: dialogLog.classRemoved,
+      calls: deleteCalls.length,
+      hash: window.location.hash,
+    };
+    // The failure resolves: the existing notice shows and dismiss recovers.
+    rejectDelete(makeError(409, 'manual_backup_target_has_versions'));
+    await pendingClick;
+    const notice = {
+      text: elementsRegistry['manualDeleteError'].textContent,
+      display: elementsRegistry['manualDeleteError'].style.display,
+      confirmEnabled: elementsRegistry['manualDeleteConfirm'].disabled === false,
+      cancelEnabled: elementsRegistry['manualDeleteCancel'].disabled === false,
+      closeEnabled: elementsRegistry['manualDeleteClose'].disabled === false,
+      calls: deleteCalls.length,
+    };
+    // Dismiss works again: Cancel closes, clears the overlay, restores focus.
+    cancelClickHandlers[0]();
+    return {
+      beforeDismiss,
+      cancelWhilePending,
+      closeWhilePending,
+      backdropWhilePending,
+      escapeWhilePending,
+      notice,
+      dismissAfterFailure: dialogLog.classRemoved === 1,
+      overlayCleared: overlayInner === '',
+      focusRestored: dialogLog.focusOrder.indexOf('trigger') !== -1,
+    };
+'''
+        result = self.delete_script(page, "t-1", extra)
+        self.assertEqual(result["beforeDismiss"], 1)
+        # All four dismiss paths hold while pending: dialog stays, no request.
+        self.assertEqual(result["cancelWhilePending"]["removed"], 0)
+        self.assertEqual(result["cancelWhilePending"]["calls"], 1)
+        self.assertTrue(result["cancelWhilePending"]["disabled"])
+        self.assertEqual(result["closeWhilePending"]["removed"], 0)
+        self.assertEqual(result["closeWhilePending"]["calls"], 1)
+        self.assertTrue(result["closeWhilePending"]["disabled"])
+        self.assertEqual(result["backdropWhilePending"]["removed"], 0)
+        self.assertEqual(result["backdropWhilePending"]["calls"], 1)
+        self.assertEqual(result["escapeWhilePending"]["removed"], 0)
+        self.assertEqual(result["escapeWhilePending"]["calls"], 1)
+        self.assertEqual(result["escapeWhilePending"]["hash"], "#/manualbackups/t-1")
+        # Still exactly one DELETE request for the whole episode.
+        self.assertEqual(result["notice"]["calls"], 1)
+        # The existing conflict notice shows after the failure.
+        self.assertEqual(
+            result["notice"]["text"],
+            "El destino todavía tiene versiones confirmadas: no se puede eliminar.",
+        )
+        self.assertEqual(result["notice"]["display"], "")
+        # The failure re-enables every control.
+        self.assertTrue(result["notice"]["confirmEnabled"])
+        self.assertTrue(result["notice"]["cancelEnabled"])
+        self.assertTrue(result["notice"]["closeEnabled"])
+        # Dismiss is functional again and restores focus.
+        self.assertTrue(result["dismissAfterFailure"])
+        self.assertTrue(result["overlayCleared"])
+        self.assertTrue(result["focusRestored"])
+
+    def test_success_after_navigation_never_overrides_the_new_route(self):
+        self.require_node()
+        page = self.ui_page("admin1")
+        extra = r'''
+    state.currentRole = 'admin';
+    const makePending = () => {
+      let resolve;
+      const promise = new Promise(done => { resolve = done; });
+      return { promise, resolve: () => resolve() };
+    };
+    // User left to another view entirely.
+    const first = makePending();
+    openManualTargetDeleteModal(state.manualTargets[0], null, { deleteImpl: () => first.promise });
+    const firstClick = confirmClickHandlers[0]();
+    window.location.hash = '#/targets';
+    state.currentView = 'targets';
+    first.resolve();
+    await firstClick;
+    const hashAfterLeave = window.location.hash;
+    // User switched to a different target detail.
+    let secondResolve;
+    const secondImpl = () => new Promise(done => { secondResolve = done; });
+    dialogLog.classAdded = 0;
+    openManualTargetDeleteModal(state.manualTargets[0], null, { deleteImpl: secondImpl });
+    const secondClick = confirmClickHandlers[1]();
+    window.location.hash = '#/manualbackups/t-2';
+    secondResolve();
+    await secondClick;
+    return {
+      hashAfterLeave,
+      hashAfterOtherTarget: window.location.hash,
+    };
+'''
+        result = self.delete_script(page, 't-1', extra)
+        self.assertEqual(result["hashAfterLeave"], "#/targets")
+        self.assertEqual(result["hashAfterOtherTarget"], "#/manualbackups/t-2")
+
+    def test_default_transport_maps_statuses_without_raw_echo(self):
+        self.require_node()
+        page = self.ui_page("admin1")
+        extra = r'''
+    const fetchCalls = [];
+    const stubFetch = (body, status) => {
+      globalThis.fetch = async (path, init) => {
+        fetchCalls.push({ path, method: init && init.method });
+        return { status, json: async () => body };
+      };
+    };
+    const run = async () => {
+      stubFetch({}, 204);
+      const ok = await deleteManualTarget('t 1');
+      stubFetch({ error: 'anything' }, 401);
+      let authError = null;
+      try { await deleteManualTarget('t 1'); } catch (error) { authError = error; }
+      stubFetch({ code: 'manual_backup_target_has_versions', error: 'boom' }, 409);
+      let conflict = null;
+      try { await deleteManualTarget('t 1'); } catch (error) { conflict = error; }
+      stubFetch({ error: 'manual backup version not found' }, 404);
+      let absent = null;
+      try { await deleteManualTarget('t 1'); } catch (error) { absent = error; }
+      stubFetch({ error: 'backend details' }, 500);
+      let other = null;
+      try { await deleteManualTarget('t 1'); } catch (error) { other = error; }
+      globalThis.fetch = async () => { throw new TypeError('json body broken'); };
+      let badBody = null;
+      try { await deleteManualTarget('t 1'); } catch (error) { badBody = error; }
+      return {
+        ok,
+        authHref: window.location.href,
+        authMessage: authError && authError.message,
+        conflict: conflict && { status: conflict.status, code: conflict.code, message: conflict.message },
+        absent: absent && { status: absent.status, code: absent.code, message: absent.message },
+        other: other && { status: other.status, message: other.message },
+        badBody: badBody && { status: badBody.status, message: badBody.message },
+        fetchCalls,
+      };
+    };
+    return await run();
+'''
+        result = self.delete_script(page, 't-1', extra)
+        # Encoded scoped route, exactly one fetch per call, DELETE method.
+        self.assertEqual(
+            [(call["path"], call["method"]) for call in result["fetchCalls"]],
+            [("/api/v1/manual-backup-targets/t%201", "DELETE")] * 5,
+        )
+        self.assertEqual(result["ok"], {"deleted": True})
+        self.assertEqual(result["authHref"], "/login")
+        self.assertEqual(result["authMessage"], "auth")
+        self.assertEqual(
+            result["conflict"],
+            {"status": 409, "code": "manual_backup_target_has_versions", "message": "manual-delete-failed"},
+        )
+        self.assertEqual(
+            result["absent"],
+            {"status": 404, "code": None, "message": "manual-delete-failed"},
+        )
+        self.assertEqual(
+            result["other"],
+            {"status": 500, "message": "manual-delete-failed"},
+        )
+        self.assertEqual(result["badBody"]["message"], "manual-delete-failed")
+        # No raw server message is ever carried through the error surface.
+        for case in (result["conflict"], result["absent"], result["other"], result["badBody"]):
+            self.assertNotIn("boom", case["message"])
+            self.assertNotIn("backend details", case["message"])
+            self.assertNotIn("not found", case["message"])
+
+
 if __name__ == "__main__":
     unittest.main()

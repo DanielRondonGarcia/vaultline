@@ -1381,6 +1381,66 @@ details.form-section[open] > .form-body { border-top: 1px solid var(--border); p
   line-height: 1.5;
 }
 .manual-submission-status:empty { display: none; }
+.manual-submission-status .btn { margin-left: auto; }
+/* Disparador unico del formulario de subida: panel ocultable con estado. */
+.manual-upload-details {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin: 0 0 16px;
+  padding: 0 16px 16px;
+  border: 1px solid var(--border);
+  border-radius: calc(var(--radius) + 4px);
+  background: var(--card);
+  box-shadow: var(--shadow-sm);
+}
+.manual-upload-details[hidden] { display: none; }
+.manual-upload-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-top: 12px;
+}
+.manual-upload-panel-head h3 { margin: 0; font-size: 14px; }
+.manual-upload-panel-head .btn { flex: 0 0 auto; }
+/* Descarga como boton secundario coherente (enlace <a> sin estilo por defecto). */
+a.btn {
+  background: var(--secondary);
+  color: var(--secondary-foreground);
+  border-color: var(--border);
+  text-decoration: none;
+}
+a.btn:hover { background: var(--accent); color: var(--accent-foreground); }
+a.btn:focus-visible { outline: 0; box-shadow: 0 0 0 2px var(--background), 0 0 0 4px var(--ring); }
+/* Reflow angosto de las filas de versiones (390px): apiladas con etiquetas
+   visibles, acciones en pantalla y sin desplazamiento horizontal; el
+   escritorio no cambia. */
+@media (max-width: 640px) {
+  .manual-versions-table thead { display: none; }
+  .manual-versions-table,
+  .manual-versions-table tbody,
+  .manual-versions-table tr { display: block; }
+  .manual-versions-table td { display: block; padding: 0; border: 0; }
+  .manual-versions-table tr.manual-version-row {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 12px 0;
+    border-top: 1px solid var(--border);
+  }
+  .manual-versions-table tr.manual-version-row:first-child { border-top: 0; }
+  .manual-versions-table td[data-label]::before {
+    content: attr(data-label);
+    display: block;
+    margin-bottom: 2px;
+    color: var(--muted-foreground);
+    font-size: 11px;
+  }
+  .manual-history .table-wrap { overflow-x: visible; }
+  .manual-version-actions { flex-direction: row; flex-wrap: wrap; }
+  .manual-version-actions .btn { min-height: 40px; flex: 1 1 auto; }
+}
 .manual-section-head { display: flex; flex-direction: column; gap: 2px; margin: 4px 0 10px; min-width: 0; }
 .manual-section-head h3 { margin: 0; font-size: 15px; }
 .manual-section-subtitle { margin: 0; color: var(--muted-foreground); font-size: 12px; line-height: 1.5; }

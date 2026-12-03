@@ -72,6 +72,7 @@ UI_EXTRACTS = {
     "route_view": r"function currentRouteView\(\) \{.*?\n    \}",
     "render_sidebar": r"function renderSidebar\(\) \{.*?\n    \}",
     "render_topbar": r"function renderTopbar\(\) \{.*?\n    \}",
+    "set_view": r"function setView\(view\) \{.*?\n    \}",
     "manual_block": r"// === Manual backups \(T6\) ===.*?// === End manual backups \(T6\) ===",
 }
 
@@ -133,6 +134,11 @@ def extract(pattern, label, source):
 def manual_download_route(target_id, job_id):
     """The existing authorized per-version download route (same origin)."""
     return f"/api/v1/manual-backup-targets/{target_id}/versions/{job_id}/download"
+
+
+def manual_submission_route(target_id):
+    """Exact scoped submission status route introduced by the backend (T4)."""
+    return f"/api/v1/manual-backup-targets/{target_id}/submission-status"
 
 
 def run_node(script):
@@ -781,9 +787,16 @@ console.log(JSON.stringify(result));
         self.assertIn('id="manualNewVersionButton"', detail_markup)
         self.assertIn("+ Nueva versión", detail_markup)
         self.assertIn('id="manualTargetSubmissionStatus"', detail_markup)
-        self.assertIn('<details class="form-section manual-upload-details" id="manualUploadDetails">', detail_markup)
-        self.assertNotIn('id="manualUploadDetails" open', detail_markup)
+        self.assertIn('<section class="manual-upload-details form-section" id="manualUploadDetails" hidden>', detail_markup)
+        self.assertNotIn('id="manualUploadDetails" hidden="false"', detail_markup)
         self.assertIn("Subir nueva versión", detail_markup)
+        # A single focusable entry control wired to the hidden panel; the
+        # collapsed admin configuration keeps its own summary.
+        self.assertEqual(detail_markup.count('id="manualNewVersionButton"'), 1)
+        self.assertIn('aria-expanded="false"', detail_markup)
+        self.assertIn('aria-controls="manualUploadDetails"', detail_markup)
+        upload_panel = detail_markup[detail_markup.find('id="manualUploadDetails"'):detail_markup.find('id="manualTargetDetailHistory"')]
+        self.assertNotIn("<summary", upload_panel)
         self.assertIn('id="manualUploadForm"', detail_markup)
         # Workspace order: history first, the admin-only configuration collapsed
         # and last (no UUID metadata table above the history), then the dialog.
@@ -1077,13 +1090,20 @@ elementsRegistry['manualPreviewDownload'] = fakeElement({
         )
         return run_node_json(self.ui_script(page, body))
 
-    def stream_stub(self, chunks_js, capture="streamCapture"):
+    def stream_stub(self, chunks_js, capture="streamCapture", handle_status=False):
+        status_branch = (
+            "if (path.indexOf('/submission-status') !== -1) { statusCalls.push(path);"
+            "  return { ok: true, status: 200, json: async () => ({ status: null }) }; }" if handle_status else ""
+        )
+        status_decl = "const statusCalls = [];" if handle_status else ""
         return (
             "const fetchCalls = [];"
-            "globalThis.__stream = { cancelled: false, reads: 0 };"
+            + status_decl
+            + "globalThis.__stream = { cancelled: false, reads: 0 };"
             "const " + capture + " = globalThis.__stream;"
             "globalThis.fetch = async (path, init) => {"
-            "  fetchCalls.push({ path, signalGiven: !!(init && init.signal) });"
+            + status_branch
+            + "  fetchCalls.push({ path, signalGiven: !!(init && init.signal) });"
             "  return { ok: true, status: 200, body: { getReader: () => ({"
             "    read: async () => { const list = " + chunks_js + ";"
             "      if (" + capture + ".reads >= list.length) return { done: true };"
@@ -1229,27 +1249,53 @@ elementsRegistry['manualPreviewDownload'] = fakeElement({
                     "state.manualTargets = JSON.parse(" + json.dumps(targets_json) + ");",
                     "apiRouter = () => ({ items: [] });",
                     "const triggerHandlers = [];",
-                    "let focused = false;",
+                    "const triggerAttrs = {};",
+                    "let triggerFocused = false;",
                     "elementsRegistry['manualNewVersionButton'] = fakeElement({",
                     "  addEventListener: (type, handler) => { if (type === 'click') triggerHandlers.push(handler); },",
+                    "  setAttribute: (name, value) => { triggerAttrs[name] = value; },",
+                    "  focus: () => { triggerFocused = true; },",
                     "});",
-                    "const firstField = fakeElement({ focus: () => { focused = true; } });",
+                    "const closeHandlers = [];",
+                    "elementsRegistry['manualUploadClose'] = fakeElement({",
+                    "  addEventListener: (type, handler) => { if (type === 'click') closeHandlers.push(handler); },",
+                    "});",
+                    "let fieldFocused = false;",
+                    "const firstField = fakeElement({",
+                    "  value: 'set snmp community public',",
+                    "  focus: () => { fieldFocused = true; },",
+                    "});",
                     "elementsRegistry['manualUploadDetails'] = fakeElement({",
-                    "  open: false, querySelector: () => firstField,",
+                    "  hidden: true, querySelector: () => firstField,",
                     "  scrollIntoView: () => {},",
                     "});",
                     "window.location.hash = '#/manualbackups/' + " + json.dumps(self.target.id) + ";",
                     "await renderManualBackups(contentElement);",
-                    "const attached = triggerHandlers.length;",
+                    "const attachedTrigger = triggerHandlers.length;",
                     "if (triggerHandlers[0]) triggerHandlers[0]();",
-                    "return { attached, focused, open: elementsRegistry['manualUploadDetails'].open };",
+                    "const openedHidden = elementsRegistry['manualUploadDetails'].hidden;",
+                    "const expandedAfterOpen = triggerAttrs['aria-expanded'];",
+                    "const focusedOnOpen = fieldFocused;",
+                    "const retainedValue = firstField.value;",
+                    "if (closeHandlers[0]) closeHandlers[0]();",
+                    "const closedHidden = elementsRegistry['manualUploadDetails'].hidden;",
+                    "const expandedAfterClose = triggerAttrs['aria-expanded'];",
+                    "const returnedFocus = triggerFocused;",
+                    "return { attachedTrigger, openedHidden, expandedAfterOpen, focusedOnOpen, retainedValue,",
+                    "  closedHidden, expandedAfterClose, returnedFocus };",
                 )
             ),
         )
         result = run_node_json(script)
-        self.assertEqual(result["attached"], 1)
-        self.assertTrue(result["open"])
-        self.assertTrue(result["focused"])
+        self.assertEqual(result["attachedTrigger"], 1)
+        self.assertFalse(result["openedHidden"])
+        self.assertEqual(result["expandedAfterOpen"], "true")
+        self.assertTrue(result["focusedOnOpen"])
+        # Closing returns focus to the trigger and retains form state.
+        self.assertTrue(result["retainedValue"])
+        self.assertTrue(result["closedHidden"])
+        self.assertEqual(result["expandedAfterClose"], "false")
+        self.assertTrue(result["returnedFocus"])
 
     def test_preview_fetches_only_on_explicit_row_click(self):
         self.seed_confirmed_version()
@@ -1260,6 +1306,7 @@ elementsRegistry['manualPreviewDownload'] = fakeElement({
         version_json = json.dumps(version)
         stub = self.stream_stub(
             "[new TextEncoder().encode(" + json.dumps("hostname edge-router") + ")]",
+            handle_status=True,
         )
         script = self.ui_script(
             page,
@@ -1288,7 +1335,7 @@ elementsRegistry['manualPreviewDownload'] = fakeElement({
                     "const callsBeforeClick = fetchCalls.length;",
                     "void rowClickHandler();",
                     "await new Promise(resolve => setTimeout(resolve, 10));",
-                    "return { rowMarkup, callsBeforeClick, fetchCalls, dialogShown,",
+                    "return { rowMarkup, callsBeforeClick, fetchCalls, statusCalls, dialogShown,",
                     "  text: elementsRegistry['manualPreviewBody'].textContent };",
                 )
             ),
@@ -1508,6 +1555,7 @@ elementsRegistry['manualPreviewDownload'] = fakeElement({
             "const fetchCalls = [];"
             "let settleFirst = null; let readCalls = 0;"
             "globalThis.fetch = async (path, init) => {"
+            "  if (path.indexOf('/submission-status') !== -1) return { ok: true, status: 200, json: async () => ({ status: null }) };"
             "  fetchCalls.push({ path });"
             "  return { ok: true, status: 200, body: { getReader: () => ({"
             "    read: async () => { readCalls += 1;"
@@ -1574,6 +1622,714 @@ elementsRegistry['manualPreviewDownload'] = fakeElement({
         self.assertIn("fetch(manualDownloadHref(targetId, version.job_id)", block)
         self.assertIn("body.textContent = text", block)
         self.assertNotIn('manualPreviewBody").innerHTML', block)
+
+    # --- reproduced viewport defects (T5 follow-up, S1-S3) -------------------
+
+    PRODUCTION_TAINTED_TIMESTAMP = "2026-12-03T01:24:56.589624+00:00Z"
+
+    def test_manual_version_timestamp_repairs_offset_plus_z_and_keeps_normal_z(self):
+        self.require_node()
+        page = self.ui_page("operator1")
+        body = r'''
+return {
+  tainted: manualVersionTimestamp("2026-12-03T01:24:56.589624+00:00Z"),
+  normal: manualVersionTimestamp("2026-12-03T01:24:56Z"),
+  shifted: manualVersionTimestamp("2026-12-03T01:24:56.589624+05:30Z"),
+  broken: manualVersionTimestamp("not-a-timestamp"),
+  empty: manualVersionTimestamp(""),
+};
+'''
+        result = run_node_json(self.ui_script(page, body))
+        # Terminal Z after a numeric ISO offset is repaired (never "Invalid
+        # Date", never the raw literal): a real locale-short date renders.
+        self.assertNotEqual(result["tainted"], "Invalid Date")
+        self.assertNotEqual(result["tainted"], self.PRODUCTION_TAINTED_TIMESTAMP)
+        self.assertNotIn("+00:00Z", result["tainted"])
+        self.assertNotIn(".589624", result["tainted"])
+        self.assertIn("/", result["tainted"])
+        # A normal trailing Z (no preceding numeric offset) still formats.
+        self.assertNotEqual(result["normal"], "Invalid Date")
+        self.assertNotEqual(result["normal"], "2026-12-03T01:24:56Z")
+        self.assertNotEqual(result["shifted"], "Invalid Date")
+        self.assertNotIn("+05:30Z", result["shifted"])
+        self.assertEqual(result["tainted"], result["normal"], "both variants render the same instant")
+        # Unparseable values degrade to the raw string without crashing.
+        self.assertEqual(result["broken"], "not-a-timestamp")
+        self.assertEqual(result["empty"], "")
+
+    def test_history_rows_render_tainted_offset_z_timestamps_without_invalid_date(self):
+        self.require_node()
+        page = self.ui_page("operator1")
+        tainted = self.PRODUCTION_TAINTED_TIMESTAMP
+        item = {
+            "job_id": "job-ts-1", "filename": "detail.cfg", "uploader": "operator1",
+            "submitted_at": tainted, "confirmed_at": tainted,
+            "change_ticket": "CHG-90", "note": "",
+        }
+        body = (
+            "const item = " + json.dumps(item) + ";"
+            "const markup = manualVersionRowsMarkup('target-1', [item]);"
+            "return { markup: markup, formatted: manualVersionTimestamp(item.submitted_at || item.confirmed_at) };"
+        )
+        result = run_node_json(self.ui_script(page, body))
+        markup = result["markup"]
+        self.assertNotIn("Invalid Date", markup)
+        # The visible Fecha cell renders the repaired date; the raw value only
+        # travels in the preview dataset attribute (never displayed).
+        self.assertEqual(markup.count(result["formatted"]), 1)
+        self.assertIn('data-label="Fecha">' + result["formatted"] + "</td>", markup)
+        self.assertIn("CHG-90", markup)
+        # Narrow-row labels travel with each cell; actions keep their labels.
+        for label in ("Archivo", "Subido por", "Fecha", "Ticket", "Nota"):
+            self.assertIn(f'data-label="{label}"', markup)
+        self.assertIn(">Ver contenido</button>", markup)
+        self.assertIn(">Descargar</a>", markup)
+        self.assertIn('<div class="manual-version-actions">', markup)
+        # The formatter is manual-version-only; the shared fmtDate stays intact.
+        block = extract(UI_EXTRACTS["manual_block"], "manual block", page)
+        self.assertIn("manualVersionTimestamp(version.submitted_at || version.confirmed_at)", block)
+        self.assertIn("manualVersionTimestamp(version.confirmed_at || version.submitted_at)", block)
+        self.assertNotIn("fmtDate(version", block)
+        self.assertIn("function fmtDate(ts)", page)
+        self.assertNotIn("function manualVersionTimestamp", extract(UI_EXTRACTS["fmt_date"], "fmtDate", page))
+
+    def test_served_css_reflows_version_rows_narrow_and_styles_download_link(self):
+        status, css, _headers = self.request("GET", "/styles/components.css")
+        self.assertEqual(status, 200)
+        # The served stylesheet stays parseable (balanced braces).
+        self.assertEqual(css.count("{"), css.count("}"))
+        # The Descarga anchor renders as a coherent secondary button.
+        self.assertIn("a.btn {", css)
+        self.assertIn("a.btn:hover", css)
+        self.assertIn("a.btn:focus-visible", css)
+        self.assertIn("text-decoration: none", css)
+        # The narrow reflow keeps both actions in viewport at 390px.
+        self.assertIn("@media (max-width: 640px)", css)
+        reflow = css.split("@media (max-width: 640px)", 1)[1]
+        for rule in ("thead", "display: block", "td[data-label]::before", ".manual-version-actions", "min-height: 40px", "manual-history"):
+            self.assertIn(rule, reflow)
+        # The upload panel obeys the hidden attribute even with flex display.
+        self.assertIn(".manual-upload-details[hidden] { display: none; }", css)
+
+    # --- T5: separate submission status integration (S3) ---------------------
+
+    STATUS_ENV_JS = r'''
+elementsRegistry['manualTargetSubmissionStatus'] = fakeElement({ innerHTML: "" });
+let refreshClickHandler = null;
+elementsRegistry['manualSubmissionRefresh'] = fakeElement({
+  addEventListener: (type, handler) => { if (type === 'click') refreshClickHandler = handler; },
+});
+'''
+
+    SUBMISSION_FAILED = "La última subida no se guardó: no se creó ninguna versión. Revisa el almacenamiento del destino antes de volver a subir."
+    SUBMISSION_ERROR = "No se pudo consultar el estado de la última subida. Usa Actualizar para reintentar."
+    SUBMISSION_BUDGET = "La verificación automática terminó. Usa Actualizar para volver a comprobar el estado."
+    SUBMISSION_CONFIRMED = "La última subida quedó confirmada."
+    SUBMISSION_QUEUED = "Subida en cola: la versión aparecerá en el historial cuando se confirme el respaldo."
+
+    def render_with_status_lines(self, *, role="operator", target_id, history=None, plan_js, interval=5, max_attempts=None, extra_env=""):
+        lines = [
+            "manualSubmissionPollIntervalMs = " + json.dumps(interval) + ";",
+            "const apiPaths = [];",
+            "state.currentRole = " + json.dumps(role) + ";",
+            "state.manualTargets = [" + json.dumps({"id": target_id, "name": "edge-router", "enabled": True}) + "];",
+            "apiRouter = path => { apiPaths.push(path); return " + json.dumps(history if history is not None else {"items": []}) + "; };",
+            self.STATUS_ENV_JS,
+            extra_env,
+            self.make_status_stub(plan_js),
+        ]
+        if max_attempts is not None:
+            lines.append("manualSubmissionPollMaxAttempts = " + json.dumps(max_attempts) + ";")
+        lines += [
+            "window.location.hash = '#/manualbackups/' + " + json.dumps(target_id) + ";",
+            "await renderManualBackups(contentElement);",
+        ]
+        return lines
+
+    def make_status_stub(self, plan_js):
+        return (
+            "const statusFetchCalls = [];"
+            "let statusPlanIndex = 0;"
+            "let statusPlan = " + plan_js + ";"
+            "globalThis.fetch = async (path, init) => {"
+            "  statusFetchCalls.push(path);"
+            "  if (path.indexOf('/submission-status') === -1) throw new Error('unexpected fetch path: ' + path);"
+            "  const planned = statusPlan(statusPlanIndex, path);"
+            "  statusPlanIndex += 1;"
+            "  if (planned === 'error') throw new Error('network down');"
+            "  if (planned === 'missing') return { ok: false, status: 404, statusText: 'Not Found' };"
+            "  if (planned === 'server') return { ok: false, status: 500, statusText: 'Server Error' };"
+            "  return { ok: true, status: 200, json: async () => ({ status: planned }) };"
+            "};"
+        )
+
+    def run_status_script(self, lines, return_js):
+        body = "\n".join(lines + [return_js])
+        return run_node_json(self.ui_script(self.ui_page("admin1"), body))
+
+    def status_region_and_calls(self):
+        return (
+            "return { statusCalls: statusFetchCalls, apiPaths,"
+            "  region: elementsRegistry['manualTargetSubmissionStatus'].innerHTML,"
+            "  refreshHandlerSet: refreshClickHandler !== null,"
+            "  history: elementsRegistry['manualTargetDetailHistory'].innerHTML };"
+        )
+
+    def test_failed_status_on_fresh_detail_is_truthful_and_stops_polling(self):
+        self.require_node()
+        target_id = "target-failed-1"
+        route = manual_submission_route(target_id)
+        lines = self.render_with_status_lines(
+            target_id=target_id, plan_js="() => 'failed'", interval=5,
+        )
+        result = self.run_status_script(
+            lines + ["await new Promise(resolve => setTimeout(resolve, 60));"],
+            self.status_region_and_calls(),
+        )
+        # A single entry probe; failed is terminal so the watcher stops (no polls).
+        self.assertEqual(result["statusCalls"], [route])
+        region = result["region"]
+        self.assertIn("<strong>" + self.SUBMISSION_FAILED + "</strong>", region)
+        self.assertIn("ninguna versión", region)
+        self.assertIn("almacenamiento", region)
+        self.assertNotIn("En cola", region)
+        self.assertNotIn("data-manual-job-id", region)
+        self.assertNotIn('id="manualSubmissionRefresh"', region)
+        # Fresh failed detail with an empty history: no version is fabricated.
+        self.assertIn("Sin versiones confirmadas todavia", result["history"])
+
+    def test_null_status_keeps_the_region_empty(self):
+        self.require_node()
+        lines = self.render_with_status_lines(
+            target_id="target-null-1", plan_js="() => null", interval=5,
+        )
+        result = self.run_status_script(
+            lines + ["await new Promise(resolve => setTimeout(resolve, 60));"],
+            self.status_region_and_calls(),
+        )
+        self.assertEqual(result["statusCalls"], [manual_submission_route("target-null-1")])
+        self.assertEqual(result["region"], "")
+
+    def test_pending_polls_until_confirmed_then_refreshes_history_and_binds_preview(self):
+        self.seed_confirmed_version()
+        history = self.history_for(self.target.id, actor="operator1")
+        version = history["items"][0]
+        self.require_node()
+        route = manual_submission_route(self.target.id)
+        row_env = (
+            "let rowClickHandler = null;"
+            "const rowButton = fakeElement({"
+            "  dataset: " + json.dumps({
+                "manualPreview": version["job_id"],
+                "manualFilename": version["filename"],
+                "manualConfirmed": version.get("confirmed_at") or "",
+            }) + ","
+            "  addEventListener: (type, handler) => { if (type === 'click') rowClickHandler = handler; },"
+            "});"
+            "elementsRegistry['manualTargetDetailHistory'] = fakeElement({"
+            "  innerHTML: '',"
+            "  querySelectorAll: selector => (selector === 'button[data-manual-preview]' ? [rowButton] : []),"
+            "});"
+        )
+        lines = self.render_with_status_lines(
+            target_id=self.target.id, history=history,
+            plan_js="(index) => ['pending', 'running', 'confirmed'][index]",
+            interval=5, extra_env=row_env,
+        )
+        tail = "\n".join(
+            (
+                "await new Promise(resolve => setTimeout(resolve, 150));",
+                "const callsAfterConfirmation = statusFetchCalls.slice();",
+                "await new Promise(resolve => setTimeout(resolve, 80));",
+                "return { statusCalls: callsAfterConfirmation, callsAfterIdle: statusFetchCalls.length, apiPaths,"
+                "  region: elementsRegistry['manualTargetSubmissionStatus'].innerHTML,"
+                "  history: elementsRegistry['manualTargetDetailHistory'].innerHTML, bound: rowClickHandler !== null };",
+            )
+        )
+        result = self.run_status_script(lines, tail)
+        self.assertEqual(result["statusCalls"], [route] * 3)
+        self.assertEqual(result["callsAfterIdle"], 3, "terminal status stops the watcher")
+        self.assertIn("<strong>" + self.SUBMISSION_CONFIRMED + "</strong>", result["region"])
+        self.assertNotIn("data-manual-job-id", result["region"])
+        # Positive confirmation refreshed the real history and bound the row.
+        self.assertIn("Historial de versiones", result["history"])
+        self.assertIn("detail.cfg", result["history"])
+        self.assertIn("Ver contenido", result["history"])
+        self.assertTrue(result["bound"])
+        version_paths = [path for path in result["apiPaths"] if path.endswith("/versions")]
+        self.assertGreaterEqual(len(version_paths), 2)
+
+    def test_poll_budget_exhaustion_offers_manual_refresh_that_recovers(self):
+        self.seed_confirmed_version()
+        history = self.history_for(self.target.id, actor="operator1")
+        self.require_node()
+        route = manual_submission_route(self.target.id)
+        lines = self.render_with_status_lines(
+            target_id=self.target.id, history=history,
+            plan_js="(index) => 'pending'", interval=5, max_attempts=3,
+        )
+        tail = "\n".join(
+            (
+                "await new Promise(resolve => setTimeout(resolve, 160));",
+                "const callsAtBudget = statusFetchCalls.slice();",
+                "const regionAtBudget = elementsRegistry['manualTargetSubmissionStatus'].innerHTML;",
+                "const handlerSetAtBudget = refreshClickHandler !== null;",
+                "await new Promise(resolve => setTimeout(resolve, 80));",
+                "const callsAfterIdle = statusFetchCalls.length;",
+                "statusPlan = (index) => (index >= 3 ? 'confirmed' : 'pending');",
+                "void refreshClickHandler();",
+                "await new Promise(resolve => setTimeout(resolve, 150));",
+                "return { callsAtBudget, regionAtBudget, handlerSetAtBudget, callsAfterIdle,"
+                "  statusCalls: statusFetchCalls, apiPaths,"
+                "  region: elementsRegistry['manualTargetSubmissionStatus'].innerHTML,"
+                "  history: elementsRegistry['manualTargetDetailHistory'].innerHTML };",
+            )
+        )
+        result = self.run_status_script(lines, tail)
+        self.assertEqual(result["callsAtBudget"], [route] * 3, "budget bounds automatic polling")
+        self.assertIn("<strong>" + self.SUBMISSION_BUDGET + "</strong>", result["regionAtBudget"])
+        self.assertIn('id="manualSubmissionRefresh"', result["regionAtBudget"])
+        self.assertIn("Actualizar", result["regionAtBudget"])
+        self.assertTrue(result["handlerSetAtBudget"])
+        self.assertEqual(result["callsAfterIdle"], 3, "no polls after the budget without the manual refresh")
+        self.assertEqual(len(result["statusCalls"]), 4, "manual refresh restarts one scoped watcher")
+        self.assertIn("<strong>" + self.SUBMISSION_CONFIRMED + "</strong>", result["region"])
+        self.assertIn("detail.cfg", result["history"])
+        version_paths = [path for path in result["apiPaths"] if path.endswith("/versions")]
+        self.assertGreaterEqual(len(version_paths), 2)
+
+    def test_transient_error_offers_manual_refresh_and_keeps_history(self):
+        self.seed_confirmed_version()
+        history = self.history_for(self.target.id, actor="operator1")
+        self.require_node()
+        lines = self.render_with_status_lines(
+            target_id=self.target.id, history=history,
+            plan_js="(index) => (index === 1 ? 'server' : (index === 2 ? 'confirmed' : 'pending'))",
+            interval=5,
+        )
+        tail = "\n".join(
+            (
+                "await new Promise(resolve => setTimeout(resolve, 120));",
+                "const callsAtError = statusFetchCalls.length;",
+                "const regionAtError = elementsRegistry['manualTargetSubmissionStatus'].innerHTML;",
+                "const historyAtError = elementsRegistry['manualTargetDetailHistory'].innerHTML;",
+                "await new Promise(resolve => setTimeout(resolve, 80));",
+                "const callsAfterIdle = statusFetchCalls.length;",
+                "void refreshClickHandler();",
+                "await new Promise(resolve => setTimeout(resolve, 120));",
+                "return { callsAtError, regionAtError, historyAtError, callsAfterIdle,"
+                "  statusCalls: statusFetchCalls.length,"
+                "  region: elementsRegistry['manualTargetSubmissionStatus'].innerHTML,"
+                "  history: elementsRegistry['manualTargetDetailHistory'].innerHTML };",
+            )
+        )
+        result = self.run_status_script(lines, tail)
+        # pending -> server error (5xx) ends the automatic watcher with a
+        # manual refresh; the already rendered history stays unresolved-free.
+        self.assertEqual(result["callsAtError"], 2)
+        self.assertIn("<strong>" + self.SUBMISSION_ERROR + "</strong>", result["regionAtError"])
+        self.assertNotIn("Cargando historial", result["historyAtError"])
+        self.assertIn("detail.cfg", result["historyAtError"], "existing versions are never hidden")
+        self.assertIn('id="manualSubmissionRefresh"', result["regionAtError"])
+        self.assertEqual(result["callsAfterIdle"], 2)
+        self.assertEqual(result["statusCalls"], 3, "manual refresh retries exactly one scoped watcher")
+        self.assertIn("<strong>" + self.SUBMISSION_CONFIRMED + "</strong>", result["region"])
+        self.assertIn("detail.cfg", result["history"])
+
+    def test_unauthorized_status_stops_polling_and_clears_the_region(self):
+        self.require_node()
+        lines = self.render_with_status_lines(
+            target_id="target-gone-1", plan_js="(index) => (index === 0 ? 'pending' : 'missing')", interval=5,
+        )
+        tail = "\n".join(
+            (
+                "await new Promise(resolve => setTimeout(resolve, 120));",
+                "const callsAfterMiss = statusFetchCalls.slice();",
+                "await new Promise(resolve => setTimeout(resolve, 80));",
+                "return { callsAfterMiss, callsFinal: statusFetchCalls.length,"
+                "  region: elementsRegistry['manualTargetSubmissionStatus'].innerHTML,"
+                "  history: elementsRegistry['manualTargetDetailHistory'].innerHTML };",
+            )
+        )
+        result = self.run_status_script(lines, tail)
+        self.assertEqual(result["callsAfterMiss"], [manual_submission_route("target-gone-1")] * 2)
+        self.assertEqual(result["callsFinal"], 2, "no refresh calls after an unauthorized detail")
+        self.assertEqual(result["region"], "")
+        self.assertNotIn("manual backup version not found", result["region"])
+        self.assertNotIn("404", result["region"])
+
+    def test_upload_202_shows_queued_outside_the_form_without_job_id(self):
+        self.require_node()
+        page = self.ui_page("operator1")
+        upload_stub = (
+            "const statusFetchCalls = [];"
+            "const uploadCalls = [];"
+            "let statusPlanIndex = 0;"
+            "globalThis.fetch = async (path, init) => {"
+            "  if (path.indexOf('/submissions') !== -1) {"
+            "    uploadCalls.push({ path: path, method: init && init.method });"
+            "    return { ok: true, status: 202, statusText: 'Accepted', json: async () => ({ job_id: 'job-status-9' }) };"
+            "  }"
+            "  statusFetchCalls.push(path);"
+            "  if (path.indexOf('/submission-status') === -1) throw new Error('unexpected fetch path: ' + path);"
+            "  const planned = statusPlanIndex === 1 ? 'pending' : (statusPlanIndex === 2 ? 'confirmed' : 'unconfirmed');"
+            "  statusPlanIndex += 1;"
+            "  return { ok: true, status: 200, json: async () => ({ status: planned }) };"
+            "};"  # entry probe: unconfirmed (terminal); restart watcher: pending -> confirmed
+        )
+        lines = [line for line in (
+            "manualSubmissionPollIntervalMs = 5;",
+            "const apiPaths = [];",
+            "state.currentRole = 'operator';",
+            "state.manualTargets = [" + json.dumps({"id": self.target.id, "name": "edge-router", "enabled": True}) + "];",
+            "apiRouter = path => { apiPaths.push(path); return { items: [] }; };",
+            self.STATUS_ENV_JS,
+            upload_stub,
+            "elementsRegistry['manualUploadForm'] = fakeElement();",
+            "elementsRegistry['manualUploadError'] = fakeElement();",
+            "elementsRegistry['manualUploadStatus'] = fakeElement();",
+            "elementsRegistry['manualUploadSubmit'] = fakeElement();",
+            "elementsRegistry['manualUploadFile'] = fakeElement({ files: [] });",
+            "elementsRegistry['manualPasteText'] = fakeElement({ value: 'set snmp community public' });",
+            "elementsRegistry['manualPasteFilename'] = fakeElement({ value: 'pasted.cfg' });",
+            "elementsRegistry['manualChangeTicket'] = fakeElement({ value: '' });",
+            "elementsRegistry['manualNote'] = fakeElement({ value: '' });",
+            "window.location.hash = '#/manualbackups/' + " + json.dumps(self.target.id) + ";",
+            "await renderManualBackups(contentElement);",
+            "await new Promise(resolve => setTimeout(resolve, 60));",
+            "await handleManualUploadSubmit(state.manualTargets[0]);",
+            "const regionAfterQueued = elementsRegistry['manualTargetSubmissionStatus'].innerHTML;",
+            "const formStatus = elementsRegistry['manualUploadStatus'].innerHTML;",
+            "await new Promise(resolve => setTimeout(resolve, 160));",
+        )]
+        tail = "\n".join(
+            (
+                "return { regionAfterQueued, formStatus, uploadCalls, statusCalls: statusFetchCalls, apiPaths,"
+                "  region: elementsRegistry['manualTargetSubmissionStatus'].innerHTML,"
+                "  history: elementsRegistry['manualTargetDetailHistory'].innerHTML, errorDisplay: elementsRegistry['manualUploadError'].style.display };",
+            )
+        )
+        result = self.run_status_script(lines, tail)
+        # Queued feedback lands outside the upload form immediately and never
+        # repeats the job id; the form-local queued state is preserved.
+        self.assertIn("<strong>" + self.SUBMISSION_QUEUED + "</strong>", result["regionAfterQueued"])
+        self.assertNotIn("job-status-9", result["regionAfterQueued"])
+        self.assertNotIn("data-manual-job-id", result["regionAfterQueued"])
+        self.assertIn("En cola", result["formStatus"])
+        self.assertIn("job-status-9", result["formStatus"])
+        self.assertEqual(result["errorDisplay"], "none")
+        # No upload retry: exactly one submission POST for the whole flow.
+        self.assertEqual(
+            [call for call in result["uploadCalls"]],
+            [{"path": f"/api/v1/manual-backup-targets/{self.target.id}/submissions", "method": "POST"}],
+        )
+        # The scoped watcher restarted after the queued upload and the
+        # confirmed terminal state refreshed the history. Three status probes
+        # total: entry (unconfirmed terminal) plus the restarted watcher
+        # (pending -> confirmed).
+        self.assertEqual(len(result["statusCalls"]), 3)
+        self.assertTrue(all("/submission-status" in call for call in result["statusCalls"]))
+        self.assertIn("<strong>" + self.SUBMISSION_CONFIRMED + "</strong>", result["region"])
+        version_paths = [path for path in result["apiPaths"] if path.endswith("/versions")]
+        self.assertGreaterEqual(len(version_paths), 2)
+
+    def test_pending_watcher_cancels_on_route_exit_and_skips_unauthorized_detail(self):
+        self.require_node()
+        lines = self.render_with_status_lines(
+            target_id=self.target.id, plan_js="() => 'pending'", interval=40,
+        )
+        tail = "\n".join(
+            (
+                "await new Promise(resolve => setTimeout(resolve, 12));",
+                "const callsAtDetail = statusFetchCalls.slice();",
+                "window.location.hash = '#/manualbackups';",
+                "await renderManualBackups(contentElement);",
+                "const listMarkup = contentElement.innerHTML;",
+                "await new Promise(resolve => setTimeout(resolve, 120));",
+                "const callsAfterExit = statusFetchCalls.length;",
+                "window.location.hash = '#/manualbackups/absent-id';",
+                "await renderManualBackups(contentElement);",
+                "const missMarkup = contentElement.innerHTML;",
+                "await new Promise(resolve => setTimeout(resolve, 80));",
+                "return { callsAtDetail, callsAfterExit, callsFinal: statusFetchCalls.length, listMarkup, missMarkup };",
+            )
+        )
+        result = self.run_status_script(lines, tail)
+        self.assertEqual(result["callsAtDetail"], [manual_submission_route(self.target.id)])
+        self.assertEqual(result["callsAfterExit"], 1, "route exit cancels the scoped watcher")
+        self.assertIn("Targets manuales", result["listMarkup"])
+        self.assertEqual(result["callsFinal"], 1, "an unauthorized/absent detail never refreshes status")
+        self.assertIn("Sin targets manuales", result["missMarkup"])
+
+    def test_preview_without_a_reader_is_safe_unavailable_without_unbounded_reads(self):
+        """T3 advisory: no arrayBuffer fallback may read an unbounded body."""
+        self.require_node()
+        page = self.ui_page("operator1")
+        body = "\n".join(
+            (
+                "state.currentRole = 'operator';",
+                "state.manualTargets = [{ id: " + json.dumps(self.target.id) + ", name: 'edge-router', enabled: true }];",
+                "apiRouter = () => ({ items: [] });",
+                self.PREVIEW_ENV_JS,
+                "const fetchCalls = [];"
+                "let arrayBufferRead = false;"
+                "globalThis.fetch = async (path, init) => {"
+                "  fetchCalls.push(path);"
+                "  return { ok: true, status: 200, body: null,"
+                "    arrayBuffer: async () => { arrayBufferRead = true; return new Uint8Array(720 * 1024).fill(97).buffer; } };"
+                "};",
+                "await showManualVersionPreview(" + json.dumps(self.target.id) + ", { job_id: 'job-noreader-1', filename: 'readerless.cfg', confirmed_at: '' });",
+                "await new Promise(resolve => setTimeout(resolve, 30));",
+                "return { calls: fetchCalls, arrayBufferRead, text: elementsRegistry['manualPreviewBody'].textContent,"
+                "  errorText: elementsRegistry['manualPreviewError'].textContent,"
+                "  errorDisplay: elementsRegistry['manualPreviewError'].style.display,"
+                "  downloadDisplay: elementsRegistry['manualPreviewDownload'].style.display };",
+            )
+        )
+        result = run_node_json(self.ui_script(page, body))
+        self.assertEqual(result["calls"], [manual_download_route(self.target.id, "job-noreader-1")])
+        self.assertFalse(result["arrayBufferRead"], "no unbounded fallback read without a stream reader")
+        self.assertEqual(result["text"], "")
+        self.assertEqual(result["errorText"], self.PREVIEW_UNAVAILABLE)
+        self.assertNotEqual(result["errorDisplay"], "none")
+        self.assertNotEqual(result["downloadDisplay"], "none")
+
+
+    # --- verifier continuation: setView exit, request timeout, history guard --
+
+    def test_probe_route_exit_to_other_view_stops_watcher(self):
+        self.require_node()
+        page = self.ui_page("operator1")
+        nav = extract(UI_EXTRACTS["nav"], "NAV_ITEMS", page)
+        set_view_fn = extract(UI_EXTRACTS["set_view"], "setView", page)
+        stubs = "\n".join(
+            (
+                "let currentLogJobId = null;",
+                "let viewRenderGeneration = 0;",
+                "const captureTargetDropdownState = () => null;",
+                "const restoreTargetDropdownState = () => {};",
+                "const closeLogPanel = () => {};",
+                "const closeJobLogAccordion = () => {};",
+                "const stopJobsPolling = () => {};",
+                "const stopWorkersPolling = () => {};",
+                "const stopTargetsPolling = () => {};",
+                "const stopReadModelTimersForView = () => {};",
+                "const loadPageData = () => null;",
+                "const renderSidebar = () => {};",
+                "const renderTopbar = () => {};",
+                "const renderDashboard = () => {};",
+                "const renderWorkers = () => {};",
+                "const renderTargets = () => {};",
+                "const renderJobs = () => {};",
+                "const renderStorage = () => {};",
+                "const renderRetention = () => {};",
+                "const renderSecrets = () => {};",
+                "const renderUsers = () => {};",
+                "const renderSettings = () => {};",
+                "const renderReports = () => {};",
+            )
+        )
+        env = "\n".join(
+            (
+                "elementsRegistry['manualTargetSubmissionStatus'] = fakeElement({ innerHTML: '' });",
+                "const statusFetchCalls = [];"
+                "let statusAborted = false;"
+                "let previewAborted = false;"
+                "manualSubmissionRequestTimeoutMs = 100000;"
+                "manualSubmissionPollIntervalMs = 20;"
+                "globalThis.fetch = async (path, init) => {"
+                "  if (init && init.signal) init.signal.addEventListener('abort', () => {"
+                "    if (path.indexOf('/submission-status') !== -1) statusAborted = true;"
+                "    else previewAborted = true;"
+                "  });"
+                "  if (path.indexOf('/submission-status') !== -1) {"
+                "    statusFetchCalls.push(path);"
+                "    return { ok: true, status: 200, json: () => new Promise(() => {}) };"
+                "  }"
+                "  if (path.indexOf('/versions/') !== -1) return { ok: true, status: 200, body: { getReader: () => ({"
+                "    read: () => new Promise(resolve => { previewAborted = false; resolve({ done: true }); }),"
+                "    cancel: () => {},"
+                "  }) } };"
+                "  throw new Error('unexpected fetch path: ' + path);"
+                "};",
+            )
+        )
+        body = "\n".join(
+            (
+                "state.currentRole = 'operator';",
+                "state.currentView = 'manualbackups';",
+                "state.manualTargets = [" + json.dumps({"id": self.target.id, "name": "edge-router", "enabled": True}) + "];",
+                "apiRouter = () => ({ items: [] });",
+                env,
+                stubs,
+                nav,
+                set_view_fn,
+                "await startManualSubmissionWatch(" + json.dumps(self.target.id) + ", { delayMs: 0 });",
+                "await new Promise(resolve => setTimeout(resolve, 12));",
+                "const statusCallsAtDetail = statusFetchCalls.length;",
+                "void showManualVersionPreview(" + json.dumps(self.target.id) + ", { job_id: 'job-exit-1', filename: 'a.cfg', confirmed_at: '' });",
+                "await new Promise(resolve => setTimeout(resolve, 12));",
+                "await setView('jobs');",
+                "await new Promise(resolve => setTimeout(resolve, 140));",
+                "return { statusCallsAtDetail, statusCallsAfterExit: statusFetchCalls.length, statusAborted };",
+            )
+        )
+        script = self.ui_script(page, body)
+        result = run_node_json(script)
+        self.assertEqual(result["statusCallsAtDetail"], 1)
+        # Leaving manualbackups for another view stops the status watcher for
+        # good (no further status calls) and aborts the in-flight request.
+        self.assertEqual(result["statusCallsAfterExit"], 1)
+        self.assertTrue(result["statusAborted"])
+
+    def test_status_request_never_returning_times_out_safely_with_manual_refresh(self):
+        self.require_node()
+        route = manual_submission_route(self.target.id)
+        lines = "\n".join(
+            (
+                "manualSubmissionRequestTimeoutMs = 20;",
+                "manualSubmissionPollIntervalMs = 5;",
+                "manualSubmissionPollMaxAttempts = 10;",
+                "const apiPaths = [];",
+                "state.currentRole = 'operator';",
+                "state.manualTargets = [" + json.dumps({"id": self.target.id, "name": "edge-router", "enabled": True}) + "];",
+                "apiRouter = path => { apiPaths.push(path); return { items: [] }; };",
+                self.STATUS_ENV_JS,
+                "elementsRegistry['manualUploadDetails'] = fakeElement({ hidden: true });",
+                "let abortedSeen = false;",
+                "const statusFetchCalls = [];",
+                "globalThis.fetch = async (path, init) => {",
+                "  statusFetchCalls.push(path);",
+                "  if (path.indexOf('/submission-status') === -1) throw new Error('unexpected fetch path: ' + path);",
+                "  if (init && init.signal) init.signal.addEventListener('abort', () => { abortedSeen = true; });",
+                "  return { ok: true, status: 200, json: () => new Promise(() => {}) };",
+                "};",
+                "window.location.hash = '#/manualbackups/' + " + json.dumps(self.target.id) + ";",
+                "await renderManualBackups(contentElement);",
+                "await new Promise(resolve => setTimeout(resolve, 120));",
+                "const callsAtTimeout = statusFetchCalls.slice();",
+                "const abortedAtTimeout = abortedSeen;",
+                "const regionAtTimeout = elementsRegistry['manualTargetSubmissionStatus'].innerHTML;",
+                "const refreshSetAtTimeout = refreshClickHandler !== null;",
+                "await new Promise(resolve => setTimeout(resolve, 120));",
+                "const callsAfterIdle = statusFetchCalls.length;",
+                "void refreshClickHandler();",
+                "await new Promise(resolve => setTimeout(resolve, 120));",
+                "return { callsAtTimeout, abortedAtTimeout, regionAtTimeout, refreshSetAtTimeout, callsAfterIdle,",
+                "  callsFinal: statusFetchCalls.length, abortedFinal: abortedSeen,",
+                "  region: elementsRegistry['manualTargetSubmissionStatus'].innerHTML,",
+                "  panelHidden: elementsRegistry['manualUploadDetails'].hidden };",
+            )
+        )
+        result = run_node_json(self.ui_script(self.ui_page("operator1"), lines))
+        self.assertEqual(result["callsAtTimeout"], [route])
+        self.assertTrue(result["abortedAtTimeout"], "the expired request is aborted")
+        self.assertIn("<strong>" + self.SUBMISSION_ERROR + "</strong>", result["regionAtTimeout"])
+        self.assertIn('id="manualSubmissionRefresh"', result["regionAtTimeout"])
+        self.assertTrue(result["refreshSetAtTimeout"])
+        self.assertEqual(result["callsAfterIdle"], 1, "no leaked polling after the timeout")
+        # The manual refresh re-runs a scoped watcher that also times out; the
+        # upload panel stays hidden (read-only refresh, no upload, no reset).
+        self.assertEqual(result["callsFinal"], 2)
+        self.assertTrue(result["abortedFinal"])
+        self.assertEqual(
+            result["region"],
+            '<strong>' + self.SUBMISSION_ERROR + '</strong> <button type="button" class="btn sm" id="manualSubmissionRefresh">Actualizar</button>',
+        )
+        self.assertTrue(result["panelHidden"])
+
+    def test_status_request_aborts_on_new_generation_and_stops(self):
+        self.require_node()
+        env_lines = "\n".join(
+            (
+                "manualSubmissionRequestTimeoutMs = 100000;",
+                "manualSubmissionPollIntervalMs = 5;",
+                "let abortedSeen = false;",
+                "const statusFetchCalls = [];",
+                "globalThis.fetch = async (path, init) => {",
+                "  statusFetchCalls.push(path);",
+                "  if (path.indexOf('/submission-status') === -1) throw new Error('unexpected fetch path: ' + path);",
+                "  if (init && init.signal) init.signal.addEventListener('abort', () => { abortedSeen = true; });",
+                "  if (statusFetchCalls.length === 1) return { ok: true, status: 200, json: () => new Promise(() => {}) };",
+                "  return { ok: true, status: 200, json: async () => ({ status: 'confirmed' }) };",
+                "};",
+            )
+        )
+        body = "\n".join(
+            (
+                "state.currentRole = 'operator';",
+                "state.manualTargets = [" + json.dumps({"id": self.target.id, "name": "edge-router", "enabled": True}) + "];",
+                "const apiPaths = [];",
+                "apiRouter = path => { apiPaths.push(path); return { items: [] }; };",
+                self.STATUS_ENV_JS,
+                "elementsRegistry['manualTargetDetailHistory'] = fakeElement({ innerHTML: '', querySelectorAll: () => [] });",
+                env_lines,
+                "window.location.hash = '#/manualbackups/' + " + json.dumps(self.target.id) + ";",
+                "await renderManualBackups(contentElement);",
+                "await new Promise(resolve => setTimeout(resolve, 15));",
+                "const callsBeforeRestart = statusFetchCalls.length;",
+                "// Re-render of the same detail: a new generation must abort the"
+                "// superseded pending request and install a fresh watcher.",
+                "await renderManualBackups(contentElement);",
+                "await new Promise(resolve => setTimeout(resolve, 60));",
+                "return { callsBeforeRestart, callsFinal: statusFetchCalls.length, aborted: abortedSeen,",
+                "  region: elementsRegistry['manualTargetSubmissionStatus'].innerHTML };",
+            )
+        )
+        result = run_node_json(self.ui_script(self.ui_page("operator1"), body))
+        self.assertEqual(result["callsBeforeRestart"], 1)
+        self.assertEqual(result["callsFinal"], 2)
+        self.assertTrue(result["aborted"], "a new generation aborts the superseded request")
+        self.assertIn(self.SUBMISSION_CONFIRMED, result["region"])
+
+    def test_slow_initial_history_never_overwrites_confirmed_refresh(self):
+        self.seed_confirmed_version()
+        history = self.history_for(self.target.id, actor="operator1")
+        self.require_node()
+        body = "\n".join(
+            (
+                "state.currentRole = 'operator';",
+                "state.manualTargets = [" + json.dumps({"id": self.target.id, "name": "edge-router", "enabled": True}) + "];",
+                "let settleInitial = null;",
+                "let versionCalls = 0;",
+                "const FRESH = " + json.dumps(history) + ";",
+                "apiRouter = path => {",
+                "  if (path.indexOf('/versions') !== -1) {",
+                "    versionCalls += 1;",
+                "    if (versionCalls === 1) return new Promise(resolve => { settleInitial = resolve; });",
+                "    return Promise.resolve(FRESH);",
+                "  }",
+                "  return Promise.resolve({ items: [] });",
+                "};",
+                self.STATUS_ENV_JS,
+                "elementsRegistry['manualTargetDetailHistory'] = fakeElement({ innerHTML: '', querySelectorAll: () => [] });",
+                "manualSubmissionPollIntervalMs = 5;",
+                "manualSubmissionRequestTimeoutMs = 100000;",
+                "globalThis.fetch = async (path) => {",
+                "  if (path.indexOf('/submission-status') === -1) throw new Error('unexpected fetch path: ' + path);",
+                "  return { ok: true, status: 200, json: async () => ({ status: 'confirmed' }) };",
+                "};",
+                "window.location.hash = '#/manualbackups/' + " + json.dumps(self.target.id) + ";",
+                "const renderPromise = renderManualBackups(contentElement);",
+                "await new Promise(resolve => setTimeout(resolve, 60));",
+                "const freshMarkup = elementsRegistry['manualTargetDetailHistory'].innerHTML;",
+                "settleInitial({ items: [] });",
+                "await renderPromise;",
+                "await new Promise(resolve => setTimeout(resolve, 40));",
+                "return { freshHasRow: freshMarkup.indexOf('detail.cfg') !== -1,",
+                "  finalMarkup: elementsRegistry['manualTargetDetailHistory'].innerHTML,",
+                "  unchanged: elementsRegistry['manualTargetDetailHistory'].innerHTML === freshMarkup,",
+                "  versionCalls };",
+            )
+        )
+        result = run_node_json(self.ui_script(self.ui_page("operator1"), body))
+        self.assertTrue(result["freshHasRow"])
+        self.assertEqual(result["versionCalls"], 2)
+        # The late, stale initial history write is discarded: the rows the
+        # confirmed refresh installed remain authoritative.
+        self.assertTrue(result["unchanged"])
+        self.assertIn("detail.cfg", result["finalMarkup"])
+        self.assertIn("Historial de versiones", result["finalMarkup"])
 
 
 class ManualBackupUIUploadTests(ManualBackupUIFixture):

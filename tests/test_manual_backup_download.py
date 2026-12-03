@@ -19,6 +19,10 @@ contract:
   manual retention job only for administrators with a configured policy
   (never implicitly); the worker applies ``restic forget`` so snapshots not
   addressed by the policy stay unchanged.
+- ``GET /api/v1/manual-backup-targets/{id}/submission-status`` is a
+  metadata-only projection of the newest manual-backup write attempt: the
+  same T7 view gate and uniform 404 as the history route, ``no-store``, a
+  body of exactly ``{"status": ...}`` and nothing else (T4, S3).
 """
 
 import base64
@@ -61,7 +65,8 @@ from src.control_plane.application.services.manual_backup_transfer_runtime impor
     resolve_manual_backup_repository_identity,
 )
 from src.control_plane.domain.manual_backup_versions import ManualBackupVersionRecord
-from src.control_plane.domain.models import JobStatus, SecretRecord, SettingsRecord
+from src.control_plane.domain.models import JobRecord, JobStatus, SecretRecord, SettingsRecord
+from src.manual_backup_limits import MANUAL_BACKUP_WRITE_COMMAND
 from src.control_plane.infrastructure.repositories.manual_backup_targets import (
     InMemoryManualBackupTargetRepository,
 )
@@ -96,6 +101,7 @@ VERSIONS_PATH_FMT = "/api/v1/manual-backup-targets/{target}/versions"
 SUBMISSION_PATH_FMT = "/api/v1/manual-backup-targets/{target}/submissions"
 DOWNLOAD_PATH_FMT = "/api/v1/manual-backup-targets/{target}/versions/{job}/download"
 RETENTION_PATH_FMT = "/api/v1/manual-backup-targets/{target}/retention-run"
+STATUS_PATH_FMT = "/api/v1/manual-backup-targets/{target}/submission-status"
 CLAIM_PATH_FMT = "/api/v1/workers/{worker}/manual-backup-versions/{job}/dump"
 RESULT_PATH_FMT = "/api/v1/workers/{worker}/manual-backup-versions/{job}/result"
 ENVIRONMENT_PATH_FMT = "/api/v1/workers/{worker}/manual-backup-jobs/{job}/environment"
@@ -1197,6 +1203,235 @@ class ManualBackupVersionDownloadHTTPTests(ManualBackupDownloadFixture):
         )
         self.assertEqual(status, 503, raw)
         self.assertEqual(self.jobs_for_command(MANUAL_BACKUP_VERSION_RETENTION_COMMAND), [])
+
+    # ---- submission status metadata (T4, S3) -----------------------------------
+
+    def seed_write_job(self, job_id, status, *, command=MANUAL_BACKUP_WRITE_COMMAND, target=None):
+        """Synthetic manual write job; the payload stays empty like production."""
+        job = JobRecord(
+            worker_id=(target or self.target).worker_id,
+            command=command,
+            payload={},
+            requested_by="manual_backups",
+            target_id=None,
+            trigger="manual_backups",
+            id=job_id,
+            status=status,
+        )
+        self.download_service.jobs.save(job)
+        return job
+
+    def test_submission_status_reports_write_job_states_synthetically(self):
+        cases = (
+            (JobStatus.PENDING, "pending"),
+            (JobStatus.IN_PROGRESS, "running"),
+            (JobStatus.FAILED, "failed"),
+            (JobStatus.CANCELED, "failed"),
+            (JobStatus.SUCCEEDED, "unconfirmed"),
+            (JobStatus.UNCONFIRMED, "unconfirmed"),
+        )
+        for attempt, (job_status, expected) in enumerate(cases):
+            # Preserve submission order even when the clock ties between attempts.
+            job_id = f"status-{attempt:02d}-{expected}-{job_status}"
+            self.confirm_version(self.target, job_id, "edge-router.cfg", SNAPSHOT_A, confirmed=False)
+            self.seed_write_job(job_id, job_status)
+            status, raw, headers = self.request(
+                "GET", STATUS_PATH_FMT.format(target=self.target.id), actor="operator1"
+            )
+            self.assertEqual(status, 200, raw)
+            self.assertEqual(headers.get("Cache-Control"), "no-store")
+            self.assertEqual(json.loads(raw), {"status": expected}, raw)
+            self.assertEqual(set(json.loads(raw)), {"status"})
+
+    def test_submission_status_checks_the_confirmed_version_not_the_job(self):
+        self.confirm_version(self.target, "status-no-job", "edge-router.cfg", SNAPSHOT_A)
+        status, raw, headers = self.request(
+            "GET", STATUS_PATH_FMT.format(target=self.target.id), actor="operator1"
+        )
+        self.assertEqual((status, json.loads(raw)), (200, {"status": "confirmed"}), raw)
+        self.assertEqual(headers.get("Cache-Control"), "no-store")
+        self.confirm_version(self.target, "status-done-job", "edge-router.cfg", SNAPSHOT_A)
+        self.seed_write_job("status-done-job", JobStatus.SUCCEEDED)
+        status, raw, _ = self.request(
+            "GET", STATUS_PATH_FMT.format(target=self.target.id), actor="operator1"
+        )
+        self.assertEqual((status, json.loads(raw)), (200, {"status": "confirmed"}), raw)
+        self.confirm_version(self.target, "status-fail-job", "edge-router.cfg", SNAPSHOT_A)
+        self.seed_write_job("status-fail-job", JobStatus.FAILED)
+        status, raw, _ = self.request(
+            "GET", STATUS_PATH_FMT.format(target=self.target.id), actor="operator1"
+        )
+        self.assertEqual((status, json.loads(raw)), (200, {"status": "confirmed"}), raw)
+
+    def test_submission_status_fails_safe_for_missing_or_incompatible_job(self):
+        self.confirm_version(self.target, "status-orphan", "edge-router.cfg", SNAPSHOT_A, confirmed=False)
+        status, raw, _ = self.request(
+            "GET", STATUS_PATH_FMT.format(target=self.target.id), actor="operator1"
+        )
+        self.assertEqual((status, json.loads(raw)), (200, {"status": "unconfirmed"}), raw)
+        self.confirm_version(self.target, "status-wrong", "edge-router.cfg", SNAPSHOT_A, confirmed=False)
+        self.seed_write_job("status-wrong", JobStatus.IN_PROGRESS, command="backup.run")
+        status, raw, _ = self.request(
+            "GET", STATUS_PATH_FMT.format(target=self.target.id), actor="operator1"
+        )
+        self.assertEqual((status, json.loads(raw)), (200, {"status": "unconfirmed"}), raw)
+
+    def test_submission_status_reports_null_without_visible_attempts(self):
+        status, raw, headers = self.request(
+            "GET", STATUS_PATH_FMT.format(target=self.other_target.id), actor="operator2"
+        )
+        self.assertEqual((status, json.loads(raw)), (200, {"status": None}), raw)
+        self.assertEqual(headers.get("Cache-Control"), "no-store")
+
+    def test_submission_status_member_never_sees_another_members_attempt(self):
+        self.confirm_version(
+            self.target, "only-viewer", "edge-router.cfg", SNAPSHOT_A, confirmed=False, uploader="viewer1"
+        )
+        self.seed_write_job("only-viewer", JobStatus.PENDING)
+        status, raw, _ = self.request(
+            "GET", STATUS_PATH_FMT.format(target=self.target.id), actor="operator1"
+        )
+        self.assertEqual((status, json.loads(raw)), (200, {"status": None}), raw)
+        status, raw, _ = self.request(
+            "GET", STATUS_PATH_FMT.format(target=self.target.id), actor="viewer1"
+        )
+        self.assertEqual((status, json.loads(raw)), (200, {"status": "pending"}), raw)
+        status, raw, _ = self.request(
+            "GET", STATUS_PATH_FMT.format(target=self.target.id), actor="admin1"
+        )
+        self.assertEqual((status, json.loads(raw)), (200, {"status": "pending"}), raw)
+
+    def test_submission_status_newest_attempt_wins_per_viewer_scope(self):
+        base = datetime.now(timezone.utc)
+
+        def seed(job_id, uploader, offset, *, confirmed):
+            record = ManualBackupVersionRecord(
+                job_id=job_id,
+                target_id=self.target.id,
+                uploader_username=uploader,
+                filename="edge-router.cfg",
+                repository_fingerprint=fingerprint_of(self.targets, self.target),
+                submitted_at=base + timedelta(seconds=offset),
+            )
+            self.versions.register(record)
+            if confirmed:
+                self.versions.confirm(job_id, SNAPSHOT_A, base + timedelta(seconds=offset + 1))
+
+        seed("st-old", "operator1", 0, confirmed=True)
+        seed("st-new", "viewer1", 60, confirmed=False)
+        self.seed_write_job("st-new", JobStatus.PENDING)
+        status, raw, _ = self.request(
+            "GET", STATUS_PATH_FMT.format(target=self.target.id), actor="viewer1"
+        )
+        self.assertEqual((status, json.loads(raw)), (200, {"status": "pending"}), raw)
+        status, raw, _ = self.request(
+            "GET", STATUS_PATH_FMT.format(target=self.target.id), actor="operator1"
+        )
+        # operator1 sees only their own newest attempt: the older confirmed one.
+        self.assertEqual((status, json.loads(raw)), (200, {"status": "confirmed"}), raw)
+        status, raw, _ = self.request(
+            "GET", STATUS_PATH_FMT.format(target=self.target.id), actor="admin1"
+        )
+        # admin sees the newest attempt on the target regardless of uploader.
+        self.assertEqual((status, json.loads(raw)), (200, {"status": "pending"}), raw)
+
+    def test_submission_status_is_a_metadata_only_projection(self):
+        record = ManualBackupVersionRecord(
+            job_id="proj-private-job",
+            target_id=self.target.id,
+            uploader_username="operator1",
+            filename="edge-router.cfg",
+            repository_fingerprint=fingerprint_of(self.targets, self.target),
+        )
+        self.versions.register(record)
+        self.seed_write_job("proj-private-job", JobStatus.PENDING)
+        status, raw, headers = self.request(
+            "GET", STATUS_PATH_FMT.format(target=self.target.id), actor="operator1"
+        )
+        self.assertEqual((status, json.loads(raw)), (200, {"status": "pending"}), raw)
+        self.assertEqual(headers.get("Cache-Control"), "no-store")
+        blob = raw.decode()
+        for fragment in ("proj-private-job", "edge-router.cfg", "operator1", SNAPSHOT_A):
+            self.assertNotIn(fragment, blob)
+
+    def test_submission_status_head_is_private_and_bodyless(self):
+        self.confirm_version(self.target, "status-head", "edge-router.cfg", SNAPSHOT_A, confirmed=False)
+        self.seed_write_job("status-head", JobStatus.IN_PROGRESS)
+        status, raw, headers = self.request(
+            "HEAD", STATUS_PATH_FMT.format(target=self.target.id), actor="operator1"
+        )
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(raw, b"")
+        self.assertEqual(headers.get("Cache-Control"), "no-store")
+
+    def test_submission_status_uniform_miss_auth_and_absent_service(self):
+        self.seed_two()
+        for actor, target_id in (
+            ("operator2", self.target.id),
+            ("viewer1", self.other_target.id),
+            ("operator1", "missing-target"),
+        ):
+            status, raw, headers = self.request(
+                "GET", STATUS_PATH_FMT.format(target=target_id), actor=actor
+            )
+            self.assertEqual(
+                (status, json.loads(raw)),
+                (404, {"error": "manual backup version not found"}),
+                (actor, raw),
+            )
+            self.assertEqual(headers.get("Cache-Control"), "no-store")
+        status, raw, _ = self.request(
+            "GET", STATUS_PATH_FMT.format(target=self.target.id), actor=None
+        )
+        self.assertEqual((status, json.loads(raw)), (401, {"error": "authentication required"}), raw)
+        self.application.manual_backup_download_service = None
+        try:
+            status, raw, _ = self.request(
+                "GET", STATUS_PATH_FMT.format(target=self.target.id), actor="operator1"
+            )
+            self.assertEqual((status, json.loads(raw)), (404, {"error": "not found"}), raw)
+        finally:
+            self.application.manual_backup_download_service = self.download_service
+
+    def test_submission_status_on_sqlite_versions_repository(self):
+        tmp = tempfile.TemporaryDirectory(prefix="manual-status-sqlite-")
+        self.addCleanup(tmp.cleanup)
+        versions = SQLiteManualBackupVersionRepository(
+            str(Path(tmp.name) / "manual.db")
+        )
+        service = build_manual_backup_download_service(
+            self.cp, targets=self.targets, versions=versions, clock=self.clock
+        )
+        self.application.manual_backup_download_service = service
+        self.addCleanup(setattr, self.application, "manual_backup_download_service", self.download_service)
+        status, raw, _ = self.request(
+            "GET", STATUS_PATH_FMT.format(target=self.target.id), actor="operator1"
+        )
+        self.assertEqual((status, json.loads(raw)), (200, {"status": None}), raw)
+        versions.register(
+            ManualBackupVersionRecord(
+                job_id="st-sql",
+                target_id=self.target.id,
+                uploader_username="operator1",
+                filename="edge-router.cfg",
+                repository_fingerprint=fingerprint_of(self.targets, self.target),
+            )
+        )
+        self.seed_write_job("st-sql", JobStatus.PENDING)
+        status, raw, _ = self.request(
+            "GET", STATUS_PATH_FMT.format(target=self.target.id), actor="operator1"
+        )
+        self.assertEqual((status, json.loads(raw)), (200, {"status": "pending"}), raw)
+        self.seed_write_job("st-sql", JobStatus.SUCCEEDED)
+        status, raw, _ = self.request(
+            "GET", STATUS_PATH_FMT.format(target=self.target.id), actor="operator1"
+        )
+        self.assertEqual((status, json.loads(raw)), (200, {"status": "unconfirmed"}), raw)
+        versions.confirm("st-sql", SNAPSHOT_A, self.clock())
+        status, raw, _ = self.request(
+            "GET", STATUS_PATH_FMT.format(target=self.target.id), actor="operator1"
+        )
+        self.assertEqual((status, json.loads(raw)), (200, {"status": "confirmed"}), raw)
 
 
 class StubDumpClient:

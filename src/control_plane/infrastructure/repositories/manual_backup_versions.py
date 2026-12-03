@@ -37,6 +37,7 @@ from src.control_plane.application.ports.manual_backup_versions import (
     ManualBackupVersionUnknownJobError,
 )
 from src.control_plane.domain.manual_backup_versions import (
+    ManualBackupSubmissionHead,
     ManualBackupVersionRecord,
     ensure_full_hex_id,
     ensure_utc_aware,
@@ -154,6 +155,27 @@ class InMemoryManualBackupVersionRepository(ManualBackupVersionRepository):
                 return False
             del self._items[job_id]
         return True
+
+    def latest_submission(
+        self, target_id: str, uploader_username: Optional[str] = None
+    ) -> Optional[ManualBackupSubmissionHead]:
+        """Projection-only read inside the write lock; scope is exact."""
+        best = None
+        best_key = None
+        with self._lock:
+            for record in self._items.values():
+                if record.target_id != target_id:
+                    continue
+                if uploader_username is not None and record.uploader_username != uploader_username:
+                    continue
+                key = (record.submitted_at, record.job_id)
+                if best_key is None or key > best_key:
+                    best, best_key = record, key
+        if best is None:
+            return None
+        return ManualBackupSubmissionHead(
+            job_id=best.job_id, is_confirmed=not best.is_pending
+        )
 
 
 class SQLiteManualBackupVersionRepository(ManualBackupVersionRepository):
@@ -289,6 +311,29 @@ class SQLiteManualBackupVersionRepository(ManualBackupVersionRepository):
                 (job_id,),
             )
         return cursor.rowcount == 1
+
+    def latest_submission(
+        self, target_id: str, uploader_username: Optional[str] = None
+    ) -> Optional[ManualBackupSubmissionHead]:
+        """One bounded, projection-only row over the target-order index.
+
+        Only the job identifier and the confirmed pair NULL-ness are
+        selected; nothing else about the submission is read here.
+        """
+        sql = (
+            "SELECT job_id, snapshot_id IS NOT NULL AND confirmed_at IS NOT NULL "
+            "FROM manual_backup_versions WHERE target_id = ?"
+        )
+        params = [target_id]
+        if uploader_username is not None:
+            sql += " AND uploader_username = ?"
+            params.append(uploader_username)
+        sql += " ORDER BY submitted_at DESC, job_id DESC LIMIT 1"
+        with self._connect() as connection:
+            row = connection.execute(sql, params).fetchone()
+        if row is None:
+            return None
+        return ManualBackupSubmissionHead(job_id=row["job_id"], is_confirmed=bool(row[1]))
 
     @staticmethod
     def _row_to_record(row: sqlite3.Row) -> ManualBackupVersionRecord:

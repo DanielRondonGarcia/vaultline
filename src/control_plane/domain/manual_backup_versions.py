@@ -59,6 +59,26 @@ def _ensure_text(value, label):
 
 
 @dataclass(frozen=True)
+class ManualBackupSubmissionHead:
+    """Bounded newest-submission projection for the submission-status read.
+
+    Only the metadata the status projection needs is carried: the durable
+    job identifier that anchors the association to a matching
+    ``manual_backup.write`` job and whether the submission is confirmed.
+    Nothing else — no filename, note, fingerprint, uploader name or snapshot
+    material — is ever selected into or travels with this head.
+    """
+
+    job_id: str
+    is_confirmed: bool
+
+    def __post_init__(self):
+        object.__setattr__(self, "job_id", _ensure_text(self.job_id, "job_id"))
+        if not isinstance(self.is_confirmed, bool):
+            raise TypeError("is_confirmed must be a bool")
+
+
+@dataclass(frozen=True)
 class ManualBackupVersionRecord:
     """Metadata for one manual backup version submission or confirmed version.
 

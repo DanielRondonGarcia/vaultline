@@ -7,6 +7,16 @@ shared generic body reader:
   newest-first history authorized by the T7 view gate; a nonmember, an
   absent target or an absent service is the uniform ``404``. Disabled
   targets stay readable for their members.
+- ``GET /api/v1/manual-backup-targets/{id}/submission-status`` — the
+  metadata-only submission status projection for the target's newest
+  visible manual write attempt (own attempts for members, any attempt for
+  administrators, same T7 gate and uniform ``404`` as the history).
+  A successful response is ``200`` with exactly ``{"status": ...}`` and
+  ``no-store``: ``null`` when no attempt is visible, otherwise the static
+  ``pending``/``running``/``confirmed``/``failed``/``unconfirmed`` token
+  judged by the confirmed version record, never by job success. No job
+  identifier, filename, snapshot, credential or attempt detail ever leaves
+  this route (T4, S3).
 - ``GET /api/v1/manual-backup-targets/{id}/versions/{job_id}/download`` —
   session download of the confirmed version's exact bytes as
   ``application/octet-stream`` with the original filename and ``no-store``.
@@ -45,6 +55,7 @@ from typing import Optional
 
 from src.control_plane.application.services.manual_backup_download import (
     MANUAL_BACKUP_VERSION_DUMP_COMMAND,
+    MANUAL_SUBMISSION_STATUS_NONE,
     ManualBackupDownloadCapacity,
     ManualBackupDownloadError,
     ManualBackupDownloadInvalidResult,
@@ -150,6 +161,29 @@ class ManualBackupDownloadHTTPMixin:
         if history is None:
             return self._write_json(404, _VERSION_MISS, head_only=head_only, extra_headers=_NO_STORE)
         return self._write_json(200, {"items": history}, head_only=head_only, extra_headers=_NO_STORE)
+
+    # ---- session: submission status (T4, S3) -------------------------------------
+
+    def _handle_manual_backup_submission_status(self, target_id: str, head_only: bool):
+        session = self._require_auth(ROLE_VIEWER, head_only=head_only, api_mode=True)
+        if session is None:
+            return
+        service = self._manual_backup_download_service()
+        if service is None:
+            return self._write_json(404, _NOT_FOUND, head_only=head_only, extra_headers=_NO_STORE)
+        try:
+            status = service.submission_status(session["username"], session["role"], target_id)
+        except Exception:
+            logger.error(
+                "manual backup submission status request failed (%s)",
+                type(ManualBackupDownloadError).__name__,
+            )
+            return self._write_json(500, _MANUAL_UNAVAILABLE, head_only=head_only, extra_headers=_NO_STORE)
+        if status is None:
+            return self._write_json(404, _VERSION_MISS, head_only=head_only, extra_headers=_NO_STORE)
+        if status == MANUAL_SUBMISSION_STATUS_NONE:
+            return self._write_json(200, {"status": None}, head_only=head_only, extra_headers=_NO_STORE)
+        return self._write_json(200, {"status": status}, head_only=head_only, extra_headers=_NO_STORE)
 
     # ---- session: exact-bytes download ---------------------------------------------
 

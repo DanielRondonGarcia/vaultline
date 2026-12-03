@@ -19,7 +19,10 @@ from abc import ABC, abstractmethod
 from datetime import datetime
 from typing import List, Optional
 
-from src.control_plane.domain.manual_backup_versions import ManualBackupVersionRecord
+from src.control_plane.domain.manual_backup_versions import (
+    ManualBackupSubmissionHead,
+    ManualBackupVersionRecord,
+)
 
 
 class ManualBackupVersionError(Exception):
@@ -79,3 +82,18 @@ class ManualBackupVersionRepository(ABC):
     @abstractmethod
     def discard_pending(self, job_id: str) -> bool:
         """Remove a still-pending submission; never delete a confirmed version."""
+
+    @abstractmethod
+    def latest_submission(
+        self, target_id: str, uploader_username: Optional[str] = None
+    ) -> Optional[ManualBackupSubmissionHead]:
+        """Newest submission metadata for one target, any state, bounded.
+
+        Returns the projection of only the needed fields (the job identifier
+        and confirmed-ness) of the newest submission on the target — ordered
+        by submitted time with the job identifier as tie-breaker — optionally
+        scoped to one uploader's own attempts, or ``None`` when nothing is
+        visible. Implementations select only this metadata and read nothing
+        beyond it; other targets and other uploaders' attempts are never
+        observable through this read.
+        """

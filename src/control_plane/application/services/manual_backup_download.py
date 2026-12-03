@@ -1,11 +1,17 @@
 """Authorized manual backup downloads, history and retention (T5, S3/S4/S5/S6).
 
-This trusted application service owns three focused surfaces for manual
+This trusted application service owns four focused surfaces for manual
 backup targets and is independent of HTTP:
 
 - ``list_versions``: the confirmed-only, target-scoped, newest-first history
   authorized through the T7 view gate (``view_target``). Disabled targets
   stay readable for their members and administrators.
+- ``submission_status``: one bounded, projection-only metadata read for the
+  newest visible manual write attempt on a target (own attempts for members,
+  any attempt for administrators, same T7 gate), judged by the confirmed
+  version record and never by the job outcome, with the fixed static
+  vocabulary ``pending``/``running``/``confirmed``/``failed``/``unconfirmed``
+  (T4, S3).
 - ``download``: dispatches one durable, payload-free
   ``manual_backup.version_dump`` job and waits, bounded, for the exact bytes
   the assigned worker reports back over the signed worker routes. The bytes
@@ -60,7 +66,7 @@ from src.control_plane.auth import ROLE_ADMIN
 from src.control_plane.domain.models import JobRecord, JobStatus
 from src.control_plane.domain.manual_backup_versions import ManualBackupVersionRecord
 from src.restic_retention import build_restic_forget_command
-from src.manual_backup_limits import MAX_MANUAL_BACKUP_BYTES
+from src.manual_backup_limits import MANUAL_BACKUP_WRITE_COMMAND, MAX_MANUAL_BACKUP_BYTES
 
 try:  # typing-only import: the manual target service owns the read gate
     from src.control_plane.application.services.manual_backup_targets import (
@@ -88,6 +94,18 @@ MANUAL_DOWNLOAD_SLOTS = 2
 #: the shared manual export ceiling, expiring lazily after ten minutes.
 MANUAL_DOWNLOAD_LANE_CAPACITY = 2
 MANUAL_DOWNLOAD_LANE_TTL_SECONDS = 600.0
+
+#: Static submission-status vocabulary for the bounded projection endpoint
+#: (T4). Exactly these tokens (or ``null`` for no visible attempt) ever
+#: leave it; no job identifier, filename, snapshot or attempt detail does.
+MANUAL_SUBMISSION_STATUS_PENDING = "pending"
+MANUAL_SUBMISSION_STATUS_RUNNING = "running"
+MANUAL_SUBMISSION_STATUS_CONFIRMED = "confirmed"
+MANUAL_SUBMISSION_STATUS_FAILED = "failed"
+MANUAL_SUBMISSION_STATUS_UNCONFIRMED = "unconfirmed"
+#: Distinct from the uniform miss: an authorized target with no visible
+#: attempt answers the 200 ``{"status": null}`` projection, never a 404.
+MANUAL_SUBMISSION_STATUS_NONE = ""
 
 
 class ManualBackupDownloadError(Exception):
@@ -244,6 +262,55 @@ class ManualBackupDownloadService:
             "change_ticket": record.change_ticket,
             "note": record.note,
         }
+
+    # ---- newest submission status (T4, S3) -------------------------------------
+
+    def submission_status(self, username: str, role: str, target_id: str) -> Optional[str]:
+        """One static token for the newest visible manual write attempt.
+
+        The read is the same T7 view gate and uniform miss as the history:
+        only a target-readable state answers, so a nonmember, an absent
+        target or a malformed identity is the same ``None``. An authorized
+        target with no attempt in scope is instead the
+        :data:`MANUAL_SUBMISSION_STATUS_NONE` outcome — the HTTP boundary
+        serves it as ``200 {"status": null}``. The newest
+        submission metadata on the target wins — for administrators across
+        every uploader, for any other authorized member only their own
+        attempts, so other submissions are never exposed — through a
+        bounded, projection-only repository read carrying nothing beyond the
+        associated job identifier and confirmed-ness.
+
+        The outcome is judged by the confirmed version record, never by the
+        job outcome: a succeeded ``manual_backup.write`` job whose submission
+        was never confirmed stays ``unconfirmed``. A missing or incompatible
+        associated job fails safely to ``unconfirmed`` and never to
+        "confirmed"; a read failure of the projections themselves propagates
+        for the HTTP boundary's static 500 instead of guessing.
+        """
+        view = self._view(username, role, target_id)
+        if view is None:
+            return None
+        head = self.versions.latest_submission(
+            view.id, None if role == ROLE_ADMIN else username
+        )
+        if head is None:
+            return MANUAL_SUBMISSION_STATUS_NONE
+        if head.is_confirmed:
+            return MANUAL_SUBMISSION_STATUS_CONFIRMED
+        try:
+            job = self.jobs.get(head.job_id)
+        except Exception:
+            job = None
+        if job is None or job.command != MANUAL_BACKUP_WRITE_COMMAND:
+            return MANUAL_SUBMISSION_STATUS_UNCONFIRMED
+        status = JobStatus.normalize(job.status) if isinstance(job.status, str) else None
+        if status == JobStatus.PENDING:
+            return MANUAL_SUBMISSION_STATUS_PENDING
+        if status == JobStatus.IN_PROGRESS:
+            return MANUAL_SUBMISSION_STATUS_RUNNING
+        if status in (JobStatus.FAILED, JobStatus.CANCELED):
+            return MANUAL_SUBMISSION_STATUS_FAILED
+        return MANUAL_SUBMISSION_STATUS_UNCONFIRMED
 
     # ---- authorized download (S3/S4/S5) ---------------------------------------
 

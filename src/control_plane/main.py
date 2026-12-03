@@ -1022,15 +1022,22 @@ class ControlPlaneRequestHandler(ManualBackupTransferHTTPMixin, ManualBackupDown
                 return self._handle_manual_backup_targets_list(head_only=head_only)
             if len(parts) == 4 and parts[:3] == ["api", "v1", "manual-backup-targets"]:
                 return self._handle_manual_backup_target_detail(parts[3], head_only=head_only)
-            # Manual backup version history and download: confirmed-only,
-            # T7-scoped reads with exactly matched segment counts so they can
-            # never shadow other manual or legacy paths.
+            # Manual backup version history, submission status and download:
+            # confirmed-only / bounded metadata-only, T7-scoped reads with
+            # exactly matched segment counts so they can never shadow other
+            # manual or legacy paths.
             if (
                 len(parts) == 5
                 and parts[:3] == ["api", "v1", "manual-backup-targets"]
                 and parts[4] == "versions"
             ):
                 return self._handle_manual_backup_versions_list(parts[3], head_only=head_only)
+            if (
+                len(parts) == 5
+                and parts[:3] == ["api", "v1", "manual-backup-targets"]
+                and parts[4] == "submission-status"
+            ):
+                return self._handle_manual_backup_submission_status(parts[3], head_only=head_only)
             if (
                 len(parts) == 7
                 and parts[:3] == ["api", "v1", "manual-backup-targets"]

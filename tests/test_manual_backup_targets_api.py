@@ -24,8 +24,13 @@ from types import SimpleNamespace
 from src.control_plane.application.services.manual_backup_targets import (
     ManualBackupTargetService,
 )
+from src.control_plane.application.services.manual_backup_transfer_runtime import (
+    resolve_manual_backup_repository_identity,
+)
 from src.control_plane.auth import AuthService
-from src.control_plane.domain.models import BackupTargetRecord, SecretRecord
+from src.control_plane.domain.manual_backup_versions import ManualBackupVersionRecord
+from src.control_plane.domain.models import BackupTargetRecord, JobRecord, JobStatus, SecretRecord
+from src.manual_backup_limits import MANUAL_BACKUP_WRITE_COMMAND
 from src.control_plane.infrastructure.repositories.manual_backup_targets import (
     InMemoryManualBackupTargetRepository,
     SQLiteManualBackupTargetRepository,
@@ -145,6 +150,7 @@ class ManualBackupTargetsRouteTestCase(unittest.TestCase):
         # The build_application-assembled target service keeps the real injected
         # resolvers so the real wiring can be exercised explicitly.
         self.built_target_service = self.application.manual_backup_target_service
+        self.built_download_service = self.application.manual_backup_download_service
         self.service = ManualBackupTargetService(
             manual_targets=InMemoryManualBackupTargetRepository(),
             workers=service.worker_repository,
@@ -814,6 +820,110 @@ class ManualBackupTargetsRouteTestCase(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual([item["name"] for item in payload["items"]], ["manual-edge"])
         self.assertNotIn("legacy-one", json.dumps(payload))
+
+
+    # --- submission status metadata (T4, S3) ------------------------------------
+
+    def seed_submission_target(self, *, allowed_usernames=("operator1",)):
+        """Create the target on the download service's own target service so
+        the built read/auth gate resolves it."""
+        built = self.application.manual_backup_download_service
+        return built.targets.create_target(
+            "admin1",
+            "admin",
+            name="edge-router",
+            worker_id="worker-a",
+            storage_profile_id=self.profile_id,
+            allowed_usernames=list(allowed_usernames),
+        )
+
+    def seed_submission_state(self, target, *, job_id="t4-status-job", uploader="operator1"):
+        """Synthetic pending submission metadata plus its manual write job."""
+        built = self.application.manual_backup_download_service
+        fingerprint = resolve_manual_backup_repository_identity(built.targets, target)
+        built.versions.register(
+            ManualBackupVersionRecord(
+                job_id=job_id,
+                target_id=target.id,
+                uploader_username=uploader,
+                filename="edge-router.cfg",
+                repository_fingerprint=fingerprint,
+            )
+        )
+        job = JobRecord(
+            worker_id="worker-a",
+            command=MANUAL_BACKUP_WRITE_COMMAND,
+            payload={},
+            requested_by="manual_backups",
+            target_id=None,
+            trigger="manual_backups",
+            id=job_id,
+            status=JobStatus.PENDING,
+        )
+        self.application.control_plane_service.job_repository.save(job)
+        return job
+
+    def test_submission_status_gate_scopes_roles_members_and_is_private(self):
+        target = self.seed_submission_target()
+        self.seed_submission_state(target)
+        expected = (
+            ("operator1", 200, {"status": "pending"}),
+            ("admin1", 200, {"status": "pending"}),
+            ("viewer1", 404, {"error": "manual backup version not found"}),
+        )
+        for actor, expected_status, expected_body in expected:
+            status, payload, headers = self.request(
+                "GET", f"/api/v1/manual-backup-targets/{target.id}/submission-status", actor=actor
+            )
+            self.assertEqual((status, payload), (expected_status, expected_body), (actor, payload))
+            self.assertEqual(headers.get("Cache-Control"), "no-store")
+            blob = json.dumps(payload)
+            for fragment in ("t4-status-job", "edge-router.cfg", "operator1"):
+                self.assertNotIn(fragment, blob)
+        status, payload, _ = self.request(
+            "GET", f"/api/v1/manual-backup-targets/{target.id}/submission-status", actor=None
+        )
+        self.assertEqual((status, payload), (401, {"error": "authentication required"}), payload)
+        status, payload, _ = self.request(
+            "GET", f"/api/v1/manual-backup-targets/{target.id}/submission-status", actor="pending1"
+        )
+        self.assertEqual(
+            (status, payload),
+            (403, {"error": "password change required", "code": "password_change_required"}),
+            payload,
+        )
+
+    def test_submission_status_disabled_target_stays_readable_for_member(self):
+        target = self.seed_submission_target()
+        self.seed_submission_state(target)
+        built = self.application.manual_backup_download_service
+        built.targets.update_target("admin1", "admin", target.id, enabled=False)
+        status, payload, headers = self.request(
+            "GET", f"/api/v1/manual-backup-targets/{target.id}/submission-status", actor="operator1"
+        )
+        self.assertEqual((status, payload), (200, {"status": "pending"}), payload)
+        self.assertEqual(headers.get("Cache-Control"), "no-store")
+
+    def test_submission_status_uniform_404_absent_target_and_absent_service(self):
+        target = self.seed_submission_target()
+        self.seed_submission_state(target)
+        status, payload, headers = self.request(
+            "GET", "/api/v1/manual-backup-targets/missing-target/submission-status", actor="operator1"
+        )
+        self.assertEqual(
+            (status, payload),
+            (404, {"error": "manual backup version not found"}),
+            payload,
+        )
+        self.assertEqual(headers.get("Cache-Control"), "no-store")
+        self.application.manual_backup_download_service = None
+        try:
+            status, payload, _ = self.request(
+                "GET", f"/api/v1/manual-backup-targets/{target.id}/submission-status", actor="operator1"
+            )
+            self.assertEqual((status, payload), (404, {"error": "not found"}), payload)
+        finally:
+            self.application.manual_backup_download_service = self.built_download_service
 
 
 class ManualBackupTargetsMissingServiceTestCase(unittest.TestCase):

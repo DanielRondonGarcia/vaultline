@@ -1822,6 +1822,8 @@ class ManualBackupDownloadResticRoundtripTests(ManualBackupDownloadFixture):
         ready = threading.Event()
         self.engine_errors = []
         self.engine_ready = ready
+        status_published = self.engine_status_published = threading.Condition()
+        reported_ids = self.engine_reported_ids = set()
 
         def engine():
             # Readiness via a signed, NON-claiming heartbeat: a claiming
@@ -1858,6 +1860,9 @@ class ManualBackupDownloadResticRoundtripTests(ManualBackupDownloadFixture):
                             execution.log_lines,
                             lease_token=job.get("lease_token"),
                         )
+                        with status_published:
+                            reported_ids.add(job["id"])
+                            status_published.notify_all()
                     except Exception:
                         # A single job attempt failure is recorded; the loop
                         # keeps serving later jobs so the flake always names
@@ -1921,8 +1926,16 @@ class ManualBackupDownloadResticRoundtripTests(ManualBackupDownloadFixture):
         raw, headers = self.download_assert(200, self.real_target, "job-b")
         self.assertEqual(raw, VERSION_B_BYTES)
         dump_jobs = self.jobs_for_command(MANUAL_BACKUP_VERSION_DUMP_COMMAND)
-        self.assertTrue(dump_jobs)
-        for job in dump_jobs:
+        self.assertEqual(len(dump_jobs), 2)
+        expected_ids = {job.id for job in dump_jobs}
+        # Download bytes can arrive before the separate worker status update.
+        with self.engine_status_published:
+            reported = self.engine_status_published.wait_for(
+                lambda: expected_ids <= self.engine_reported_ids, timeout=self.WAIT_SECONDS,
+            )
+        if not reported:
+            self.fail("dump statuses were not published:\n" + self.dump_download_diagnostic())
+        for job in self.jobs_for_command(MANUAL_BACKUP_VERSION_DUMP_COMMAND):
             self.assertEqual(job.result_summary.get("state"), "succeeded")
             blob = json.dumps(job.result_summary or {}) + "".join(job.log_lines or [])
             self.assertNotIn("b64_content", blob)

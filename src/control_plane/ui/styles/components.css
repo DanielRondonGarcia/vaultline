@@ -1413,33 +1413,46 @@ a.btn {
 }
 a.btn:hover { background: var(--accent); color: var(--accent-foreground); }
 a.btn:focus-visible { outline: 0; box-shadow: 0 0 0 2px var(--background), 0 0 0 4px var(--ring); }
-/* Reflow angosto de las filas de versiones (390px): apiladas con etiquetas
-   visibles, acciones en pantalla y sin desplazamiento horizontal; el
-   escritorio no cambia. */
+/* Historial centrado en snapshots (S4): un enlace por versión confirmada
+   con nota, fecha, autor, ticket opcional y archivo; sin acciones de
+   contenido en la lista. */
+.manual-snapshot-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+.manual-snapshot-entry { margin: 0; }
+.manual-snapshot-entry > a.manual-version-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--card);
+  color: var(--foreground);
+  text-decoration: none;
+}
+.manual-snapshot-entry > a.manual-version-row:hover { background: var(--accent); color: var(--accent-foreground); }
+.manual-snapshot-entry > a.manual-version-row:focus-visible {
+  outline: 0;
+  box-shadow: 0 0 0 2px var(--background), 0 0 0 4px var(--ring);
+}
+.manual-snapshot-entry-info { display: grid; gap: 2px; min-width: 0; text-align: left; }
+.manual-snapshot-note { margin: 0; font-size: 14px; font-weight: 600; overflow-wrap: anywhere; }
+.manual-snapshot-meta, .manual-snapshot-filename {
+  margin: 0;
+  color: var(--muted-foreground);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.manual-version-open { flex: 0 0 auto; color: var(--muted-foreground); font-size: 13px; }
+/* Reflow angosto de los snapshots (390px): apilados y tocables en pantalla;
+   el escritorio no cambia. */
 @media (max-width: 640px) {
-  .manual-versions-table thead { display: none; }
-  .manual-versions-table,
-  .manual-versions-table tbody,
-  .manual-versions-table tr { display: block; }
-  .manual-versions-table td { display: block; padding: 0; border: 0; }
-  .manual-versions-table tr.manual-version-row {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    padding: 12px 0;
-    border-top: 1px solid var(--border);
-  }
-  .manual-versions-table tr.manual-version-row:first-child { border-top: 0; }
-  .manual-versions-table td[data-label]::before {
-    content: attr(data-label);
-    display: block;
-    margin-bottom: 2px;
-    color: var(--muted-foreground);
-    font-size: 11px;
-  }
-  .manual-history .table-wrap { overflow-x: visible; }
-  .manual-version-actions { flex-direction: row; flex-wrap: wrap; }
-  .manual-version-actions .btn { min-height: 40px; flex: 1 1 auto; }
+  .manual-history { margin: 0; }
+  .manual-snapshot-entry > a.manual-version-row { align-items: flex-start; flex-wrap: wrap; gap: 8px; }
+  .manual-version-open { display: inline-flex; align-items: center; min-height: 40px; }
+  .manual-snapshot-actions, .manual-version-actions { flex-direction: row; flex-wrap: wrap; }
+  .manual-snapshot-actions .btn { min-height: 44px; flex: 1 1 45%; }
 }
 .manual-section-head { display: flex; flex-direction: column; gap: 2px; margin: 4px 0 10px; min-width: 0; }
 .manual-section-head h3 { margin: 0; font-size: 15px; }
@@ -1482,20 +1495,46 @@ a.btn:focus-visible { outline: 0; box-shadow: 0 0 0 2px var(--background), 0 0 0
   .manual-delete-target-modal .modal-footer { gap: 8px; }
   .manual-delete-target-modal .modal-footer .btn { flex: 1 1 120px; }
 }
-/* Vista previa: dialog accesible nativo, contenido solo por textContent. */
-dialog.manual-preview-dialog {
-  width: min(560px, calc(100vw - 32px));
-  max-height: min(80vh, 640px);
+/* Detalle acotado de un snapshot (S4): notas, metadatos y vista previa
+   inline con loader indeterminado; el contenido solo via textContent. */
+.manual-snapshot-note-panel, .manual-snapshot-preview {
+  margin: 14px 0 0;
+  padding: 0 16px 16px;
   border: 1px solid var(--border);
   border-radius: calc(var(--radius) + 4px);
   background: var(--card);
-  color: var(--foreground);
-  padding: 20px;
-  box-shadow: var(--shadow-md);
+  box-shadow: var(--shadow-sm);
 }
-dialog.manual-preview-dialog::backdrop { background: rgb(0 0 0 / 0.6); }
-.manual-preview-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
-#manualPreviewTitle { margin: 0; font-size: 15px; overflow-wrap: anywhere; min-width: 0; }
+.manual-snapshot-list .empty-state {
+  list-style: none;
+  margin: 0;
+  padding: 14px;
+  border: 1px dashed var(--border);
+  border-radius: var(--radius);
+  color: var(--muted-foreground);
+  font-size: 13px;
+}
+.manual-snapshot-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.manual-snapshot-note-panel { margin-top: 14px; }
+.manual-snapshot-note-panel h3, .manual-snapshot-preview h3 { margin: 0 0 8px; font-size: 15px; }
+#manualSnapshotNote { margin: 0; overflow-wrap: anywhere; }
+.manual-snapshot-meta {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 10px;
+  margin: 12px 0 0;
+}
+.manual-snapshot-meta dt { color: var(--muted-foreground); font-size: 12px; }
+.manual-snapshot-meta dd { margin: 2px 0 0; overflow-wrap: anywhere; font-size: 13px; }
+.manual-progress { display: flex; align-items: center; gap: 10px; min-height: 22px; }
+.manual-progress[hidden] { display: none; }
+.manual-progress strong { font-size: 14px; }
+#manualSnapshotPreviewBody[hidden] { display: none; }
+/* El movimiento indeterminado respeta prefers-reduced-motion. */
+@media (prefers-reduced-motion: reduce) {
+  .snap-spinner,
+  .snap-spinner-sm { animation: none; }
+}
 .manual-preview-pre {
   margin: 0 0 14px;
   padding: 12px;
@@ -1516,6 +1555,5 @@ dialog.manual-preview-dialog::backdrop { background: rgb(0 0 0 / 0.6); }
   .manual-detail-head .btn.primary { width: 100%; min-height: 44px; }
   .manual-config-meta-row { flex-direction: column; align-items: flex-start; gap: 2px; padding-top: 6px; }
   .manual-config-value { text-align: left; }
-  dialog.manual-preview-dialog { width: calc(100vw - 24px); padding: 14px; }
   .manual-preview-pre { max-height: 40vh; }
 }

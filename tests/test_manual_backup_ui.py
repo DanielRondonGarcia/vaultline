@@ -18,13 +18,22 @@ running server and asserts the manual backups contract:
   payloads with exactly the documented fields, and the retention-run button
   calls the admin-only dispatch route;
 - the detail route (T3 workspace) keeps one semantic breadcrumb, one heading
-  with the target name and state, the upload form behind a single primary
-  ``Nueva version`` trigger, history (``Ver contenido`` + ``Descargar`` per
-  confirmed version) before the admin-only collapsed configuration, the
-  external ``manualTargetSubmissionStatus`` region outside the upload form,
-  and preview that only ever renders the per-version authorized download
-  route as inert ``textContent`` inside a dialog (bounded 512 KiB stream,
-  strict UTF-8, binary/large/error rejections, clear/abort on close);
+  with the target name and state, the upload form (with the required
+  "¿Qué cambió?" note) behind a single primary ``Nueva version`` trigger, a
+  snapshot-centric history (one entry link per confirmed snapshot, no
+  preview/download controls in the list) before the admin-only collapsed
+  configuration, the external ``manualTargetSubmissionStatus`` region
+  outside the upload form; ``Ver contenido`` and ``Descargar`` live only in
+  the scoped snapshot route ``#/manualbackups/:targetId/versions/:versionId``
+  with a visible labelled indeterminate loader, and the preview always
+  renders the per-version authorized download route as inert
+  ``textContent`` (bounded 512 KiB stream, strict UTF-8, binary/large/error
+  rejections, cleared on terminal state or navigation);
+- the upload sends one POST only, with the nonblank trimmed note required
+  client-side and by the posting helper, and shows the immediate indeterminate
+  "Enviando archivo..." state before the POST while the single
+  ``manualTargetSubmissionStatus`` region carries the real queue/writing/
+  confirmation/failure states without raw job ids;
 - no configuration content, snapshot identities or job log lines are ever
   rendered by the manual backups block.
 """
@@ -373,6 +382,21 @@ class ManualBackupUIFixture(unittest.TestCase):
         stored = self.versions.get_submission(job_id)
         self.assertIsNotNone(stored)
         self.versions.confirm(job_id, snapshot_id, moment)
+
+    def seed_confirmed_version(self):
+        record = ManualBackupVersionRecord(
+            job_id="ui-preview-job-1",
+            target_id=self.target.id,
+            uploader_username="operator1",
+            filename="detail.cfg",
+            repository_fingerprint=resolve_manual_backup_repository_identity(
+                self.targets_service, self.target
+            ),
+            submitted_at=datetime.now(timezone.utc) - timedelta(seconds=10),
+            change_ticket="CHG-71",
+        )
+        self.versions.register(record)
+        self.versions.confirm(record.job_id, SNAPSHOT_A, datetime.now(timezone.utc))
 
     def seed_disabled_version(self):
         record = ManualBackupVersionRecord(
@@ -776,7 +800,7 @@ console.log(JSON.stringify(result));
         self.assertNotIn('id="manualUploadForm"', list_markup)
         self.assertNotIn("manualTargetDetailHistory", list_markup)
         # Detail route: only that one target, header + admin meta + upload +
-        # management + history table, never the list or the create accordion.
+        # management + snapshot history, never the list or the create accordion.
         detail_markup = result["detailMarkup"]
         self.assertIn("edge-router", detail_markup)
         self.assertIn('class="manual-detail-crumb" href="#/manualbackups"', detail_markup)
@@ -798,13 +822,15 @@ console.log(JSON.stringify(result));
         upload_panel = detail_markup[detail_markup.find('id="manualUploadDetails"'):detail_markup.find('id="manualTargetDetailHistory"')]
         self.assertNotIn("<summary", upload_panel)
         self.assertIn('id="manualUploadForm"', detail_markup)
-        # Workspace order: history first, the admin-only configuration collapsed
-        # and last (no UUID metadata table above the history), then the dialog.
+        # Workspace order: snapshot history first, the admin-only
+        # configuration collapsed and last (no UUID metadata table above the
+        # history, and no preview surface outside the snapshot route).
         history_index = detail_markup.find('id="manualTargetDetailHistory"')
         config_index = detail_markup.find('id="manualTargetConfigSection"')
-        dialog_index = detail_markup.find('id="manualPreviewDialog"')
-        self.assertTrue(0 <= history_index < config_index < dialog_index)
+        self.assertTrue(0 <= history_index < config_index)
         self.assertNotIn("manual-target-meta-table", detail_markup)
+        self.assertNotIn('id="manualPreviewDialog"', detail_markup)
+        self.assertNotIn('id="manualSnapshotPreview"', detail_markup)
         self.assertIn('<details class="form-section manual-config-details" id="manualTargetConfigSection">', detail_markup)
         self.assertNotIn('id="manualTargetConfigSection" open', detail_markup)
         self.assertIn("Almacenamiento", detail_markup)
@@ -813,7 +839,7 @@ console.log(JSON.stringify(result));
         self.assertIn('id="manualUploadForm"', detail_markup)
         self.assertIn("manualTargetDetailHistory", detail_markup)
         self.assertIn("Cargando historial...", detail_markup)
-        self.assertIn('id="manualPreviewDialog"', detail_markup)
+        self.assertNotIn('id="manualSnapshotShowButton"', detail_markup)
         self.assertIn("Sin versiones confirmadas todavia", result["detailHistory"])
         self.assertNotIn("Crear target manual", detail_markup)
         self.assertNotIn("manualTargetCreateForm", detail_markup)
@@ -867,7 +893,12 @@ console.log(JSON.stringify(result));
         self.assertNotIn("No se pudo cargar", miss_markup)
         self.assertNotIn("404", miss_markup)
 
-    def test_detail_route_shows_history_rows_with_download_hrefs(self):
+    def test_detail_route_shows_history_snapshot_links_without_row_actions(self):
+        """S4: the history carries one entry link per confirmed snapshot.
+
+        Preview and download controls live only inside the snapshot route;
+        the list itself never renders them.
+        """
         record = ManualBackupVersionRecord(
             job_id="ui-detail-job-1",
             target_id=self.target.id,
@@ -906,20 +937,27 @@ console.log(JSON.stringify(result));
         markup = result["markup"]
         self.assertIn("manualTargetDetailHistory", markup)
         markup = result["historyMarkup"]
-        self.assertIn("Historial de versiones", markup)
-        self.assertIn("manual-version-row", markup)
+        self.assertIn("Historial de snapshots", markup)
+        self.assertIn('class="manual-version-row"', markup)
         self.assertIn("detail.cfg", markup)
         self.assertIn("CHG-77", markup)
         self.assertIn("detalle", markup)
+        # The entry navigates to the scoped snapshot route, never to the
+        # download route or an in-row preview action.
         self.assertIn(
-            f'href="/api/v1/manual-backup-targets/{self.target.id}/versions/ui-detail-job-1/download"',
+            f'href="#/manualbackups/{self.target.id}/versions/ui-detail-job-1"',
             markup,
         )
+        self.assertNotIn("/download", markup)
+        self.assertNotIn("Ver contenido", markup)
+        self.assertNotIn("Descargar", markup)
+        self.assertNotIn("button", markup)
         self.assertNotIn("Sin versiones confirmadas", markup)
         self.assertNotIn("detail.cfg2", markup)
 
-    def test_detail_deep_link_downloads_rows_when_rendered_fresh(self):
-        """Refresh on a deep link: only that target, newest-first download rows."""
+    def test_detail_deep_links_list_rows_and_resolve_only_that_snapshot(self):
+        """Fresh deep link: newest-first snapshot links, then a scoped version
+        route that renders only that snapshot with no premature byte fetch."""
         now = datetime.now(timezone.utc)
         for seconds_ago, job_id, filename, ticket in (
             (40, "ui-deeplink-job-1", "deep-a.cfg", "CHG-701"),
@@ -935,6 +973,7 @@ console.log(JSON.stringify(result));
                 ),
                 submitted_at=now - timedelta(seconds=seconds_ago),
                 change_ticket=ticket,
+                note=("cambio " + job_id) if job_id.endswith("2") else None,
             )
             self.versions.register(record)
             self.versions.confirm(record.job_id, SNAPSHOT_A, now)
@@ -952,43 +991,104 @@ console.log(JSON.stringify(result));
             {"id": self.target.id, "name": "edge-router", "enabled": True},
             {"id": self.disabled_target.id, "name": "legacy-router", "enabled": False},
         ])
+        body_script = (
+            "state.currentRole = 'operator';",
+            "state.manualTargets = JSON.parse(" + json.dumps(targets_json) + ");",
+            "const historyRouter = path => {};"
+            "apiRouter = path => (" + json.dumps(history) + ");",
+            "const versionFetchCalls = [];"
+            "globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => ({ status: null }) });",
+            "window.location.hash = '#/manualbackups/' + " + json.dumps(self.target.id) + ";",
+            "await renderManualBackups(contentElement);",
+            "const historyMarkup = elementsRegistry['manualTargetDetailHistory'].innerHTML;",
+            "const listEntries = historyMarkup.split('<li class=\"manual-snapshot-entry\"').slice(1);",
+            "// Deep link to the newest confirmed snapshot: only that snapshot.",
+            "window.location.hash = '#/manualbackups/' + " + json.dumps(self.target.id) + " + '/versions/ui-deeplink-job-2';",
+            "await renderManualBackups(contentElement);",
+            "const snapshotMarkup = contentElement.innerHTML;",
+            "return { historyMarkup, listEntries, snapshotMarkup, alerts };",
+        )
+        script = self.ui_script(page, "\n".join(body_script)).replace(
+            "const alert = () => {};", self.ALERT_COLLECTOR, 1
+        )
+        result = run_node_json(script)
+        self.assertEqual(result["alerts"], [])
+        # Target history lists exactly two entries, newest first, each with a
+        # scoped version link and no download/preview controls.
+        history_markup = result["historyMarkup"]
+        self.assertEqual(len(result["listEntries"]), 2)
+        self.assertIn("deep-b.cfg", result["listEntries"][0])
+        self.assertIn("cambio ui-deeplink-job-2", result["listEntries"][0])
+        self.assertIn("CHG-702", result["listEntries"][0])
+        self.assertIn("deep-a.cfg", result["listEntries"][1])
+        # A legacy note-less entry keeps its readable fallback label.
+        self.assertIn("Sin nota registrada", result["listEntries"][1])
+        self.assertNotIn("/download", history_markup)
+        self.assertNotIn("button", history_markup)
+        snapshot_markup = result["snapshotMarkup"]
+        # The snapshot route resolves only the selected version from the
+        # scoped confirmed list: one heading, no sibling names, no list, no
+        # upload form and no byte fetch without an explicit click.
+        self.assertIn("deep-b.cfg", snapshot_markup)
+        self.assertNotIn("deep-a.cfg", snapshot_markup)
+        self.assertNotIn('class="manual-snapshot-list"', snapshot_markup)
+        self.assertNotIn('id="manualUploadForm"', snapshot_markup)
+        self.assertIn("cambio ui-deeplink-job-2", snapshot_markup)
+        self.assertIn("CHG-702", snapshot_markup)
+        self.assertIn("Ver contenido", snapshot_markup)
+        self.assertIn(
+            f'href="/api/v1/manual-backup-targets/{self.target.id}/versions/ui-deeplink-job-2/download"',
+            snapshot_markup,
+        )
+        # The back crumb of the snapshot route points at the target history.
+        self.assertIn(
+            f'href="#/manualbackups/{self.target.id}"', snapshot_markup
+        )
+        self.assertIn("Historial de snapshots", snapshot_markup)
+
+    def test_snapshot_deep_link_with_missing_version_misses_without_fetching_bytes(self):
+        """A version id outside the scoped confirmed list resolves to the
+        uniform scoped miss: no byte fetch, no leakage, crumb back to the
+        target history."""
+        self.seed_confirmed_version()
+        history = self.history_for(self.target.id, actor="operator1")
+        self.assertEqual(len(history["items"]), 1)
+        self.require_node()
+        page = self.ui_page("operator1")
         script = self.ui_script(
             page,
             "\n".join(
                 (
                     "state.currentRole = 'operator';",
-                    "state.manualTargets = JSON.parse(" + json.dumps(targets_json) + ");",
+                    "state.manualTargets = [{ id: " + json.dumps(self.target.id) + ", name: 'edge-router', enabled: true }];",
                     "apiRouter = () => (" + json.dumps(history) + ");",
-                    "window.location.hash = '#/manualbackups/' + " + json.dumps(self.target.id) + ";",
+                    "const byteFetchCalls = [];",
+                    "globalThis.fetch = async path => { byteFetchCalls.push(path); throw new Error('byte fetch'); };",
+                    "window.location.hash = '#/manualbackups/' + " + json.dumps(self.target.id) + " + '/versions/absent-version';",
                     "await renderManualBackups(contentElement);",
-                    "const rows = elementsRegistry['manualTargetDetailHistory'].innerHTML",
-                    "  .split('<tr class=\"manual-version-row\"').slice(1);",
-                    "return { markup: contentElement.innerHTML, rows, alerts };",
+                    "const missMarkup = contentElement.innerHTML;",
+                    "// A foreign target's version id also misses (scoped list only).",
+                    "window.location.hash = '#/manualbackups/other-target/versions/x-1';",
+                    "await renderManualBackups(contentElement);",
+                    "const foreignMarkup = contentElement.innerHTML;",
+                    "return { missMarkup, foreignMarkup, byteFetchCalls, alerts };",
                 )
             ),
         ).replace("const alert = () => {};", self.ALERT_COLLECTOR, 1)
         result = run_node_json(script)
         self.assertEqual(result["alerts"], [])
-        markup = result["markup"]
-        # Deep link renders ONLY the selected target even when the scoped
-        # list holds others: no sibling names, no create or manage panels.
-        self.assertIn("edge-router", markup)
-        self.assertNotIn("legacy-router", markup)
-        self.assertNotIn("manualTargetCreateForm", markup)
-        self.assertNotIn("manualTargetEditForm", markup)
-        self.assertIn('href="#/manualbackups"', markup)
-        # Two confirmed rows, newest first, each carrying its exact
-        # authorized download href.
-        self.assertEqual(len(result["rows"]), 2)
-        self.assertIn("deep-b.cfg", result["rows"][0])
-        self.assertIn("CHG-702", result["rows"][0])
-        self.assertIn("deep-a.cfg", result["rows"][1])
-        self.assertIn("CHG-701", result["rows"][1])
-        for job_id in ("ui-deeplink-job-2", "ui-deeplink-job-1"):
-            self.assertIn(
-                f'href="/api/v1/manual-backup-targets/{self.target.id}/versions/{job_id}/download"',
-                "\n".join(result["rows"]),
-            )
+        self.assertIn("snapshot ya no está disponible", result["missMarkup"])
+        self.assertIn("Historial de snapshots", result["missMarkup"])
+        self.assertIn(
+            f'href="#/manualbackups/{self.target.id}"', result["missMarkup"]
+        )
+        # No byte fetch and no version data leaks through the miss.
+        self.assertEqual(result["byteFetchCalls"], [])
+        self.assertNotIn("ui-preview-job-1", result["missMarkup"])
+        self.assertNotIn("/download", result["missMarkup"])
+        # A target outside the scoped list shares the uniform member miss.
+        self.assertIn("Sin targets manuales asignados", result["foreignMarkup"])
+        self.assertEqual(result["byteFetchCalls"], [])
 
     def test_back_from_detail_returns_to_the_list_first_default(self):
         """Back navigation: the list view is restored and detail blocks vanish."""
@@ -1045,19 +1145,20 @@ class ManualBackupUIDetailWorkspaceTests(ManualBackupUIFixture):
     PREVIEW_BODY_BYTES = 512 * 1024
 
     PREVIEW_ENV_JS = r'''
-const dialogHandlers = {};
-let dialogShown = 0;
-const downloadAttrs = {};
-elementsRegistry['manualPreviewDialog'] = fakeElement({
-  showModal: () => { dialogShown += 1; },
-  addEventListener: (type, handler) => { dialogHandlers[type] = handler; },
+const previewDownloadAttrs = {};
+const showButtonAttrs = {};
+elementsRegistry['manualSnapshotPreviewProgress'] = fakeElement({ hidden: true });
+elementsRegistry['manualSnapshotPreviewHint'] = fakeElement({ hidden: false });
+elementsRegistry['manualSnapshotPreviewBody'] = fakeElement({ hidden: true, textContent: "" });
+elementsRegistry['manualSnapshotPreviewError'] = fakeElement({ textContent: "", style: { display: "none" } });
+elementsRegistry['manualSnapshotShowButton'] = fakeElement({
+  disabled: false,
+  textContent: "Ver contenido",
+  setAttribute: (name, value) => { showButtonAttrs[name] = value; },
 });
-elementsRegistry['manualPreviewTitle'] = fakeElement({ textContent: "Vista previa" });
-elementsRegistry['manualPreviewBody'] = fakeElement({ textContent: "" });
-elementsRegistry['manualPreviewError'] = fakeElement({ textContent: "", style: { display: "none" } });
-elementsRegistry['manualPreviewDownload'] = fakeElement({
-  href: "#", style: { display: "none" },
-  setAttribute: (name, value) => { downloadAttrs[name] = value; },
+elementsRegistry['manualSnapshotDownload'] = fakeElement({
+  href: "#",
+  setAttribute: (name, value) => { previewDownloadAttrs[name] = value; },
 });
 '''
 
@@ -1076,14 +1177,15 @@ elementsRegistry['manualPreviewDownload'] = fakeElement({
                 + ");",
                 tail or "void result;",
                 "return {",
-                "  fetchCalls, dialogShown, downloadAttrs, windowHref: window.location.href,",
-                "  title: elementsRegistry['manualPreviewTitle'].textContent,",
-                "  text: elementsRegistry['manualPreviewBody'].textContent,",
-                "  previewInnerHTML: elementsRegistry['manualPreviewBody'].innerHTML,",
-                "  errorText: elementsRegistry['manualPreviewError'].textContent,",
-                "  errorDisplay: elementsRegistry['manualPreviewError'].style.display,",
-                "  downloadHref: elementsRegistry['manualPreviewDownload'].href,",
-                "  downloadDisplay: elementsRegistry['manualPreviewDownload'].style.display,",
+                "  fetchCalls, windowHref: window.location.href,",
+                "  text: elementsRegistry['manualSnapshotPreviewBody'].textContent,",
+                "  previewInnerHTML: elementsRegistry['manualSnapshotPreviewBody'].innerHTML,",
+                "  errorText: elementsRegistry['manualSnapshotPreviewError'].textContent,",
+                "  errorDisplay: elementsRegistry['manualSnapshotPreviewError'].style.display,",
+                "  progressHiddenAfter: elementsRegistry['manualSnapshotPreviewProgress'].hidden,",
+                "  buttonDisabledAfter: elementsRegistry['manualSnapshotShowButton'].disabled,",
+                "  buttonTextAfter: elementsRegistry['manualSnapshotShowButton'].textContent,",
+                "  buttonAttrsAfter: showButtonAttrs,",
                 "  streamState: globalThis.__stream || null,",
                 "};",
             )
@@ -1156,9 +1258,10 @@ elementsRegistry['manualPreviewDownload'] = fakeElement({
             'id="manualUploadDetails"',
             'id="manualTargetDetailHistory"',
             'id="manualTargetConfigSection"',
-            'id="manualPreviewDialog"',
         )]
         self.assertEqual(order, sorted(order))
+        self.assertNotIn('id="manualPreviewDialog"', markup)
+        self.assertNotIn('id="manualSnapshotPreview"', markup)
 
     def test_submission_status_region_stays_outside_the_upload_form(self):
         self.require_node()
@@ -1297,13 +1400,14 @@ elementsRegistry['manualPreviewDownload'] = fakeElement({
         self.assertEqual(result["expandedAfterClose"], "false")
         self.assertTrue(result["returnedFocus"])
 
-    def test_preview_fetches_only_on_explicit_row_click(self):
+    def test_preview_fetches_only_on_explicit_snapshot_click(self):
+        """No content byte ever leaves without the explicit Ver contenido
+        click inside the snapshot route; the loader shows from the click."""
         self.seed_confirmed_version()
         history = self.history_for(self.target.id, actor="operator1")
         version = history["items"][0]
         self.require_node()
         page = self.ui_page("operator1")
-        version_json = json.dumps(version)
         stub = self.stream_stub(
             "[new TextEncoder().encode(" + json.dumps("hostname edge-router") + ")]",
             handle_status=True,
@@ -1314,56 +1418,51 @@ elementsRegistry['manualPreviewDownload'] = fakeElement({
                 (
                     "state.currentRole = 'operator';",
                     "state.manualTargets = [{ id: " + json.dumps(self.target.id) + ", name: 'edge-router', enabled: true }];",
-                    "apiRouter = () => (" + json.dumps(history) + ");",
+                    "const historyRouter = path => {};"
+                    "apiRouter = path => (" + json.dumps(history) + ");",
                     self.PREVIEW_ENV_JS,
-                    "let rowClickHandler = null;",
-                    "const rowButton = fakeElement({",
-                    "  dataset: " + json.dumps({
-                        "manualPreview": version["job_id"],
-                        "manualFilename": version["filename"],
-                        "manualConfirmed": version.get("confirmed_at") or "",
-                    }) + ",",
-                    "  addEventListener: (type, handler) => { if (type === 'click') rowClickHandler = handler; },",
-                    "});",
-                    "elementsRegistry['manualTargetDetailHistory'] = fakeElement({",
-                    "  querySelectorAll: selector => (selector === 'button[data-manual-preview]' ? [rowButton] : []),",
+                    "let showClickHandler = null;",
+                    "elementsRegistry['manualSnapshotShowButton'] = fakeElement({",
+                    "  disabled: false,",
+                    "  addEventListener: (type, handler) => { if (type === 'click') showClickHandler = handler; },",
                     "});",
                     stub,
-                    "window.location.hash = '#/manualbackups/' + " + json.dumps(self.target.id) + ";",
+                    "window.location.hash = '#/manualbackups/' + " + json.dumps(self.target.id)
+                    + " + '/versions/' + " + json.dumps(version["job_id"]) + ";",
                     "await renderManualBackups(contentElement);",
-                    "const rowMarkup = elementsRegistry['manualTargetDetailHistory'].innerHTML;",
+                    "const snapshotMarkup = contentElement.innerHTML;",
                     "const callsBeforeClick = fetchCalls.length;",
-                    "void rowClickHandler();",
+                    "void showClickHandler();",
+                    "const loaderVisibleFromClick = elementsRegistry['manualSnapshotPreviewProgress'].hidden === false;",
+                    "const buttonDisabledDuringLoad = elementsRegistry['manualSnapshotShowButton'].disabled;",
                     "await new Promise(resolve => setTimeout(resolve, 10));",
-                    "return { rowMarkup, callsBeforeClick, fetchCalls, statusCalls, dialogShown,",
-                    "  text: elementsRegistry['manualPreviewBody'].textContent };",
+                    "return { snapshotMarkup, callsBeforeClick, fetchCalls, statusCalls, loaderVisibleFromClick, buttonDisabledDuringLoad,",
+                    "  text: elementsRegistry['manualSnapshotPreviewBody'].textContent,",
+                    "  progressHiddenAfter: elementsRegistry['manualSnapshotPreviewProgress'].hidden };",
                 )
             ),
         )
         result = run_node_json(script)
-        self.assertIn("Ver contenido", result["rowMarkup"])
+        snapshot_markup = result["snapshotMarkup"]
+        self.assertIn("Ver contenido", snapshot_markup)
         route = manual_download_route(self.target.id, version["job_id"])
-        self.assertIn('href="' + route + '"', result["rowMarkup"])
+        self.assertIn('href="' + route + '"', snapshot_markup)
+        self.assertIn("Descargar", snapshot_markup)
+        self.assertIn("Sin nota registrada", snapshot_markup)
+        # The snapshot route renders exactly one content action button and the
+        # history list is never part of the snapshot page.
+        self.assertEqual(snapshot_markup.count("<button"), 1)
+        self.assertEqual(snapshot_markup.count("Ver contenido"), 1)
+        self.assertNotIn('class="manual-snapshot-list"', snapshot_markup)
         self.assertEqual(result["callsBeforeClick"], 0)
         self.assertEqual([call["path"] for call in result["fetchCalls"]],
                          [manual_download_route(self.target.id, version["job_id"])])
-        self.assertEqual(result["dialogShown"], 1)
+        # Loader visible and labelled from the click, then cleared on
+        # terminal render.
+        self.assertTrue(result["loaderVisibleFromClick"])
+        self.assertTrue(result["buttonDisabledDuringLoad"])
+        self.assertTrue(result["progressHiddenAfter"])
         self.assertEqual(result["text"], "hostname edge-router")
-
-    def seed_confirmed_version(self):
-        record = ManualBackupVersionRecord(
-            job_id="ui-preview-job-1",
-            target_id=self.target.id,
-            uploader_username="operator1",
-            filename="detail.cfg",
-            repository_fingerprint=resolve_manual_backup_repository_identity(
-                self.targets_service, self.target
-            ),
-            submitted_at=datetime.now(timezone.utc) - timedelta(seconds=10),
-            change_ticket="CHG-71",
-        )
-        self.versions.register(record)
-        self.versions.confirm(record.job_id, SNAPSHOT_A, datetime.now(timezone.utc))
 
     def test_preview_uses_the_authorized_route_and_renders_text_via_textcontent(self):
         self.seed_confirmed_version()
@@ -1379,15 +1478,13 @@ elementsRegistry['manualPreviewDownload'] = fakeElement({
         route = manual_download_route(self.target.id, version["job_id"])
         self.assertEqual([call["path"] for call in result["fetchCalls"]], [route])
         self.assertTrue(result["fetchCalls"][0]["signalGiven"])
-        self.assertEqual(result["dialogShown"], 1)
-        self.assertIn("detail.cfg", result["title"])
         # Inert literal rendering: textContent only, never innerHTML.
         self.assertEqual(result["text"], inert)
         self.assertEqual(result["previewInnerHTML"], "")
         self.assertEqual(result["errorDisplay"], "none")
-        self.assertEqual(result["downloadHref"], route)
-        self.assertNotEqual(result["downloadDisplay"], "none")
-        self.assertEqual(result["downloadAttrs"], {"download": "detail.cfg"})
+        # Terminal render clears the loader and re-enables the trigger.
+        self.assertTrue(result["progressHiddenAfter"])
+        self.assertFalse(result["buttonDisabledAfter"])
 
     def test_preview_streams_utf8_across_chunk_boundaries(self):
         self.require_node()
@@ -1403,6 +1500,7 @@ elementsRegistry['manualPreviewDownload'] = fakeElement({
         self.assertEqual(result["text"], text)
         self.assertEqual(result["errorText"], "")
         self.assertEqual(result["errorDisplay"], "none")
+        self.assertTrue(result["progressHiddenAfter"])
 
     def test_preview_rejects_binary_and_control_character_files_with_safe_message(self):
         self.require_node()
@@ -1422,9 +1520,10 @@ elementsRegistry['manualPreviewDownload'] = fakeElement({
             self.assertNotEqual(result["errorDisplay"], "none")
             self.assertEqual(result["text"], "", label)
             self.assertEqual(result["previewInnerHTML"], "", label)
-            # Download stays available next to the rejection.
-            self.assertEqual(result["downloadHref"], route)
-            self.assertNotEqual(result["downloadDisplay"], "none")
+            # The safe alternative is the static per-version download link
+            # inside the snapshot; the loader is cleared on the terminal state.
+            self.assertTrue(result["progressHiddenAfter"])
+            self.assertFalse(result["buttonDisabledAfter"])
 
     def test_preview_cancels_the_stream_at_512_kib_with_safe_message(self):
         self.require_node()
@@ -1443,7 +1542,8 @@ elementsRegistry['manualPreviewDownload'] = fakeElement({
         self.assertIn("512 KiB", result["errorText"])
         self.assertEqual(result["errorText"], self.PREVIEW_TOO_LARGE)
         self.assertEqual(result["text"], "")
-        self.assertNotEqual(result["downloadDisplay"], "none")
+        self.assertTrue(result["progressHiddenAfter"])
+        self.assertFalse(result["buttonDisabledAfter"])
 
     def test_preview_http_and_auth_failures_show_safe_messages(self):
         self.require_node()
@@ -1462,7 +1562,8 @@ elementsRegistry['manualPreviewDownload'] = fakeElement({
         self.assertEqual(result["errorText"], self.PREVIEW_UNAVAILABLE)
         self.assertNotIn("403", result["errorText"])
         self.assertEqual(result["text"], "")
-        self.assertNotEqual(result["downloadDisplay"], "none")
+        self.assertTrue(result["progressHiddenAfter"])
+        self.assertFalse(result["buttonDisabledAfter"])
         auth_stub = (
             "const fetchCalls = [];"
             "globalThis.fetch = async (path, init) => {"
@@ -1475,15 +1576,15 @@ elementsRegistry['manualPreviewDownload'] = fakeElement({
         )
         self.assertEqual(result["windowHref"], "/login")
         self.assertEqual(result["errorText"], "")
-        self.assertEqual(result["downloadHref"], route)
 
-    def test_preview_close_clears_content_and_ignores_stale_responses(self):
+    def test_preview_survives_stale_responses_across_route_exits_and_reentries(self):
+        """Leaving the snapshot route (or re-rendering it) discards any late
+        preview response; a fresh render starts clean, nothing leaks."""
         self.seed_confirmed_version()
         history = self.history_for(self.target.id, actor="operator1")
         version = history["items"][0]
         self.require_node()
         page = self.ui_page("operator1")
-        version_json = json.dumps(version)
         stale_stub = (
             "const fetchCalls = []; const streamCapture = { cancelled: false, reads: 0 };"
             "let settleFirst = null;"
@@ -1505,46 +1606,43 @@ elementsRegistry['manualPreviewDownload'] = fakeElement({
                     "state.manualTargets = [{ id: " + json.dumps(self.target.id) + ", name: 'edge-router', enabled: true }];",
                     "apiRouter = () => (" + json.dumps(history) + ");",
                     self.PREVIEW_ENV_JS,
-                    "let rowClickHandler = null;",
-                    "const rowButton = fakeElement({",
-                    "  dataset: " + json.dumps({
-                        "manualPreview": version["job_id"],
-                        "manualFilename": version["filename"],
-                        "manualConfirmed": version.get("confirmed_at") or "",
-                    }) + ",",
-                    "  addEventListener: (type, handler) => { if (type === 'click') rowClickHandler = handler; },",
-                    "});",
-                    "elementsRegistry['manualTargetDetailHistory'] = fakeElement({",
-                    "  querySelectorAll: selector => (selector === 'button[data-manual-preview]' ? [rowButton] : []),",
+                    "let showClickHandler = null;",
+                    "elementsRegistry['manualSnapshotShowButton'] = fakeElement({",
+                    "  disabled: false,",
+                    "  addEventListener: (type, handler) => { if (type === 'click') showClickHandler = handler; },",
                     "});",
                     stale_stub,
+                    "const snapshotHash = '#/manualbackups/' + " + json.dumps(self.target.id) + " + '/versions/' + " + json.dumps(version["job_id"]) + ";",
+                    "window.location.hash = snapshotHash;",
+                    "await renderManualBackups(contentElement);",
+                    "void showClickHandler();",
+                    "await new Promise(resolve => setTimeout(resolve, 5));",
+                    "// Back to the target history: the route exit must abandon the",
+                    "// in-flight preview render entirely.",
                     "window.location.hash = '#/manualbackups/' + " + json.dumps(self.target.id) + ";",
                     "await renderManualBackups(contentElement);",
-                    "void rowClickHandler();",
-                    "await new Promise(resolve => setTimeout(resolve, 5));",
-                    "const shownBeforeClose = dialogShown;",
-                    "dialogHandlers.close();",
+                    "const historyMarkup = elementsRegistry['manualTargetDetailHistory'].innerHTML;",
                     "settleFirst({ done: false, value: new TextEncoder().encode('<b>stale</b>') });",
                     "await new Promise(resolve => setTimeout(resolve, 15));",
-                    "return { shownBeforeClose, fetchCalls, dialogShown,",
-                    "  title: elementsRegistry['manualPreviewTitle'].textContent,",
-                    "  text: elementsRegistry['manualPreviewBody'].textContent,",
-                    "  errorText: elementsRegistry['manualPreviewError'].textContent,",
-                    "  errorDisplay: elementsRegistry['manualPreviewError'].style.display,",
-                    "  downloadDisplay: elementsRegistry['manualPreviewDownload'].style.display };",
+                    "const textAfterExit = elementsRegistry['manualSnapshotPreviewBody'].textContent;",
+                    "// Reentering the snapshot renders a fresh, clean surface.",
+                    "window.location.hash = snapshotHash;",
+                    "await renderManualBackups(contentElement);",
+                    "const freshMarkup = contentElement.innerHTML;",
+                    "return { historyMarkup, textAfterExit, freshMarkup, fetchCalls, streamState: globalThis.__stream };",
                 )
             ),
         )
         result = run_node_json(script)
-        self.assertEqual(result["shownBeforeClose"], 1)
-        self.assertEqual(result["dialogShown"], 1, "close never reopens the dialog")
-        self.assertEqual(result["title"], "Vista previa")
-        self.assertEqual(result["text"], "", "stale responses never render after close")
-        self.assertEqual(result["errorText"], "")
-        self.assertEqual(result["errorDisplay"], "none")
-        self.assertEqual(result["downloadDisplay"], "none")
+        # The history stays intact; the stale late response never renders.
+        self.assertIn('class="manual-version-row"', result["historyMarkup"])
+        self.assertEqual(result["textAfterExit"], "")
+        fresh_markup = result["freshMarkup"]
+        self.assertIn("Ver contenido", fresh_markup)
+        self.assertNotIn("stale", fresh_markup)
+        self.assertNotIn("hostname", fresh_markup)
 
-    def test_preview_aborts_on_route_exit_from_the_detail(self):
+    def test_preview_aborts_on_route_exit_from_the_snapshot(self):
         self.seed_confirmed_version()
         history = self.history_for(self.target.id, actor="operator1")
         version = history["items"][0]
@@ -1573,22 +1671,15 @@ elementsRegistry['manualPreviewDownload'] = fakeElement({
                     "state.manualTargets = [{ id: " + json.dumps(self.target.id) + ", name: 'edge-router', enabled: true }];",
                     "apiRouter = () => (" + json.dumps(history) + ");",
                     self.PREVIEW_ENV_JS,
-                    "let rowClickHandler = null;",
-                    "const rowButton = fakeElement({",
-                    "  dataset: " + json.dumps({
-                        "manualPreview": version["job_id"],
-                        "manualFilename": version["filename"],
-                        "manualConfirmed": version.get("confirmed_at") or "",
-                    }) + ",",
-                    "  addEventListener: (type, handler) => { if (type === 'click') rowClickHandler = handler; },",
-                    "});",
-                    "elementsRegistry['manualTargetDetailHistory'] = fakeElement({",
-                    "  querySelectorAll: selector => (selector === 'button[data-manual-preview]' ? [rowButton] : []),",
+                    "let showClickHandler = null;",
+                    "elementsRegistry['manualSnapshotShowButton'] = fakeElement({",
+                    "  disabled: false,",
+                    "  addEventListener: (type, handler) => { if (type === 'click') showClickHandler = handler; },",
                     "});",
                     stale_stub,
-                    "window.location.hash = '#/manualbackups/' + " + json.dumps(self.target.id) + ";",
+                    "window.location.hash = '#/manualbackups/' + " + json.dumps(self.target.id) + " + '/versions/' + " + json.dumps(version["job_id"]) + ";",
                     "await renderManualBackups(contentElement);",
-                    "void rowClickHandler();",
+                    "void showClickHandler();",
                     "await new Promise(resolve => setTimeout(resolve, 5));",
                     "const routeCalls = fetchCalls.slice();",
                     "window.location.hash = '#/manualbackups';",
@@ -1597,8 +1688,8 @@ elementsRegistry['manualPreviewDownload'] = fakeElement({
                     "settleFirst({ done: false, value: new TextEncoder().encode('<b>stale</b>') });",
                     "await new Promise(resolve => setTimeout(resolve, 15));",
                     "return { routeCalls, listMarkup,",
-                    "  text: elementsRegistry['manualPreviewBody'].textContent,",
-                    "  errorText: elementsRegistry['manualPreviewError'].textContent };",
+                    "  text: elementsRegistry['manualSnapshotPreviewBody'].textContent,",
+                    "  errorText: elementsRegistry['manualSnapshotPreviewError'].textContent };",
                 )
             ),
         )
@@ -1621,7 +1712,7 @@ elementsRegistry['manualPreviewDownload'] = fakeElement({
         # renders through textContent.
         self.assertIn("fetch(manualDownloadHref(targetId, version.job_id)", block)
         self.assertIn("body.textContent = text", block)
-        self.assertNotIn('manualPreviewBody").innerHTML', block)
+        self.assertNotIn('manualSnapshotPreviewBody").innerHTML', block)
 
     # --- reproduced viewport defects (T5 follow-up, S1-S3) -------------------
 
@@ -1657,43 +1748,44 @@ return {
         self.assertEqual(result["broken"], "not-a-timestamp")
         self.assertEqual(result["empty"], "")
 
-    def test_history_rows_render_tainted_offset_z_timestamps_without_invalid_date(self):
+    def test_history_entries_render_tainted_offset_z_timestamps_without_invalid_date(self):
         self.require_node()
         page = self.ui_page("operator1")
         tainted = self.PRODUCTION_TAINTED_TIMESTAMP
         item = {
             "job_id": "job-ts-1", "filename": "detail.cfg", "uploader": "operator1",
             "submitted_at": tainted, "confirmed_at": tainted,
-            "change_ticket": "CHG-90", "note": "",
+            "change_ticket": "CHG-90", "note": "cambio del dia",
         }
         body = (
             "const item = " + json.dumps(item) + ";"
-            "const markup = manualVersionRowsMarkup('target-1', [item]);"
-            "return { markup: markup, formatted: manualVersionTimestamp(item.submitted_at || item.confirmed_at) };"
+            "const markup = manualHistoryMarkup('target-1', [item]);"
+            "return { markup: markup, formatted: manualVersionTimestamp(item.confirmed_at || item.submitted_at) };"
         )
         result = run_node_json(self.ui_script(page, body))
         markup = result["markup"]
         self.assertNotIn("Invalid Date", markup)
-        # The visible Fecha cell renders the repaired date; the raw value only
-        # travels in the preview dataset attribute (never displayed).
+        # The visible Fecha meta renders the repaired date exactly once; the
+        # raw timestamp never leaks into the rendered entry.
         self.assertEqual(markup.count(result["formatted"]), 1)
-        self.assertIn('data-label="Fecha">' + result["formatted"] + "</td>", markup)
+        self.assertIn("cambio del dia", markup)
         self.assertIn("CHG-90", markup)
-        # Narrow-row labels travel with each cell; actions keep their labels.
-        for label in ("Archivo", "Subido por", "Fecha", "Ticket", "Nota"):
-            self.assertIn(f'data-label="{label}"', markup)
-        self.assertIn(">Ver contenido</button>", markup)
-        self.assertIn(">Descargar</a>", markup)
-        self.assertIn('<div class="manual-version-actions">', markup)
+        self.assertIn("operator1", markup)
+        self.assertIn("detail.cfg", markup)
+        # One entry link per confirmed snapshot, with the scoped version
+        # route; no download or preview controls in the list.
+        self.assertIn('href="#/manualbackups/target-1/versions/job-ts-1"', markup)
+        self.assertNotIn("/download", markup)
+        self.assertNotIn("Ver contenido", markup)
+        self.assertNotIn("Descargar", markup)
         # The formatter is manual-version-only; the shared fmtDate stays intact.
         block = extract(UI_EXTRACTS["manual_block"], "manual block", page)
-        self.assertIn("manualVersionTimestamp(version.submitted_at || version.confirmed_at)", block)
         self.assertIn("manualVersionTimestamp(version.confirmed_at || version.submitted_at)", block)
         self.assertNotIn("fmtDate(version", block)
         self.assertIn("function fmtDate(ts)", page)
         self.assertNotIn("function manualVersionTimestamp", extract(UI_EXTRACTS["fmt_date"], "fmtDate", page))
 
-    def test_served_css_reflows_version_rows_narrow_and_styles_download_link(self):
+    def test_served_css_styles_snapshot_entries_and_inline_preview(self):
         status, css, _headers = self.request("GET", "/styles/components.css")
         self.assertEqual(status, 200)
         # The served stylesheet stays parseable (balanced braces).
@@ -1703,13 +1795,32 @@ return {
         self.assertIn("a.btn:hover", css)
         self.assertIn("a.btn:focus-visible", css)
         self.assertIn("text-decoration: none", css)
-        # The narrow reflow keeps both actions in viewport at 390px.
+        # Snapshot history: entry links are focusable surfaces with hover and
+        # focus feedback, and the inline preview loader is an explicit panel.
+        for rule in (
+            ".manual-snapshot-list {",
+            ".manual-snapshot-entry > a.manual-version-row {",
+            ".manual-snapshot-entry > a.manual-version-row:hover",
+            ".manual-snapshot-entry > a.manual-version-row:focus-visible",
+            ".manual-progress",
+            ".manual-progress[hidden] { display: none; }",
+        ):
+            self.assertIn(rule, css)
+        # The spinner never animates under reduced motion (manual section,
+        # the last reduced-motion block).
+        self.assertIn("@media (prefers-reduced-motion: reduce)", css)
+        reflow = css.rsplit("@media (prefers-reduced-motion: reduce)", 1)[1]
+        self.assertIn("snap-spinner", reflow)
+        self.assertIn("animation: none", reflow)
+        # The narrow reflow keeps entries and actions in viewport at 390px.
         self.assertIn("@media (max-width: 640px)", css)
         reflow = css.split("@media (max-width: 640px)", 1)[1]
-        for rule in ("thead", "display: block", "td[data-label]::before", ".manual-version-actions", "min-height: 40px", "manual-history"):
+        for rule in ("manual-snapshot", "manual-version-open", "min-height: 44px", "manual-history"):
             self.assertIn(rule, reflow)
-        # The upload panel obeys the hidden attribute even with flex display.
+        # The upload panel and the inline preview obey the hidden attribute
+        # even when display is overridden elsewhere.
         self.assertIn(".manual-upload-details[hidden] { display: none; }", css)
+        self.assertIn("#manualSnapshotPreviewBody[hidden] { display: none; }", css)
 
     # --- T5: separate submission status integration (S3) ---------------------
 
@@ -1810,26 +1921,14 @@ elementsRegistry['manualSubmissionRefresh'] = fakeElement({
         self.assertEqual(result["statusCalls"], [manual_submission_route("target-null-1")])
         self.assertEqual(result["region"], "")
 
-    def test_pending_polls_until_confirmed_then_refreshes_history_and_binds_preview(self):
+    def test_pending_polls_until_confirmed_then_refreshes_history_with_links(self):
         self.seed_confirmed_version()
         history = self.history_for(self.target.id, actor="operator1")
         version = history["items"][0]
         self.require_node()
         route = manual_submission_route(self.target.id)
         row_env = (
-            "let rowClickHandler = null;"
-            "const rowButton = fakeElement({"
-            "  dataset: " + json.dumps({
-                "manualPreview": version["job_id"],
-                "manualFilename": version["filename"],
-                "manualConfirmed": version.get("confirmed_at") or "",
-            }) + ","
-            "  addEventListener: (type, handler) => { if (type === 'click') rowClickHandler = handler; },"
-            "});"
-            "elementsRegistry['manualTargetDetailHistory'] = fakeElement({"
-            "  innerHTML: '',"
-            "  querySelectorAll: selector => (selector === 'button[data-manual-preview]' ? [rowButton] : []),"
-            "});"
+            "elementsRegistry['manualTargetDetailHistory'] = fakeElement({ innerHTML: '', querySelectorAll: () => [] });"
         )
         lines = self.render_with_status_lines(
             target_id=self.target.id, history=history,
@@ -1843,7 +1942,7 @@ elementsRegistry['manualSubmissionRefresh'] = fakeElement({
                 "await new Promise(resolve => setTimeout(resolve, 80));",
                 "return { statusCalls: callsAfterConfirmation, callsAfterIdle: statusFetchCalls.length, apiPaths,"
                 "  region: elementsRegistry['manualTargetSubmissionStatus'].innerHTML,"
-                "  history: elementsRegistry['manualTargetDetailHistory'].innerHTML, bound: rowClickHandler !== null };",
+                "  history: elementsRegistry['manualTargetDetailHistory'].innerHTML };",
             )
         )
         result = self.run_status_script(lines, tail)
@@ -1851,11 +1950,16 @@ elementsRegistry['manualSubmissionRefresh'] = fakeElement({
         self.assertEqual(result["callsAfterIdle"], 3, "terminal status stops the watcher")
         self.assertIn("<strong>" + self.SUBMISSION_CONFIRMED + "</strong>", result["region"])
         self.assertNotIn("data-manual-job-id", result["region"])
-        # Positive confirmation refreshed the real history and bound the row.
-        self.assertIn("Historial de versiones", result["history"])
+        # Positive confirmation refreshed the real history with snapshot
+        # links; the list itself still has no preview/download controls.
+        self.assertIn("Historial de snapshots", result["history"])
         self.assertIn("detail.cfg", result["history"])
-        self.assertIn("Ver contenido", result["history"])
-        self.assertTrue(result["bound"])
+        self.assertIn(
+            f'href="#/manualbackups/{self.target.id}/versions/{version["job_id"]}"',
+            result["history"],
+        )
+        self.assertNotIn("Ver contenido", result["history"])
+        self.assertNotIn("Descargar", result["history"])
         version_paths = [path for path in result["apiPaths"] if path.endswith("/versions")]
         self.assertGreaterEqual(len(version_paths), 2)
 
@@ -1958,16 +2062,18 @@ elementsRegistry['manualSubmissionRefresh'] = fakeElement({
         self.assertNotIn("manual backup version not found", result["region"])
         self.assertNotIn("404", result["region"])
 
-    def test_upload_202_shows_queued_outside_the_form_without_job_id(self):
+    def test_upload_shows_sending_before_post_and_queued_without_job_id(self):
         self.require_node()
         page = self.ui_page("operator1")
         upload_stub = (
             "const statusFetchCalls = [];"
             "const uploadCalls = [];"
+            "let regionAtPost = '';"
             "let statusPlanIndex = 0;"
             "globalThis.fetch = async (path, init) => {"
             "  if (path.indexOf('/submissions') !== -1) {"
             "    uploadCalls.push({ path: path, method: init && init.method });"
+            "    regionAtPost = elementsRegistry['manualTargetSubmissionStatus'].innerHTML;"
             "    return { ok: true, status: 202, statusText: 'Accepted', json: async () => ({ job_id: 'job-status-9' }) };"
             "  }"
             "  statusFetchCalls.push(path);"
@@ -1993,7 +2099,7 @@ elementsRegistry['manualSubmissionRefresh'] = fakeElement({
             "elementsRegistry['manualPasteText'] = fakeElement({ value: 'set snmp community public' });",
             "elementsRegistry['manualPasteFilename'] = fakeElement({ value: 'pasted.cfg' });",
             "elementsRegistry['manualChangeTicket'] = fakeElement({ value: '' });",
-            "elementsRegistry['manualNote'] = fakeElement({ value: '' });",
+            "elementsRegistry['manualNote'] = fakeElement({ value: 'config pegada de referencia' });",
             "window.location.hash = '#/manualbackups/' + " + json.dumps(self.target.id) + ";",
             "await renderManualBackups(contentElement);",
             "await new Promise(resolve => setTimeout(resolve, 60));",
@@ -2004,19 +2110,23 @@ elementsRegistry['manualSubmissionRefresh'] = fakeElement({
         )]
         tail = "\n".join(
             (
-                "return { regionAfterQueued, formStatus, uploadCalls, statusCalls: statusFetchCalls, apiPaths,"
+                "return { regionAtPost, regionAfterQueued, formStatus, uploadCalls, statusCalls: statusFetchCalls, apiPaths,"
                 "  region: elementsRegistry['manualTargetSubmissionStatus'].innerHTML,"
                 "  history: elementsRegistry['manualTargetDetailHistory'].innerHTML, errorDisplay: elementsRegistry['manualUploadError'].style.display };",
             )
         )
         result = self.run_status_script(lines, tail)
-        # Queued feedback lands outside the upload form immediately and never
-        # repeats the job id; the form-local queued state is preserved.
+        # The immediate indeterminate feedback is visible exactly at the POST:
+        # labelled, with a spinner, and never an invented percentage.
+        self.assertIn("Enviando archivo…", result["regionAtPost"])
+        self.assertIn("snap-spinner-sm", result["regionAtPost"])
+        self.assertNotIn("%", result["regionAtPost"])
+        # Queued feedback lands outside the upload form and never repeats the
+        # job id; the form-local status stays empty (no raw job ids anywhere).
         self.assertIn("<strong>" + self.SUBMISSION_QUEUED + "</strong>", result["regionAfterQueued"])
         self.assertNotIn("job-status-9", result["regionAfterQueued"])
         self.assertNotIn("data-manual-job-id", result["regionAfterQueued"])
-        self.assertIn("En cola", result["formStatus"])
-        self.assertIn("job-status-9", result["formStatus"])
+        self.assertEqual(result["formStatus"], "")
         self.assertEqual(result["errorDisplay"], "none")
         # No upload retry: exactly one submission POST for the whole flow.
         self.assertEqual(
@@ -2061,6 +2171,96 @@ elementsRegistry['manualSubmissionRefresh'] = fakeElement({
         self.assertEqual(result["callsFinal"], 1, "an unauthorized/absent detail never refreshes status")
         self.assertIn("Sin targets manuales", result["missMarkup"])
 
+    def test_preview_button_reflects_pending_state_on_deferred_response(self):
+        """S1: the initiating Ver contenido button carries the visible loading
+        state (Cargando…, aria-busy, disabled) while the response pends —
+        even if the preview panel is below the fold — and restores it on
+        success, error or abort."""
+        self.require_node()
+        page = self.ui_page("operator1")
+        deferred_stub = (
+            "const fetchCalls = []; const streamCapture = { cancelled: false, reads: 0 };"
+            "let settleFirst = null;"
+            "globalThis.fetch = async (path, init) => {"
+            "  fetchCalls.push({ path, signalGiven: !!(init && init.signal) });"
+            "  return { ok: true, status: 200, body: { getReader: () => ({"
+            "    read: async () => { streamCapture.reads += 1;"
+            "      if (streamCapture.reads === 1) return new Promise(resolve => { settleFirst = resolve; });"
+            "      return { done: true }; },"
+            "    cancel: async () => { streamCapture.cancelled = true; },"
+            "  }) } };"
+            "};"
+        )
+        script = self.ui_script(
+            page,
+            "\n".join(
+                (
+                    "state.currentRole = 'operator';",
+                    "state.manualTargets = [{ id: " + json.dumps(self.target.id) + ", name: 'edge-router', enabled: true }];",
+                    "apiRouter = () => ({ items: [] });",
+                    self.PREVIEW_ENV_JS,
+                    deferred_stub,
+                    "const snapshotHash = '#/manualbackups/' + " + json.dumps(self.target.id) + " + '/versions/job-deferred-1';",
+                    "window.location.hash = snapshotHash;",
+                    "await renderManualBackups(contentElement);",
+                    "// Terminal render first: the button sits at its resting state.",
+                    "const pending = showManualVersionPreview(" + json.dumps(self.target.id) + ", { job_id: 'job-deferred-1', filename: 'deferred.cfg', confirmed_at: '' });",
+                    "const busyDuringFlight = {",
+                    "  text: elementsRegistry['manualSnapshotShowButton'].textContent,",
+                    "  disabled: elementsRegistry['manualSnapshotShowButton'].disabled,",
+                    "  ariaBusy: showButtonAttrs['aria-busy'],",
+                    "  progressVisible: elementsRegistry['manualSnapshotPreviewProgress'].hidden === false,",
+                    "};",
+                    "// Restore on success.",
+                    "await new Promise(resolve => setTimeout(resolve, 2));",
+                    "settleFirst({ done: false, value: new TextEncoder().encode('contenido aplazado') });",
+                    "await pending;",
+                    "const restoredAfterSuccess = {",
+                    "  text: elementsRegistry['manualSnapshotShowButton'].textContent,",
+                    "  disabled: elementsRegistry['manualSnapshotShowButton'].disabled,",
+                    "  ariaBusy: showButtonAttrs['aria-busy'],",
+                    "  progressHidden: elementsRegistry['manualSnapshotPreviewProgress'].hidden,",
+                    "  bodyText: elementsRegistry['manualSnapshotPreviewBody'].textContent,",
+                    "};",
+                    "// Restore on error (deferred failure path).",
+                    "let failReads = 0;",
+                    "globalThis.fetch = async () => { failReads += 1; return { ok: false, status: 403, statusText: 'Forbidden', json: async () => ({}) }; };",
+                    "const failing = showManualVersionPreview(" + json.dumps(self.target.id) + ", { job_id: 'job-deferred-1', filename: 'deferred.cfg', confirmed_at: '' });",
+                    "const busyAgain = elementsRegistry['manualSnapshotShowButton'].textContent;",
+                    "await failing;",
+                    "const restoredAfterError = {",
+                    "  text: elementsRegistry['manualSnapshotShowButton'].textContent,",
+                    "  disabled: elementsRegistry['manualSnapshotShowButton'].disabled,",
+                    "  ariaBusy: showButtonAttrs['aria-busy'],",
+                    "  errorText: elementsRegistry['manualSnapshotPreviewError'].textContent,",
+                    "};",
+                    "return { busyDuringFlight, restoredAfterSuccess, busyAgain, restoredAfterError,",
+                    "  fetchCalls, streamState: globalThis.__stream };",
+                )
+            ),
+        )
+        result = run_node_json(script)
+        self.assertTrue(
+            all(call["path"].startswith("/api/v1/manual-backup-targets/") for call in result["fetchCalls"]),
+        )
+        busy = result["busyDuringFlight"]
+        self.assertEqual(busy["text"], "Cargando…")
+        self.assertTrue(busy["disabled"])
+        self.assertEqual(busy["ariaBusy"], "true")
+        self.assertTrue(busy["progressVisible"])
+        restored = result["restoredAfterSuccess"]
+        self.assertEqual(restored["text"], "Ver contenido")
+        self.assertFalse(restored["disabled"])
+        self.assertEqual(restored["ariaBusy"], "false")
+        self.assertTrue(restored["progressHidden"])
+        self.assertEqual(restored["bodyText"], "contenido aplazado")
+        self.assertEqual(result["busyAgain"], "Cargando…")
+        error_state = result["restoredAfterError"]
+        self.assertEqual(error_state["text"], "Ver contenido")
+        self.assertFalse(error_state["disabled"])
+        self.assertEqual(error_state["ariaBusy"], "false")
+        self.assertEqual(error_state["errorText"], self.PREVIEW_UNAVAILABLE)
+
     def test_preview_without_a_reader_is_safe_unavailable_without_unbounded_reads(self):
         """T3 advisory: no arrayBuffer fallback may read an unbounded body."""
         self.require_node()
@@ -2080,10 +2280,10 @@ elementsRegistry['manualSubmissionRefresh'] = fakeElement({
                 "};",
                 "await showManualVersionPreview(" + json.dumps(self.target.id) + ", { job_id: 'job-noreader-1', filename: 'readerless.cfg', confirmed_at: '' });",
                 "await new Promise(resolve => setTimeout(resolve, 30));",
-                "return { calls: fetchCalls, arrayBufferRead, text: elementsRegistry['manualPreviewBody'].textContent,"
-                "  errorText: elementsRegistry['manualPreviewError'].textContent,"
-                "  errorDisplay: elementsRegistry['manualPreviewError'].style.display,"
-                "  downloadDisplay: elementsRegistry['manualPreviewDownload'].style.display };",
+                "return { calls: fetchCalls, arrayBufferRead, text: elementsRegistry['manualSnapshotPreviewBody'].textContent,"
+                "  errorText: elementsRegistry['manualSnapshotPreviewError'].textContent,"
+                "  errorDisplay: elementsRegistry['manualSnapshotPreviewError'].style.display,"
+                "  progressHiddenAfter: elementsRegistry['manualSnapshotPreviewProgress'].hidden };",
             )
         )
         result = run_node_json(self.ui_script(page, body))
@@ -2092,7 +2292,7 @@ elementsRegistry['manualSubmissionRefresh'] = fakeElement({
         self.assertEqual(result["text"], "")
         self.assertEqual(result["errorText"], self.PREVIEW_UNAVAILABLE)
         self.assertNotEqual(result["errorDisplay"], "none")
-        self.assertNotEqual(result["downloadDisplay"], "none")
+        self.assertTrue(result["progressHiddenAfter"])
 
 
     # --- verifier continuation: setView exit, request timeout, history guard --
@@ -2329,7 +2529,7 @@ elementsRegistry['manualSubmissionRefresh'] = fakeElement({
         # confirmed refresh installed remain authoritative.
         self.assertTrue(result["unchanged"])
         self.assertIn("detail.cfg", result["finalMarkup"])
-        self.assertIn("Historial de versiones", result["finalMarkup"])
+        self.assertIn("Historial de snapshots", result["finalMarkup"])
 
 
 class ManualBackupUIUploadTests(ManualBackupUIFixture):
@@ -2383,7 +2583,7 @@ return { payload, call };
         )
         self.assertEqual(result["payload"], {"job_id": "job-ui-1"})
 
-    def test_upload_without_optional_metadata_omits_the_keys(self):
+    def test_upload_without_ticket_omits_the_key_and_keeps_the_note(self):
         self.require_node()
         page = self.ui_page("operator1")
         body = r'''
@@ -2397,16 +2597,128 @@ await submitManualBackup(
   new TextEncoder().encode("paste"),
   "pasted.cfg",
   "",
-  "",
+  "pegado desde el ticket 42",
   { fetchImpl: submitImpl }
 );
 const metadata = calls[0].init.headers["X-Manual-Backup-Metadata"];
 return atob(metadata.replace(/-/g, "+").replace(/_/g, "/"));
 '''
         result = run_node_json(self.ui_script(page, body))
-        self.assertEqual(json.loads(result), {"filename": "pasted.cfg"})
+        self.assertEqual(json.loads(result), {"filename": "pasted.cfg", "note": "pegado desde el ticket 42"})
 
-    def test_upload_queued_state_shows_the_202_job_id(self):
+    def test_upload_helper_requires_a_trimmed_nonblank_note(self):
+        self.require_node()
+        page = self.ui_page("operator1")
+        body = r'''
+const calls = [];
+const submitImpl = async (path, init) => { calls.push({ path, init }); return { ok: true, status: 202, json: async () => ({}) }; };
+const outcomes = [];
+for (const note of [undefined, null, "", "   ", "\t\n"]) {
+  try {
+    await submitManualBackup("target-1", new TextEncoder().encode("paste"), "pasted.cfg", "", note, { fetchImpl: submitImpl });
+    outcomes.push("resolved");
+  } catch (caught) { outcomes.push(caught.message); }
+}
+// A padded note is trimmed into the canonical header.
+const headers = [];
+const capture = async (path, init) => { headers.push(init.headers["X-Manual-Backup-Metadata"]); return { ok: true, status: 202, json: async () => ({}) }; };
+await submitManualBackup("target-1", new TextEncoder().encode("paste"), "pasted.cfg", "  ", "  cambio real  ", { fetchImpl: capture });
+const firstHeaderBody = atob(headers[0].replace(/-/g, "+").replace(/_/g, "/"));
+return { outcomes, postCalls: calls.length, note: JSON.parse(firstHeaderBody).note, ticketEmpty: firstHeaderBody.indexOf("change_ticket") };
+'''
+        script = self.ui_script(page, body)
+        result = run_node_json(script)
+        # Every blank/missing note is rejected before any request; the padded
+        # note is trimmed into the metadata.
+        self.assertEqual(result["postCalls"], 0)
+        self.assertEqual(len(result["outcomes"]), 5)
+        self.assertEqual(len(set(result["outcomes"])), 1)
+        self.assertIn("obligatoria", result["outcomes"][0])
+        self.assertIn("cambió", result["outcomes"][0])
+        self.assertEqual(result["note"], "cambio real")
+        self.assertEqual(result["ticketEmpty"], -1, "a padded empty ticket stays omitted")
+
+    def test_upload_note_required_api_error_maps_to_spanish_message(self):
+        self.require_node()
+        page = self.ui_page("operator1")
+        body = r'''
+const submitImpl = async () => ({
+  ok: false,
+  status: 400,
+  statusText: "Bad Request",
+  json: async () => ({ error: "note is required" }),
+});
+let error = null;
+let status = null;
+try {
+  await submitManualBackup("target-1", new TextEncoder().encode("x"), "y.cfg", "", "cambio", { fetchImpl: submitImpl });
+} catch (caught) { error = caught.message; status = caught.status; }
+return { error, status };
+'''
+        result = run_node_json(self.ui_script(page, body))
+        self.assertEqual(result["status"], 400)
+        # The raw server literal is never surfaced; the required-note notice
+        # is the visible Spanish message.
+        self.assertNotIn("note is required", result["error"])
+        self.assertIn("obligatoria", result["error"])
+
+    def test_upload_sends_one_post_and_keeps_form_data_on_validation_failure(self):
+        """S3/S2: missing note blocks the submit with the visible Spanish
+        notice, keeps every field value, and never changes any state."""
+        self.require_node()
+        page = self.ui_page("operator1")
+        script = self.ui_script(
+            page,
+            "\n".join(
+                (
+                    "state.currentRole = 'operator';",
+                    "state.manualTargets = [{ id: " + json.dumps(self.target.id) + ", name: 'edge-router', enabled: true }];",
+                    "apiRouter = () => ({ items: [] });",
+                    "const uploadCalls = [];",
+                    "const statusFetchCalls = [];",
+                    "globalThis.fetch = async (path, init) => {",
+                    "  if (path.indexOf('/submission-status') !== -1) { statusFetchCalls.push(path); return { ok: true, status: 200, json: async () => ({ status: null }) }; }",
+                    "  uploadCalls.push({ path, method: init && init.method });",
+                    "  return { ok: true, status: 202, json: async () => ({ job_id: 'job-x' }) };",
+                    "};",
+                    "elementsRegistry['manualUploadForm'] = fakeElement({ reset: () => {} });",
+                    "elementsRegistry['manualUploadError'] = fakeElement();",
+                    "elementsRegistry['manualUploadStatus'] = fakeElement();",
+                    "let noteFocused = false;",
+                    "elementsRegistry['manualNote'] = fakeElement({ value: '   ', focus: () => { noteFocused = true; } });",
+                    "elementsRegistry['manualUploadSubmit'] = fakeElement();",
+                    "elementsRegistry['manualUploadFile'] = fakeElement({ files: [] });",
+                    "elementsRegistry['manualPasteText'] = fakeElement({ value: 'set snmp community public' });",
+                    "elementsRegistry['manualPasteFilename'] = fakeElement({ value: 'pasted.cfg' });",
+                    "elementsRegistry['manualChangeTicket'] = fakeElement({ value: 'CHG-9' });",
+                    "elementsRegistry['manualTargetSubmissionStatus'] = fakeElement({ innerHTML: '' });",
+                    "window.location.hash = '#/manualbackups/' + " + json.dumps(self.target.id) + ";",
+                    "await renderManualBackups(contentElement);",
+                    "const initialEntryProbes = statusFetchCalls.length;",
+                    "try { await handleManualUploadSubmit(state.manualTargets[0]); } catch (caught) { void caught; }",
+                    "return {",
+                    "  labelText: contentElement.innerHTML.indexOf('¿Qué cambió? (obligatorio)') !== -1,",
+                    "  errorText: elementsRegistry['manualUploadError'].textContent,",
+                    "  errorVisible: elementsRegistry['manualUploadError'].style.display !== 'none',",
+                    "  postCalls: uploadCalls.length, entryProbes: initialEntryProbes, statusProbes: statusFetchCalls.length,",
+                    "  noteFocused, regionAfter: elementsRegistry['manualTargetSubmissionStatus'].innerHTML,",
+                    "  pastedValue: elementsRegistry['manualPasteText'].value, ticketValue: elementsRegistry['manualChangeTicket'].value };",
+                )
+            ),
+        )
+        result = run_node_json(script)
+        # The label is required and the Spanish notice is shown inline.
+        self.assertTrue(result["labelText"])
+        self.assertIn("obligatoria", result["errorText"])
+        self.assertTrue(result["errorVisible"])
+        # No POST for a blank note; the old watcher is not replaced by a
+        # sending state either.
+        self.assertEqual(result["postCalls"], 0)
+        self.assertEqual(result["statusProbes"], result["entryProbes"])
+        # The focus lands on the note field for direct correction.
+        self.assertTrue(result["noteFocused"])
+
+    def test_upload_flow_shows_queue_state_without_the_job_id(self):
         self.require_node()
         page = self.ui_page("operator1")
         script = self.ui_script(
@@ -2424,17 +2736,24 @@ return atob(metadata.replace(/-/g, "+").replace(/_/g, "/"));
                     "elementsRegistry['manualPasteFilename'] = fakeElement({ value: 'pasted.cfg' });",
                     "elementsRegistry['manualChangeTicket'] = fakeElement({ value: 'CHG-42' });",
                     "elementsRegistry['manualNote'] = fakeElement({ value: 'revisar luego' });",
+                    "elementsRegistry['manualTargetSubmissionStatus'] = fakeElement({ innerHTML: '' });",
                     "state.manualTargets = [{ id: %s, name: 'edge-router', enabled: true }];" % json.dumps(self.target.id),
-                    "let uploadPath = null; let uploadHeaders = null; let uploadLength = null;",
+                    "let uploadPath = null; let uploadHeaders = null; let uploadLength = null; let regionAtPost = '';",
                     "apiRouter = path => ({ items: [] });",
                     "globalThis.fetch = async (path, init) => {",
-                    "  uploadPath = path; uploadHeaders = init.headers; uploadLength = init.body.length;",
-                    "  return { ok: true, status: 202, statusText: 'Accepted', json: async () => ({ job_id: 'job-queued-7' }) };",
+                    "  if (path.indexOf('/submissions') !== -1) {",
+                    "    uploadPath = path; uploadHeaders = init.headers; uploadLength = init.body.length;",
+                    "    regionAtPost = elementsRegistry['manualTargetSubmissionStatus'].innerHTML;",
+                    "    return { ok: true, status: 202, statusText: 'Accepted', json: async () => ({ job_id: 'job-queued-7' }) };",
+                    "  }",
+                    "  return { ok: true, status: 200, json: () => new Promise(() => {}) };",
                     "};",
                     "await renderManualBackups(contentElement);",
                     "const detailMarkup = contentElement.innerHTML;",
                     "await handleManualUploadSubmit(state.manualTargets[0]);",
-                    "return { detail: detailMarkup, status: elementsRegistry['manualUploadStatus'].innerHTML,",
+                    "return { detail: detailMarkup, regionAtPost,",
+                    "  region: elementsRegistry['manualTargetSubmissionStatus'].innerHTML,",
+                    "  status: elementsRegistry['manualUploadStatus'].innerHTML,",
                     "  errorHidden: elementsRegistry['manualUploadError'].style.display, uploadPath, uploadHeaders, uploadLength };",
                 )
             ),
@@ -2447,10 +2766,14 @@ return atob(metadata.replace(/-/g, "+").replace(/_/g, "/"));
             json.loads(base64.b64decode(metadata + "=" * (-len(metadata) % 4))),
             {"filename": "pasted.cfg", "change_ticket": "CHG-42", "note": "revisar luego"},
         )
-        status_markup = result["status"]
-        self.assertIn("En cola", status_markup)
-        self.assertIn("job-queued-7", status_markup)
-        self.assertIn('data-manual-job-id="job-queued-7"', status_markup)
+        # The status region owns the truth: immediate sending state at the
+        # POST, queued feedback right after, never a raw job id anywhere.
+        self.assertIn("Enviando archivo…", result["regionAtPost"])
+        self.assertIn("snap-spinner-sm", result["regionAtPost"])
+        self.assertIn("Subida en cola", result["region"])
+        self.assertNotIn("job-queued-7", result["region"])
+        self.assertNotIn('data-manual-job-id', result["region"])
+        self.assertEqual(result["status"], "")
         self.assertEqual(result["errorHidden"], "none")
         # Detail route: only this target's panel, back link, no management
         # controls for a member and no create accordion.
@@ -2459,25 +2782,282 @@ return atob(metadata.replace(/-/g, "+").replace(/_/g, "/"));
         self.assertNotIn("manualTargetEditForm", result["detail"])
         self.assertNotIn("manualTargetCreateForm", result["detail"])
 
+    def test_upload_preparing_state_before_file_read_with_gate_and_size_pregate(self):
+        """S2/S3: the sending state and the per-target gate are visible before
+        any async file read; an oversized reported size is rejected without
+        reading; a duplicate click reuses the in-flight upload without a
+        second transport; the gate releases after completion."""
+        self.require_node()
+        page = self.ui_page("operator1")
+        script = self.ui_script(
+            page,
+            "\n".join(
+                (
+                    "manualSubmissionPollIntervalMs = 5;",
+                    "manualSubmissionPollMaxAttempts = 50;",
+                    "state.currentRole = 'operator';",
+                    "state.manualTargets = [{ id: " + json.dumps(self.target.id) + ", name: 'edge-router', enabled: true }];",
+                    "apiRouter = path => ({ items: [] });",
+                    "const uploadCalls = [];",
+                    "const statusFetchCalls = [];",
+                    "let readCalls = 0;",
+                    "let settleRead = null;",
+                    "let resetCount = 0;",
+                    "const submissionsStub = async (path, init) => {",
+                    "  uploadCalls.push({ path, method: init && init.method });",
+                    "  return { ok: true, status: 202, statusText: 'Accepted', json: async () => ({ job_id: 'job-gate-1' }) };",
+                    "};",
+                    "globalThis.fetch = async (path, init) => {",
+                    "  if (path.indexOf('/submission-status') !== -1) { statusFetchCalls.push(path); return { ok: true, status: 200, json: async () => ({ status: null }) }; }",
+                    "  if (path.indexOf('/submissions') !== -1) return submissionsStub(path, init);",
+                    "  throw new Error('unexpected fetch path: ' + path);",
+                    "};",
+                    "elementsRegistry['manualUploadForm'] = fakeElement({ reset: () => { resetCount += 1; } });",
+                    "elementsRegistry['manualUploadError'] = fakeElement();",
+                    "elementsRegistry['manualUploadStatus'] = fakeElement();",
+                    "elementsRegistry['manualUploadSubmit'] = fakeElement({ innerHTML: 'Subir version', disabled: false });",
+                    "elementsRegistry['manualChangeTicket'] = fakeElement({ value: '' });",
+                    "elementsRegistry['manualNote'] = fakeElement({ value: 'cambio con archivo' });",
+                    "elementsRegistry['manualTargetSubmissionStatus'] = fakeElement({ innerHTML: '' });",
+                    "window.location.hash = '#/manualbackups/' + " + json.dumps(self.target.id) + ";",
+                    "await renderManualBackups(contentElement);",
+                    "await new Promise(resolve => setTimeout(resolve, 10));",
+                    "// 1) Oversized reported size: no read at all.",
+                    "const hugeFile = { name: 'huge.cfg', size: " + str(MANUAL_MAX_BYTES) + " + 1, arrayBuffer: async () => { readCalls += 1; return new ArrayBuffer(0); } };",
+                    "elementsRegistry['manualUploadFile'] = fakeElement({ files: [hugeFile] });",
+                    "let oversizeError = null;",
+                    "try { await handleManualUploadSubmit(state.manualTargets[0]); } catch (caught) { oversizeError = caught.message; }",
+                    "const readCallsAfterOversize = readCalls;",
+                    "const postsAfterOversize = uploadCalls.length;",
+                    "const regionAfterOversize = elementsRegistry['manualTargetSubmissionStatus'].innerHTML;",
+                    "const buttonAfterOversize = elementsRegistry['manualUploadSubmit'].innerHTML;",
+                    "// 2) Deferred read: preparing state visible from the click.",
+                    "const smallFile = { name: 'small.cfg', size: 10, arrayBuffer: () => new Promise(resolve => { settleRead = () => resolve(new ArrayBuffer(10)); }) };",
+                    "elementsRegistry['manualUploadFile'] = fakeElement({ files: [smallFile] });",
+                    "const inFlight = handleManualUploadSubmit(state.manualTargets[0]);",
+                    "const stateDuringRead = {",
+                    "  region: elementsRegistry['manualTargetSubmissionStatus'].innerHTML,",
+                    "  disabled: elementsRegistry['manualUploadSubmit'].disabled,",
+                    "  label: elementsRegistry['manualUploadSubmit'].innerHTML,",
+                    "};",
+                    "const duplicate = handleManualUploadSubmit(state.manualTargets[0]);",
+                    "// The deferred read already started (settleRead assigned) before",
+                    "// the duplicate; no second read can start behind the gate.",
+                    "const readStartedBeforeDuplicate = typeof settleRead === 'function';",
+                    "settleRead();",
+                    "await inFlight; await duplicate;",
+                    "const postsAfterOneUpload = uploadCalls.length;",
+                    "const regionAfterQueued = elementsRegistry['manualTargetSubmissionStatus'].innerHTML;",
+                    "const resetsAfterUpload = resetCount;",
+                    "// 3) Gate released: a new submit posts again.",
+                    "elementsRegistry['manualUploadFile'] = fakeElement({ files: [] });",
+                    "elementsRegistry['manualPasteText'] = fakeElement({ value: 'set snmp community public' });",
+                    "elementsRegistry['manualPasteFilename'] = fakeElement({ value: 'pasted.cfg' });",
+                    "await handleManualUploadSubmit(state.manualTargets[0]);",
+                    "return { oversizeError, readCallsAfterOversize, postsAfterOversize, regionAfterOversize,",
+                    "  buttonAfterOversize, stateDuringRead, readStartedBeforeDuplicate, postsAfterOneUpload, regionAfterQueued,",
+                    "  resetsAfterUpload, postsFinal: uploadCalls.length, statusCallsFinal: statusFetchCalls.length,",
+                    "  alerts };",
+                )
+            ),
+        ).replace("const alert = () => {};", "const alerts = []; const alert = message => alerts.push(message);", 1)
+        result = run_node_json(script)
+        self.assertEqual(result["alerts"], [])
+        # Oversized reported size is rejected before the read with the same
+        # clear 16 MiB message; region cleared and button restored.
+        self.assertEqual(result["readCallsAfterOversize"], 0)
+        self.assertEqual(result["postsAfterOversize"], 0)
+        self.assertIn("16 MiB", result["oversizeError"])
+        self.assertEqual(result["regionAfterOversize"], "")
+        self.assertEqual(result["buttonAfterOversize"], "Subir version")
+        # Deferred read: sending region and busy button before the read
+        # settles; the duplicate click shares the single transport.
+        self.assertIn("Enviando archivo…", result["stateDuringRead"]["region"])
+        self.assertIn("snap-spinner-sm", result["stateDuringRead"]["region"])
+        self.assertTrue(result["stateDuringRead"]["disabled"])
+        self.assertIn("Subiendo…", result["stateDuringRead"]["label"])
+        self.assertTrue(result["readStartedBeforeDuplicate"])
+        self.assertEqual(result["postsAfterOneUpload"], 1)
+        self.assertEqual(result["resetsAfterUpload"], 1)
+        self.assertIn("Subida en cola", result["regionAfterQueued"])
+        # The gate released: the follow-up submit posts again (no stuck gate).
+        self.assertEqual(result["postsFinal"], 2)
+
+    def test_deferred_upload_completion_after_navigation_leaves_other_target_untouched(self):
+        """An accepted POST that settles after navigating to another target
+        neither stops that target's watcher nor renders, resets or clears
+        detached UI; the upload itself is never aborted."""
+        self.require_node()
+        page = self.ui_page("operator1")
+        target_b = self.disabled_target.id
+        script = self.ui_script(
+            page,
+            "\n".join(
+                (
+                    "manualSubmissionPollIntervalMs = 5;",
+                    "manualSubmissionPollMaxAttempts = 1000;",
+                    "manualSubmissionRequestTimeoutMs = 100000;",
+                    "state.currentRole = 'operator';",
+                    "state.manualTargets = [",
+                    "  { id: " + json.dumps(self.target.id) + ", name: 'edge-router', enabled: true },",
+                    "  { id: " + json.dumps(target_b) + ", name: 'legacy-router', enabled: true },",
+                    "];",
+                    "apiRouter = path => ({ items: [] });",
+                    "const uploadCalls = [];",
+                    "const statusCalls = [];",
+                    "let settleUpload = null;",
+                    "let resetCount = 0;",
+                    "globalThis.fetch = async (path, init) => {",
+                    "  if (path.indexOf('/submissions') !== -1) {",
+                    "    uploadCalls.push({ path });",
+                    "    return new Promise(resolve => {",
+                    "      settleUpload = () => resolve({ ok: true, status: 202, statusText: 'Accepted', json: async () => ({ job_id: 'job-stale-1' }) });",
+                    "    });",
+                    "  }",
+                    "  statusCalls.push(path);",
+                    "  return { ok: true, status: 200, json: async () => ({ status: 'pending' }) };",
+                    "};",
+                    "elementsRegistry['manualUploadForm'] = fakeElement({ reset: () => { resetCount += 1; } });",
+                    "elementsRegistry['manualUploadError'] = fakeElement();",
+                    "elementsRegistry['manualUploadStatus'] = fakeElement();",
+                    "elementsRegistry['manualUploadSubmit'] = fakeElement({ innerHTML: 'Subir version', disabled: false });",
+                    "elementsRegistry['manualUploadFile'] = fakeElement({ files: [] });",
+                    "elementsRegistry['manualPasteText'] = fakeElement({ value: 'config del destino a' });",
+                    "elementsRegistry['manualPasteFilename'] = fakeElement({ value: 'a.cfg' });",
+                    "elementsRegistry['manualChangeTicket'] = fakeElement({ value: '' });",
+                    "elementsRegistry['manualNote'] = fakeElement({ value: 'cambio destino a' });",
+                    "elementsRegistry['manualTargetSubmissionStatus'] = fakeElement({ innerHTML: '' });",
+                    "window.location.hash = '#/manualbackups/' + " + json.dumps(self.target.id) + ";",
+                    "await renderManualBackups(contentElement);",
+                    "await new Promise(resolve => setTimeout(resolve, 12));",
+                    "const entryCalls = statusCalls.slice();",
+                    "const uploadPromise = handleManualUploadSubmit(state.manualTargets[0]);",
+                    "await new Promise(resolve => setTimeout(resolve, 5));",
+                    "// Navigate to the other target while the upload is in flight.",
+                    "window.location.hash = '#/manualbackups/' + " + json.dumps(target_b) + ";",
+                    "await renderManualBackups(contentElement);",
+                    "const callsAtArrival = statusCalls.slice();",
+                    "await new Promise(resolve => setTimeout(resolve, 15));",
+                    "const bCallsBeforeSettle = statusCalls.slice();",
+                    "// The accepted upload settles after the navigation.",
+                    "settleUpload();",
+                    "await uploadPromise;",
+                    "await new Promise(resolve => setTimeout(resolve, 25));",
+                    "const callsFinal = statusCalls.slice();",
+                    "return { entryCalls, callsAtArrival, statusAfterSettle: elementsRegistry['manualTargetSubmissionStatus'].innerHTML,",
+                    "  resetCount, pasteValue: elementsRegistry['manualPasteText'].value, uploadCalls,",
+                    "  bCalls: callsFinal.length - bCallsBeforeSettle.length + bCallsBeforeSettle.length - callsAtArrival.length,",
+                    "  bWatcherAlive: callsFinal.length > bCallsBeforeSettle.length,",
+                    "  allStatusAfterEntryOnB: callsFinal.slice(entryCalls.length).every(p => p.indexOf('" + target_b + "') !== -1),",
+                    "  alerts };",
+                )
+            ),
+        ).replace("const alert = () => {};", "const alerts = []; const alert = message => alerts.push(message);", 1)
+        result = run_node_json(script)
+        self.assertEqual(result["alerts"], [])
+        # One transport total; the accepted upload is never aborted.
+        self.assertEqual(len(result["uploadCalls"]), 1)
+        # The deferred completion did not reset the detached form or drop its
+        # data, and never rendered its queued state over the other target.
+        self.assertEqual(result["resetCount"], 0)
+        self.assertEqual(result["pasteValue"], "config del destino a")
+        self.assertNotIn("Subida en cola", result["statusAfterSettle"])
+        self.assertNotIn("Enviando archivo", result["statusAfterSettle"])
+        # Target B's entry watcher kept running across the stale completion.
+        self.assertTrue(result["bWatcherAlive"])
+        self.assertTrue(result["allStatusAfterEntryOnB"])
+
+    def test_upload_post_failure_shows_inline_error_without_alert(self):
+        """A POST failure surfaces the safe inline error on the live form,
+        clears the sending state, preserves form data and fires no global
+        alert; the gate releases for an immediate retry."""
+        self.require_node()
+        page = self.ui_page("operator1")
+        script = self.ui_script(
+            page,
+            "\n".join(
+                (
+                    "manualSubmissionPollIntervalMs = 5;",
+                    "manualSubmissionPollMaxAttempts = 50;",
+                    "state.currentRole = 'operator';",
+                    "state.manualTargets = [{ id: " + json.dumps(self.target.id) + ", name: 'edge-router', enabled: true }];",
+                    "apiRouter = path => ({ items: [] });",
+                    "const uploadCalls = [];",
+                    "let resetCount = 0;",
+                    "globalThis.fetch = async (path, init) => {",
+                    "  if (path.indexOf('/submission-status') !== -1) return { ok: true, status: 200, json: async () => ({ status: null }) };",
+                    "  uploadCalls.push({ path, method: init && init.method });",
+                    "  return { ok: false, status: 400, statusText: 'Bad Request', json: async () => ({ error: 'manual backup target is disabled' }) };",
+                    "};",
+                    "elementsRegistry['manualUploadForm'] = fakeElement({ reset: () => { resetCount += 1; } });",
+                    "elementsRegistry['manualUploadError'] = fakeElement();",
+                    "elementsRegistry['manualUploadStatus'] = fakeElement();",
+                    "elementsRegistry['manualUploadSubmit'] = fakeElement({ innerHTML: 'Subir version', disabled: false });",
+                    "elementsRegistry['manualUploadFile'] = fakeElement({ files: [] });",
+                    "elementsRegistry['manualPasteText'] = fakeElement({ value: 'config a conservar' });",
+                    "elementsRegistry['manualPasteFilename'] = fakeElement({ value: 'kept.cfg' });",
+                    "elementsRegistry['manualChangeTicket'] = fakeElement({ value: '' });",
+                    "elementsRegistry['manualNote'] = fakeElement({ value: 'cambio con fallo' });",
+                    "elementsRegistry['manualTargetSubmissionStatus'] = fakeElement({ innerHTML: '' });",
+                    "window.location.hash = '#/manualbackups/' + " + json.dumps(self.target.id) + ";",
+                    "await renderManualBackups(contentElement);",
+                    "let firstError = null;",
+                    "try { await handleManualUploadSubmit(state.manualTargets[0]); } catch (caught) { firstError = caught.message; }",
+                    "const afterFirst = {",
+                    "  uploads: uploadCalls.length,",
+                    "  errorText: elementsRegistry['manualUploadError'].textContent,",
+                    "  errorVisible: elementsRegistry['manualUploadError'].style.display !== 'none',",
+                    "  region: elementsRegistry['manualTargetSubmissionStatus'].innerHTML,",
+                    "  resets: resetCount,",
+                    "  pasteValue: elementsRegistry['manualPasteText'].value,",
+                    "  buttonLabel: elementsRegistry['manualUploadSubmit'].innerHTML,",
+                    "  buttonEnabled: !elementsRegistry['manualUploadSubmit'].disabled,",
+                    "};",
+                    "// The gate released: an immediate retry reaches the transport again.",
+                    "let secondError = null;",
+                    "try { await handleManualUploadSubmit(state.manualTargets[0]); } catch (caught) { secondError = caught.message; }",
+                    "return { firstError, afterFirst, uploadsFinal: uploadCalls.length, secondError, alerts };",
+                )
+            ),
+        ).replace("const alert = () => {};", "const alerts = []; const alert = message => alerts.push(message);", 1)
+        result = run_node_json(script)
+        self.assertEqual(result["alerts"], [])
+        after = result["afterFirst"]
+        self.assertEqual(after["uploads"], 1)
+        self.assertEqual(result["firstError"], "manual backup target is disabled")
+        self.assertEqual(after["errorText"], "manual backup target is disabled")
+        self.assertTrue(after["errorVisible"])
+        # Terminal local state: the sending state is cleared, form data and
+        # button state are preserved.
+        self.assertEqual(after["region"], "")
+        self.assertEqual(after["resets"], 0)
+        self.assertEqual(after["pasteValue"], "config a conservar")
+        self.assertEqual(after["buttonLabel"], "Subir version")
+        self.assertTrue(after["buttonEnabled"])
+        # Gate released: exactly one transport per attempt, no silent retry.
+        self.assertEqual(result["uploadsFinal"], 2)
+        self.assertEqual(result["secondError"], "manual backup target is disabled")
+
     def test_oversized_upload_rejected_client_side_with_clear_message(self):
         self.require_node()
         page = self.ui_page("operator1")
         body = r'''
 const calls = [];
 const submitImpl = async (path, init) => { calls.push({ path, init }); return { ok: true, status: 202, json: async () => ({}) }; };
+const NOTE = "cambio de tamaño";
 const oversized = new Uint8Array({ length: MANUAL_MAX_BYTES_PLACEHOLDER + 1 });
 let error = null;
 try {
-  await submitManualBackup("target-1", oversized, "big.cfg", "", "", { fetchImpl: submitImpl });
+  await submitManualBackup("target-1", oversized, "big.cfg", "", NOTE, { fetchImpl: submitImpl });
 } catch (caught) { error = caught.message; }
 let empty = null;
 try {
-  await submitManualBackup("target-1", new Uint8Array(0), "empty.cfg", "", "", { fetchImpl: submitImpl });
+  await submitManualBackup("target-1", new Uint8Array(0), "empty.cfg", "", NOTE, { fetchImpl: submitImpl });
 } catch (caught) { empty = caught.message; }
 const rejectedFetchCalls = calls.length;
 let exactlyAtBound = null;
 try {
-  await submitManualBackup("target-1", new Uint8Array({ length: MANUAL_MAX_BYTES_PLACEHOLDER }), "big.cfg", "", "", { fetchImpl: submitImpl });
+  await submitManualBackup("target-1", new Uint8Array({ length: MANUAL_MAX_BYTES_PLACEHOLDER }), "big.cfg", "", NOTE, { fetchImpl: submitImpl });
 } catch (caught) { exactlyAtBound = caught.message; }
 return { error, exactlyAtBound, empty, rejectedFetchCalls, totalFetchCalls: calls.length };
 '''
@@ -2495,7 +3075,9 @@ return { error, exactlyAtBound, empty, rejectedFetchCalls, totalFetchCalls: call
 
     def test_oversized_submission_is_rejected_by_the_real_server(self):
         status, raw = self.raw_upload(
-            self.target.id, "operator1", {"filename": "huge.cfg"}, MANUAL_MAX_BYTES + 1
+            self.target.id, "operator1",
+            {"filename": "huge.cfg", "change_ticket": "CHG-H1", "note": "cambio enorme"},
+            MANUAL_MAX_BYTES + 1,
         )
         self.assertEqual(status, 413)
         self.assertEqual(json.loads(raw), {"error": "the manual backup export exceeds the permitted bound"})
@@ -2515,7 +3097,7 @@ const submitImpl = async () => ({
 let error = null;
 let status = null;
 try {
-  await submitManualBackup("target-1", new TextEncoder().encode("x"), "y.cfg", "", "", { fetchImpl: submitImpl });
+  await submitManualBackup("target-1", new TextEncoder().encode("x"), "y.cfg", "", "cambio valido", { fetchImpl: submitImpl });
 } catch (caught) { error = caught.message; status = caught.status; }
 return { error, status };
 '''
@@ -2524,7 +3106,8 @@ return { error, status };
 
     def test_disabled_target_submission_rejected_400_via_real_http(self):
         status, raw = self.raw_upload(
-            self.disabled_target.id, "operator1", {"filename": "legacy.cfg"}, 12, b"legacy bytes"
+            self.disabled_target.id, "operator1",
+            {"filename": "legacy.cfg", "note": "cambio congelado"}, 12, b"legacy bytes"
         )
         self.assertEqual(status, 400)
         payload = json.loads(raw)
@@ -2535,7 +3118,8 @@ return { error, status };
 
     def test_unauthorized_viewer_cannot_submit(self):
         status, raw = self.raw_upload(
-            self.target.id, "viewer1", {"filename": "viewer.cfg"}, 12, b"viewer bytes"
+            self.target.id, "viewer1",
+            {"filename": "viewer.cfg", "note": "cambio rechazado"}, 12, b"viewer bytes"
         )
         self.assertEqual(status, 403)
         self.assertEqual(json.loads(raw), {"error": "forbidden"})
@@ -2545,7 +3129,7 @@ return { error, status };
 class ManualBackupUIHistoryTests(ManualBackupUIFixture):
     """Real end-to-end history over two uploads plus its rendering."""
 
-    def test_two_real_uploads_become_newest_first_history_with_download_links(self):
+    def test_two_real_uploads_become_newest_first_history_with_snapshot_links(self):
         status, first, _ = self.request(
             "POST",
             f"/api/v1/manual-backup-targets/{self.target.id}/submissions",
@@ -2564,8 +3148,8 @@ class ManualBackupUIHistoryTests(ManualBackupUIFixture):
             "the queued response carries exactly the job id and never bytes",
         )
         job_a = first["job_id"]
-        # Second, pasted-configuration upload (S5 shape: no ticket, no note).
-        # A real spacing over the clock tick keeps submitted_at strictly
+        # Second, pasted-configuration upload (S5 shape: no ticket, note per
+        # T2). A real spacing over the clock tick keeps submitted_at strictly
         # ordered: the newest-first history must never depend on a job ID
         # tie-breaker between back-to-back uploads.
         time.sleep(0.05)
@@ -2575,7 +3159,9 @@ class ManualBackupUIHistoryTests(ManualBackupUIFixture):
             body=b"# config pegada a mano\nlinea=2\npega=3\n",
             actor="operator1",
             content_type="application/octet-stream",
-            headers={"X-Manual-Backup-Metadata": self.metadata_header({"filename": "pega.txt"})},
+            headers={"X-Manual-Backup-Metadata": self.metadata_header(
+                {"filename": "pega.txt", "note": "config pegada de referencia"}
+            )},
         )
         self.assertEqual(status, 202)
         job_b = second["job_id"]
@@ -2590,7 +3176,9 @@ class ManualBackupUIHistoryTests(ManualBackupUIFixture):
             body=b"failed bytes",
             actor="operator1",
             content_type="application/octet-stream",
-            headers={"X-Manual-Backup-Metadata": self.metadata_header({"filename": "failed.cfg"})},
+            headers={"X-Manual-Backup-Metadata": self.metadata_header(
+                {"filename": "failed.cfg", "note": "cambio queda en cola"}
+            )},
         )
         self.assertEqual(status, 202)
         pending = self.versions.get_submission(third["job_id"])
@@ -2636,32 +3224,38 @@ class ManualBackupUIHistoryTests(ManualBackupUIFixture):
             + json.dumps(self.target.id)
             + ";\n"
             + r'''
-const markup = manualVersionRowsMarkup(targetId, history.items);
-const hrefs = history.items.map(item => manualDownloadHref(targetId, item.job_id));
+const markup = manualHistoryMarkup(targetId, history.items);
+const versionLinks = history.items.map(item => `#/manualbackups/${encodeURIComponent(targetId)}/versions/${encodeURIComponent(item.job_id)}`);
 return {
   markup,
-  hrefs,
-  rows: (markup.match(/<tr class="manual-version-row"/g) || []).length,
+  versionLinks,
+  entries: (markup.match(/<li class="manual-snapshot-entry"/g) || []).length,
 };
 '''
         )
         result = run_node_json(self.ui_script(page, body))
-        self.assertEqual(result["rows"], 2)
+        self.assertEqual(result["entries"], 2)
         self.assertEqual(
-            result["hrefs"],
+            result["versionLinks"],
             [
-                f"/api/v1/manual-backup-targets/{self.target.id}/versions/{job_b}/download",
-                f"/api/v1/manual-backup-targets/{self.target.id}/versions/{job_a}/download",
+                f"#/manualbackups/{self.target.id}/versions/{job_b}",
+                f"#/manualbackups/{self.target.id}/versions/{job_a}",
             ],
         )
-        markup_rows = result["markup"].split('<tr class="manual-version-row"')
+        self.assertIn(result["versionLinks"][0], result["markup"])
+        self.assertIn(result["versionLinks"][1], result["markup"])
+        markup_rows = result["markup"].split('<li class="manual-snapshot-entry"')
         first_row, second_row = markup_rows[1], markup_rows[2]
-        # The newest confirmed upload is the first rendered row.
+        # The newest confirmed upload is the first rendered entry; the list
+        # itself carries no download or preview controls.
         self.assertIn("pega.txt", first_row)
         self.assertIn("router.cfg", second_row)
         self.assertIn("operator1", first_row)
         self.assertIn("CHG-1", second_row)
         self.assertIn("antes del cambio", second_row)
+        self.assertNotIn("/download", result["markup"])
+        self.assertNotIn("Ver contenido", result["markup"])
+        self.assertNotIn("Descargar", result["markup"])
         self.assertNotIn("# config pegada a mano", result["markup"])
 
     def test_disabled_target_detail_is_read_only_and_keeps_history(self):
@@ -2712,10 +3306,13 @@ return {
         self.assertIn("legacy.cfg", operator_history)
         self.assertIn("CHG-99", operator_history)
         self.assertIn("congelado", operator_history)
+        # The disabled target's history lists the snapshot with a scoped
+        # version link; content actions stay inside the snapshot route.
         self.assertIn(
-            f'href="/api/v1/manual-backup-targets/{self.disabled_target.id}/versions/ui-disabled-job-1/download"',
+            f'href="#/manualbackups/{self.disabled_target.id}/versions/ui-disabled-job-1"',
             operator_history,
         )
+        self.assertNotIn("/download", operator_history)
         # Operator never sees management controls anywhere.
         self.assertNotIn("manualTargetEditForm", operator_markup)
         self.assertNotIn("manualRetentionRun", operator_markup)

@@ -1876,10 +1876,26 @@ vaultline-worker service status`;
     let manualSubmissionActiveController = null;
     let manualSubmissionActiveTimer = null;
     let manualDetailHistoryRequestSeq = 0;
+    let manualSnapshotDetailRequestSeq = 0;
     let manualSubmissionWatch = { token: 0, targetId: null, timer: null, attempts: 0, activeAttempt: false, activeAttemptToken: null };
+    // Compuerta de subida por destino: una sola subida en vuelo por target;
+    // un segundo clic del mismo destino reutiliza la promesa existente sin
+    // releer el archivo ni reenviar el transporte.
+    let manualSubmissionInFlight = null;
     const MANUAL_PREVIEW_TOO_LARGE = "La vista previa solo cubre archivos de hasta 512 KiB. Usa Descargar para obtener el archivo completo.";
     const MANUAL_PREVIEW_NOT_TEXT = "El archivo no se puede mostrar como texto legible. Descárgalo para revisarlo.";
     const MANUAL_PREVIEW_UNAVAILABLE = "No se pudo cargar la vista previa. Descarga el archivo para revisarlo.";
+    // Nota obligatoria (S3): etiqueta, aviso visible y fallback historical.
+    const MANUAL_NOTE_REQUIRED_LABEL = "¿Qué cambió? (obligatorio)";
+    const MANUAL_NOTE_REQUIRED_MESSAGE = "La nota es obligatoria: describe qué cambió antes de subir la versión.";
+    const MANUAL_NOTE_LEGACY_FALLBACK = "Sin nota registrada";
+    // Espacio de trabajo por snapshot (S4): resolución en vuelo y estados
+    // inmediatos del envío, sin porcentajes inventados ni ids de job.
+    const MANUAL_SNAPSHOT_UNAVAILABLE_MESSAGE = "Este snapshot ya no está disponible: actualiza el historial del destino.";
+    const MANUAL_SUBMISSION_SENDING_MESSAGE = "Enviando archivo…";
+    const MANUAL_PREVIEW_LOADING_MESSAGE = "Cargando contenido…";
+    const MANUAL_SNAPSHOT_SHOW_LABEL = "Ver contenido";
+    const MANUAL_SNAPSHOT_SHOW_BUSY_LABEL = "Cargando…";
     let manualPreviewGeneration = 0;
     let manualPreviewController = null;
 
@@ -1909,33 +1925,35 @@ vaultline-worker service status`;
       }
     }
 
-    function manualVersionRowsMarkup(targetId, versions) {
-      const items = Array.isArray(versions) ? versions : [];
-      if (!items.length) return '<tr><td colspan="6" class="empty-state">Sin versiones confirmadas todavia</td></tr>';
-      return items.map(version => `
-        <tr class="manual-version-row" data-manual-version="${escapeHtml(version.job_id)}">
-          <td class="mono" data-label="Archivo">${escapeHtml(version.filename)}</td>
-          <td data-label="Subido por">${escapeHtml(version.uploader || "")}</td>
-          <td class="mono" data-label="Fecha">${manualVersionTimestamp(version.submitted_at || version.confirmed_at)}</td>
-          <td class="mono" data-label="Ticket">${escapeHtml(version.change_ticket || "—")}</td>
-          <td class="mono" data-label="Nota">${escapeHtml(version.note || "—")}</td>
-          <td>
-            <div class="manual-version-actions">
-              <button type="button" class="btn sm" data-manual-preview="${escapeHtml(version.job_id)}" data-manual-filename="${escapeHtml(version.filename)}" data-manual-confirmed="${escapeHtml(version.confirmed_at || version.submitted_at || "")}">Ver contenido</button>
-              <a class="btn sm" href="${escapeHtml(manualDownloadHref(targetId, version.job_id))}">Descargar</a>
-            </div>
-          </td>
-        </tr>`).join("");
+    function manualSnapshotEntryMarkup(targetId, version) {
+      const note = version && version.note ? String(version.note).trim() : "";
+      const timestamp = manualVersionTimestamp((version && (version.confirmed_at || version.submitted_at)) || "");
+      const uploader = version && version.uploader ? String(version.uploader) : "";
+      const ticket = version && version.change_ticket ? String(version.change_ticket) : "";
+      const metaParts = [timestamp, uploader];
+      if (ticket) metaParts.push(ticket);
+      // Un solo enlace por snapshot confirmado (S4): la vista y descarga del
+      // contenido viven dentro de la ruta del snapshot, no aqui.
+      return `
+        <li class="manual-snapshot-entry"><a class="manual-version-row" href="#/manualbackups/${encodeURIComponent(targetId)}/versions/${encodeURIComponent(version.job_id)}">
+          <span class="manual-snapshot-entry-info">
+            <strong class="manual-snapshot-note">${escapeHtml(note || MANUAL_NOTE_LEGACY_FALLBACK)}</strong>
+            <small class="manual-snapshot-meta">${escapeHtml(metaParts.filter(Boolean).join(" · "))}</small>
+            <small class="manual-snapshot-filename mono">${escapeHtml(version.filename)}</small>
+          </span>
+          <span class="manual-version-open" aria-hidden="true">Abrir <span aria-hidden="true">→</span></span>
+        </a></li>`;
     }
 
-    function manualHistoryTable(targetId, versions) {
+    function manualHistoryMarkup(targetId, versions) {
+      const items = Array.isArray(versions) ? versions : [];
+      const entries = items.length
+        ? items.map(version => manualSnapshotEntryMarkup(targetId, version)).join("")
+        : '<li class="empty-state">Sin versiones confirmadas todavia</li>';
       return `
         <section class="manual-history">
-          <div class="manual-section-head"><h3>Historial de versiones</h3><p class="manual-section-subtitle">Versiones confirmadas, de mas reciente a mas antigua; la descarga entrega el archivo original</p></div>
-          <div class="table-wrap"><div class="sheet"><table class="table manual-versions-table" aria-label="Historial de versiones manuales">
-            <thead><tr><th>Archivo</th><th>Subido por</th><th>Fecha</th><th>Ticket</th><th>Nota</th><th>Acciones</th></tr></thead>
-            <tbody>${manualVersionRowsMarkup(targetId, versions)}</tbody>
-          </table></div></div>
+          <div class="manual-section-head"><h3>Historial de snapshots</h3><p class="manual-section-subtitle">Abre un snapshot para ver su contenido o descargar el original.</p></div>
+          <ul class="manual-snapshot-list">${entries}</ul>
         </section>`;
     }
 
@@ -1948,10 +1966,8 @@ vaultline-worker service status`;
               <div class="field"><label for="manualPasteFilename">Nombre de archivo (para texto pegado)</label><input id="manualPasteFilename" placeholder="config.txt" /></div>
             </div>
             <div class="field full"><label for="manualPasteText">O pega la configuracion</label><textarea id="manualPasteText" style="min-height:120px" placeholder="El contenido pegado se guarda como una version descargable"></textarea><div class="helper">Cuando la versión se confirme, podrás ver el texto o descargar el archivo original desde el historial.</div></div>
-            <div class="form-grid">
-              <div class="field"><label for="manualChangeTicket">Change ticket (opcional)</label><input id="manualChangeTicket" placeholder="CHG-1234" /></div>
-              <div class="field"><label for="manualNote">Nota (opcional)</label><input id="manualNote" /></div>
-            </div>
+            <div class="field full"><label for="manualNote">${MANUAL_NOTE_REQUIRED_LABEL}</label><textarea id="manualNote" required style="min-height:90px" placeholder="Ej.: actualicé los servidores DNS."></textarea><div class="helper">La nota se guarda con la versión; describe qué cambió.</div></div>
+            <div class="field full"><label for="manualChangeTicket">Change ticket (opcional)</label><input id="manualChangeTicket" placeholder="CHG-1234" /></div>
             <div class="helper">Limite por envio: 16 MiB.</div>
             <div class="btn-row"><button type="submit" class="btn primary sm" id="manualUploadSubmit">Subir version</button></div>
             <div id="manualUploadError" class="form-error" role="alert" style="display:none;"></div>
@@ -2062,6 +2078,16 @@ vaultline-worker service status`;
       try { return decodeURIComponent(raw); } catch (_) { return raw; }
     }
 
+    function currentManualDetailVersionId() {
+      // Ruta de snapshot: #/manualbackups/:targetId/versions/:versionId con
+      // identificadores opacos y codificados; sin segmento completo es null.
+      const hash = window.location.hash.replace(/^#\/?/, "");
+      if (!hash.startsWith("manualbackups/")) return null;
+      const segments = hash.slice("manualbackups/".length).split("/");
+      if (segments.length < 3 || segments[1] !== "versions" || !segments[2]) return null;
+      try { return decodeURIComponent(segments[2]); } catch (_) { return segments[2]; }
+    }
+
     function manualDeleteTargetZoneMarkup(target) {
       // Accion de administrador (S2): vive dentro de la Configuración del
       // destino, también para destinos deshabilitados; la guarda real
@@ -2085,17 +2111,52 @@ vaultline-worker service status`;
       return '<a class="manual-detail-crumb" href="#/manualbackups"><span aria-hidden="true">←</span> Todos los destinos manuales</a>';
     }
 
-    function manualPreviewDialogMarkup() {
+    function manualSnapshotDetailCrumbMarkup(target) {
+      // La vuelta del snapshot es el historial del propio destino (S4).
+      return `<a class="manual-detail-crumb" href="#/manualbackups/${encodeURIComponent(target.id)}"><span aria-hidden="true">←</span> Historial de snapshots</a>`;
+    }
+
+    function manualSnapshotDetailMarkup(targetId, version) {
+      const note = version && version.note ? String(version.note).trim() : "";
+      const ticket = version && version.change_ticket ? String(version.change_ticket) : "";
+      // Detalle acotado de un solo snapshot: Ver contenido y Descargar viven
+      // aqui; la vista previa es inline, por textContent, y sin navegación
+      // fuera del mismo origen.
       return `
-        <dialog id="manualPreviewDialog" class="manual-preview-dialog" aria-labelledby="manualPreviewTitle">
-          <div class="manual-preview-head">
-            <h3 id="manualPreviewTitle">Vista previa</h3>
-            <a id="manualPreviewDownload" class="btn sm" href="#" download style="display:none;">Descargar</a>
+        <div class="manual-detail-head">
+          <div class="manual-detail-title">
+            <div class="manual-detail-heading"><span class="pill ok">Snapshot confirmado</span><h2 class="mono">${escapeHtml(version.filename)}</h2></div>
+            <p class="manual-detail-subtitle">Snapshot individual de respaldo manual</p>
           </div>
-          <div id="manualPreviewError" class="form-error" role="alert" style="display:none;"></div>
-          <pre id="manualPreviewBody" class="manual-preview-pre" tabindex="0"></pre>
-          <div class="btn-row"><button type="button" class="btn sm" id="manualPreviewClose">Cerrar</button></div>
-        </dialog>`;
+          <div class="manual-snapshot-actions">
+            <button type="button" class="btn primary sm" id="manualSnapshotShowButton">Ver contenido</button>
+            <a class="btn sm" href="${escapeHtml(manualDownloadHref(targetId, version.job_id))}" download="${escapeHtml(version.filename || "export.cfg")}">Descargar</a>
+          </div>
+        </div>
+        <section class="manual-snapshot-note-panel form-section"><h3>Notas de cambios</h3>
+          <p id="manualSnapshotNote">${escapeHtml(note || MANUAL_NOTE_LEGACY_FALLBACK)}</p>
+          <dl class="manual-snapshot-meta">
+            <div><dt>Fecha</dt><dd>${escapeHtml(manualVersionTimestamp(version.confirmed_at || version.submitted_at))}</dd></div>
+            <div><dt>Subido por</dt><dd>${escapeHtml(version.uploader || "—")}</dd></div>
+            <div><dt>Ticket</dt><dd>${escapeHtml(ticket || "—")}</dd></div>
+            <div><dt>Archivo</dt><dd class="mono">${escapeHtml(version.filename)}</dd></div>
+          </dl>
+        </section>
+        <section class="manual-snapshot-preview form-section"><h3>Contenido del respaldo</h3>
+          <p class="helper" id="manualSnapshotPreviewHint">La vista previa muestra texto legible hasta 512 KiB; Descargar conserva el archivo original.</p>
+          <div id="manualSnapshotPreviewProgress" class="manual-progress" role="status" hidden><span class="snap-spinner-sm" aria-hidden="true"></span><span>${MANUAL_PREVIEW_LOADING_MESSAGE}</span></div>
+          <div id="manualSnapshotPreviewError" class="form-error" role="alert" style="display:none;"></div>
+          <pre id="manualSnapshotPreviewBody" class="manual-preview-pre" tabindex="0" hidden></pre>
+        </section>`;
+    }
+
+    function bindManualSnapshotDetail(targetId, version) {
+      const showButton = document.getElementById("manualSnapshotShowButton");
+      if (showButton && typeof showButton.addEventListener === "function") {
+        showButton.addEventListener("click", () => {
+          void showManualVersionPreview(targetId, version);
+        });
+      }
     }
 
     function manualPreviewFailure(code) {
@@ -2110,29 +2171,9 @@ vaultline-worker service status`;
       return MANUAL_PREVIEW_UNAVAILABLE;
     }
 
-    function abortManualPreview() {
-      manualPreviewGeneration += 1;
-      if (manualPreviewController) {
-        if (typeof manualPreviewController.abort === "function") manualPreviewController.abort();
-        manualPreviewController = null;
-      }
-      const title = document.getElementById("manualPreviewTitle");
-      const body = document.getElementById("manualPreviewBody");
-      const errorBox = document.getElementById("manualPreviewError");
-      const downloadLink = document.getElementById("manualPreviewDownload");
-      if (title) title.textContent = "Vista previa";
-      if (body) body.textContent = "";
-      if (errorBox) { errorBox.textContent = ""; errorBox.style.display = "none"; }
-      if (downloadLink) { downloadLink.style.display = "none"; downloadLink.href = "#"; }
-    }
-
-    function closeManualPreview() {
-      const dialog = document.getElementById("manualPreviewDialog");
-      if (dialog && typeof dialog.close === "function" && dialog.open) dialog.close();
-      abortManualPreview();
-    }
-
     async function loadManualPreviewText(targetId, version) {
+      // Lectura acotada (512 KiB) en streaming por el mismo origen por la
+      // ruta autorizada por version, sin credenciales, registro ni cacheo.
       manualPreviewController = typeof AbortController === "function" ? new AbortController() : null;
       const init = { headers: { Accept: "text/plain, */*;q=0.8" } };
       if (manualPreviewController) init.signal = manualPreviewController.signal;
@@ -2177,66 +2218,100 @@ vaultline-worker service status`;
       return text;
     }
 
+    function abortManualPreview() {
+      manualPreviewGeneration += 1;
+      if (manualPreviewController) {
+        if (typeof manualPreviewController.abort === "function") manualPreviewController.abort();
+        manualPreviewController = null;
+      }
+      resetManualSnapshotPreview();
+    }
+
+    function manualSnapshotPreviewHandles() {
+      return {
+        hint: document.getElementById("manualSnapshotPreviewHint"),
+        progress: document.getElementById("manualSnapshotPreviewProgress"),
+        body: document.getElementById("manualSnapshotPreviewBody"),
+        errorBox: document.getElementById("manualSnapshotPreviewError"),
+        showButton: document.getElementById("manualSnapshotShowButton"),
+      };
+    }
+
+    function resetManualSnapshotPreview() {
+      const handles = manualSnapshotPreviewHandles();
+      if (handles.progress) handles.progress.hidden = true;
+      if (handles.hint) handles.hint.hidden = false;
+      if (handles.body) { handles.body.hidden = true; handles.body.textContent = ""; }
+      if (handles.errorBox) { handles.errorBox.textContent = ""; handles.errorBox.style.display = "none"; }
+      if (handles.showButton) {
+        // El botón iniciador refleja el estado real: ocupado mientras la
+        // vista pendía (visible aun cuando el panel queda bajo del pliegue)
+        // y restaurado en éxito, error o cancelación.
+        handles.showButton.disabled = false;
+        if (typeof handles.showButton.textContent === "string") {
+          handles.showButton.textContent = MANUAL_SNAPSHOT_SHOW_LABEL;
+        }
+        if (typeof handles.showButton.setAttribute === "function") {
+          handles.showButton.setAttribute("aria-busy", "false");
+        }
+      }
+    }
+
+    function restoreManualSnapshotShowButton(handles) {
+      if (!handles || !handles.showButton) return;
+      handles.showButton.disabled = false;
+      if (typeof handles.showButton.textContent === "string") {
+        handles.showButton.textContent = MANUAL_SNAPSHOT_SHOW_LABEL;
+      }
+      if (typeof handles.showButton.setAttribute === "function") {
+        handles.showButton.setAttribute("aria-busy", "false");
+      }
+    }
+
     async function showManualVersionPreview(targetId, version) {
-      const dialog = document.getElementById("manualPreviewDialog");
-      const title = document.getElementById("manualPreviewTitle");
-      const body = document.getElementById("manualPreviewBody");
-      const errorBox = document.getElementById("manualPreviewError");
-      const downloadLink = document.getElementById("manualPreviewDownload");
-      if (!dialog || !body || !version || !version.job_id) return;
+      const handles = manualSnapshotPreviewHandles();
+      const body = handles.body;
+      if (!body || !version || !version.job_id) return;
       // Cancela cualquier vista previa previa (en curso) antes de empezar.
       abortManualPreview();
       const generation = manualPreviewGeneration;
-      if (title) title.textContent = `${version.filename || "versión"} · ${manualVersionTimestamp(version.confirmed_at || version.submitted_at)}`;
+      // La carga es indeterminada y visible desde el clic, sin porcentajes.
+      if (handles.progress) handles.progress.hidden = false;
+      if (handles.hint) handles.hint.hidden = true;
+      if (handles.errorBox) { handles.errorBox.textContent = ""; handles.errorBox.style.display = "none"; }
+      body.hidden = true;
       body.textContent = "";
-      if (errorBox) { errorBox.textContent = ""; errorBox.style.display = "none"; }
-      if (downloadLink) {
-        downloadLink.href = manualDownloadHref(targetId, version.job_id);
-        downloadLink.setAttribute("download", version.filename || "export.cfg");
-        downloadLink.style.display = "";
+      if (handles.showButton) {
+        handles.showButton.disabled = true;
+        if (typeof handles.showButton.textContent === "string") {
+          handles.showButton.textContent = MANUAL_SNAPSHOT_SHOW_BUSY_LABEL;
+        }
+        if (typeof handles.showButton.setAttribute === "function") {
+          handles.showButton.setAttribute("aria-busy", "true");
+        }
       }
-      if (typeof dialog.showModal === "function") dialog.showModal();
       let text;
       try {
         text = await loadManualPreviewText(targetId, version);
       } catch (error) {
         if (error && error.message === "auth") return;
-        if (generation !== manualPreviewGeneration || dialog.open === false) return;
-        if (errorBox) {
-          errorBox.textContent = manualPreviewSafeMessage(error);
-          errorBox.style.display = "";
+        // Respuestas tardías (tras navegar o reabrir otra version) se descartan.
+        if (generation !== manualPreviewGeneration) return;
+        if (handles.progress) handles.progress.hidden = true;
+        if (handles.errorBox) {
+          handles.errorBox.textContent = manualPreviewSafeMessage(error);
+          handles.errorBox.style.display = "";
         }
+        restoreManualSnapshotShowButton(handles);
         return;
       }
-      // Respuestas tardías (tras cerrar o al abrir otra versión) se descartan.
-      if (generation !== manualPreviewGeneration || dialog.open === false) return;
+      if (generation !== manualPreviewGeneration) return;
+      if (document.getElementById("manualSnapshotPreviewBody") !== body) return;
+      if (handles.progress) handles.progress.hidden = true;
+      // Inerte por construcción: textContent, nunca innerHTML.
       body.textContent = text;
-    }
-
-    function bindManualPreviewActions(target, container) {
-      if (!container || typeof container.querySelectorAll !== "function") return;
-      const buttons = container.querySelectorAll("button[data-manual-preview]") || [];
-      buttons.forEach(button => {
-        if (!button || typeof button.addEventListener !== "function" || !button.dataset) return;
-        button.addEventListener("click", () => {
-          void showManualVersionPreview(target.id, {
-            job_id: button.dataset.manualPreview,
-            filename: button.dataset.manualFilename,
-            confirmed_at: button.dataset.manualConfirmed,
-          });
-        });
-      });
-    }
-
-    function bindManualPreviewDialogControls() {
-      const dialog = document.getElementById("manualPreviewDialog");
-      if (dialog && typeof dialog.addEventListener === "function") {
-        dialog.addEventListener("close", abortManualPreview);
-      }
-      const closeButton = document.getElementById("manualPreviewClose");
-      if (closeButton && typeof closeButton.addEventListener === "function") {
-        closeButton.addEventListener("click", closeManualPreview);
-      }
+      body.hidden = false;
+      restoreManualSnapshotShowButton(handles);
     }
 
     function openManualUploadPanel() {
@@ -2457,10 +2532,10 @@ vaultline-worker service status`;
       // confirmacion (generacion por solicitud, un unico camino autoritativo).
       if (seq !== manualDetailHistoryRequestSeq) return false;
       if (currentManualDetailTargetId() !== targetId) return false;
+      if (currentManualDetailVersionId()) return false;
       const container = document.getElementById("manualTargetDetailHistory");
       if (!container) return false;
-      container.innerHTML = manualHistoryTable(targetId, items || []);
-      bindManualPreviewActions({ id: targetId }, container);
+      container.innerHTML = manualHistoryMarkup(targetId, items || []);
       return true;
     }
 
@@ -2502,9 +2577,18 @@ vaultline-worker service status`;
         error.code = "too_large";
         throw error;
       }
+      // Nota obligatoria no vacía (S3): el helper recorta y rechaza en blanco
+      // antes de cualquier transporte; el ticket sigue siendo opcional.
+      const trimmedNote = typeof note === "string" ? note.trim() : "";
+      if (!trimmedNote) {
+        const error = new Error(MANUAL_NOTE_REQUIRED_MESSAGE);
+        error.code = "note_required";
+        throw error;
+      }
+      const trimmedTicket = typeof changeTicket === "string" ? changeTicket.trim() : "";
       const metadata = { filename };
-      if (changeTicket) metadata.change_ticket = changeTicket;
-      if (note) metadata.note = note;
+      if (trimmedTicket) metadata.change_ticket = trimmedTicket;
+      metadata.note = trimmedNote;
       const resp = await fetchImpl(`/api/v1/manual-backup-targets/${encodeURIComponent(targetId)}/submissions`, {
         method: "POST",
         headers: {
@@ -2516,7 +2600,11 @@ vaultline-worker service status`;
       if (resp.status === 401) { window.location.href = "/login"; throw new Error("auth"); }
       const payload = await resp.json().catch(() => ({}));
       if (!resp.ok) {
-        const error = new Error(typeof payload.error === "string" ? payload.error : `${resp.status} ${resp.statusText}`);
+        let message = typeof payload.error === "string" ? payload.error : `${resp.status} ${resp.statusText}`;
+        // El literal del contrato T2 se traduce a un aviso claro en español;
+        // los demas errores del API conservan su mensaje exacto.
+        if (payload.error === "note is required") message = MANUAL_NOTE_REQUIRED_MESSAGE;
+        const error = new Error(message);
         error.status = resp.status;
         throw error;
       }
@@ -2558,6 +2646,47 @@ vaultline-worker service status`;
       if (content && state.currentView === "manualbackups") renderManualBackups(content);
     }
 
+    async function renderManualSnapshotDetail(content, targetId, versionId, isAdmin) {
+      const target = (state.manualTargets || []).find(item => String(item.id) === String(targetId));
+      if (!target) {
+        // Miss uniforme (target ausente o fuera de alcance): el mismo estado
+        // vacío acotado del detalle, sin volcar ningún dato del snapshot.
+        content.innerHTML = `${manualDetailCrumbMarkup()}
+          <div class="helper" role="status">${isAdmin ? "Sin targets manuales" : "Sin targets manuales asignados"}</div>`;
+        return;
+      }
+      // Resolución acotada contra la lista confirmada existente (misma ruta
+      // GET de versiones, sin rutas nuevas); solo la solicitud actual escribe.
+      const seq = ++manualSnapshotDetailRequestSeq;
+      content.innerHTML = `${manualSnapshotDetailCrumbMarkup(target)}
+        <div class="helper" role="status">Cargando snapshot…</div>`;
+      let response = null;
+      try {
+        response = await apiGet(`/api/v1/manual-backup-targets/${encodeURIComponent(targetId)}/versions`);
+      } catch (error) {
+        if (error.message === "auth") return;
+        if (seq !== manualSnapshotDetailRequestSeq) return;
+        content.innerHTML = `${manualSnapshotDetailCrumbMarkup(target)}
+          <div class="helper" role="alert">No se pudo cargar el snapshot: ${escapeHtml(error.message)}</div>`;
+        return;
+      }
+      if (seq !== manualSnapshotDetailRequestSeq) return;
+      if (currentManualDetailTargetId() !== String(targetId)
+        || currentManualDetailVersionId() !== String(versionId)) return;
+      const version = ((response && response.items) || []).find(
+        item => item && String(item.job_id) === String(versionId)
+      );
+      if (!version) {
+        // Miss acotado: sin lectura de bytes ni filtrado de datos; la vuelta
+        // es el historial del destino.
+        content.innerHTML = `${manualSnapshotDetailCrumbMarkup(target)}
+          <div class="helper" role="status">${MANUAL_SNAPSHOT_UNAVAILABLE_MESSAGE}</div>`;
+        return;
+      }
+      content.innerHTML = `${manualSnapshotDetailCrumbMarkup(target)}${manualSnapshotDetailMarkup(targetId, version)}`;
+      bindManualSnapshotDetail(targetId, version);
+    }
+
     async function renderManualTargetDetail(content, targetId, isAdmin) {
       const target = (state.manualTargets || []).find(item => String(item.id) === String(targetId));
       if (!target) {
@@ -2590,9 +2719,7 @@ vaultline-worker service status`;
         <section class="manual-history-zone">
           <div id="manualTargetDetailHistory" class="helper" role="status">Cargando historial...</div>
         </section>
-        ${isAdmin ? manualTargetConfigMarkup(target) : ""}
-        ${manualPreviewDialogMarkup()}`;
-      bindManualPreviewDialogControls();
+        ${isAdmin ? manualTargetConfigMarkup(target) : ""}`;
       bindManualDetail(target);
       // Estado de la última subida al entrar/revisitar (veraz y sin ids de job).
       void startManualSubmissionWatch(target.id, { delayMs: 0 });
@@ -2607,6 +2734,21 @@ vaultline-worker service status`;
       }
     }
 
+    function manualSubmissionSendingMarkup() {
+      // Estado inmediato e indeterminado desde el clic (S2): nunca porcen-
+      // tajes inventados; el watcher lo sustituye por el estado real.
+      return `<div class="manual-progress"><span class="snap-spinner-sm" aria-hidden="true"></span><strong>${MANUAL_SUBMISSION_SENDING_MESSAGE}</strong></div>`;
+    }
+
+    function manualSubmissionRouteMatches(target) {
+      // Identidad exacta del detalle activo (ruta del target, sin segmento
+      // de snapshot): solo con ella se toca la región, el watcher o el
+      // formulario tras un await; navegar a otro destino/snapshot nunca
+      // intercepta su estado.
+      return currentManualDetailTargetId() === String(target.id)
+        && !currentManualDetailVersionId();
+    }
+
     async function handleManualUploadSubmit(target) {
       const form = document.getElementById("manualUploadForm");
       const errorBox = document.getElementById("manualUploadError");
@@ -2616,41 +2758,107 @@ vaultline-worker service status`;
       errorBox.textContent = "";
       errorBox.style.display = "none";
       statusBox.textContent = "";
-      const fileInput = document.getElementById("manualUploadFile");
-      const paste = document.getElementById("manualPasteText");
-      const pasteName = document.getElementById("manualPasteFilename");
-      const ticket = emptyToNull(document.getElementById("manualChangeTicket").value);
-      const note = emptyToNull(document.getElementById("manualNote").value);
-      let bytes = null;
-      let filename = "";
-      try {
-        if (fileInput.files && fileInput.files.length) {
-          const file = fileInput.files[0];
-          bytes = new Uint8Array(await file.arrayBuffer());
-          filename = file.name;
-        } else if (paste.value.length) {
-          bytes = new TextEncoder().encode(paste.value);
-          filename = (pasteName && pasteName.value.trim()) || `manual-${target.name}`;
-        } else {
-          throw new Error("Selecciona un archivo o pega la configuracion antes de subir.");
-        }
-        if (bytes.length > MANUAL_BACKUP_MAX_BYTES) throw new Error(MANUAL_BACKUP_SIZE_MESSAGE);
-        await withBtnLoading(submitBtn, async () => {
+      const noteInput = document.getElementById("manualNote");
+      const note = typeof noteInput.value === "string" ? noteInput.value : "";
+      // Validación antes de cualquier transporte: sin nota nonblank no hay
+      // POST, no cambia ningún estado y el formulario conserva sus datos.
+      if (!note.trim()) {
+        errorBox.textContent = MANUAL_NOTE_REQUIRED_MESSAGE;
+        errorBox.style.display = "";
+        if (noteInput && typeof noteInput.focus === "function") noteInput.focus();
+        const validationError = new Error(MANUAL_NOTE_REQUIRED_MESSAGE);
+        validationError.code = "note_required";
+        throw validationError;
+      }
+      // Compuerta por destino antes de cualquier lectura asincrona: un
+      // segundo clic durante la lectura o el envío no interfiere.
+      const gateKey = String(target.id);
+      if (manualSubmissionInFlight && manualSubmissionInFlight.targetId === gateKey) {
+        return manualSubmissionInFlight.promise;
+      }
+      // La compuerta se instala antes del cuerpo asincrono: el cuerpo corre
+      // sincronamente hasta su primer await (lectura del archivo), asi que
+      // un segundo clic inmediato ya la encuentra ocupada.
+      manualSubmissionInFlight = { targetId: gateKey, promise: null };
+      const uploadPromise = (async () => {
+        const routeMatches = () => manualSubmissionRouteMatches(target);
+        // Estado del boton gestionado localmente: sin alert global; el fallo
+        // se muestra inline sobre el formulario vivo y los datos se conservan.
+        const originalHTML = submitBtn && typeof submitBtn.innerHTML === "string" ? submitBtn.innerHTML : "";
+        const originalDisabled = submitBtn ? Boolean(submitBtn.disabled) : false;
+        const setSubmitting = on => {
+          if (!submitBtn || typeof submitBtn.innerHTML !== "string") return;
+          if (on) {
+            submitBtn.disabled = true;
+            submitBtn.innerHTML = '<span class="btn-spinner"></span> Subiendo…';
+          } else {
+            submitBtn.disabled = originalDisabled;
+            submitBtn.innerHTML = originalHTML;
+          }
+        };
+        try {
+          setSubmitting(true);
+          // Detiene cualquier sondeo antiguo: su refresco no puede competir
+          // contra el envio ni contra un cambio de ruta mientras sube.
+          stopManualSubmissionWatch();
+          // Feedback indeterminado visible antes de leer o enviar (S2), en
+          // la única región de estado; se sustituye por el estado real.
+          setManualSubmissionStatusMarkup(target.id, manualSubmissionSendingMarkup());
+          const fileInput = document.getElementById("manualUploadFile");
+          const paste = document.getElementById("manualPasteText");
+          const pasteName = document.getElementById("manualPasteFilename");
+          const ticket = emptyToNull(document.getElementById("manualChangeTicket").value);
+          let bytes = null;
+          let filename = "";
+          if (fileInput.files && fileInput.files.length) {
+            const file = fileInput.files[0];
+            // Techo 16 MiB rechazado antes de leer cuando el archivo reporta
+            // su tamaño: nada enorme llega a consumir lectura (fallback
+            // post-lectura abajo).
+            if (typeof file.size === "number" && file.size > MANUAL_BACKUP_MAX_BYTES) {
+              throw new Error(MANUAL_BACKUP_SIZE_MESSAGE);
+            }
+            bytes = new Uint8Array(await file.arrayBuffer());
+            filename = file.name;
+          } else if (paste.value.length) {
+            bytes = new TextEncoder().encode(paste.value);
+            filename = (pasteName && pasteName.value.trim()) || `manual-${target.name}`;
+          } else {
+            throw new Error("Selecciona un archivo o pega la configuracion antes de subir.");
+          }
+          if (bytes.length > MANUAL_BACKUP_MAX_BYTES) throw new Error(MANUAL_BACKUP_SIZE_MESSAGE);
           const result = await submitManualBackup(target.id, bytes, filename, ticket, note);
-          if (result && result.job_id) {
-            statusBox.innerHTML = manualJobQueuedMessage("Version subida.", result.job_id);
-            // Feedback externo inmediato (S3): en cola, nunca confirmado y sin
-            // ids de job; reinicia el watcher acotado para esta subida.
+          // La subida ya está aceptada y no se aborta: solo con la identidad
+          // exacta del destino y del formulario vigente se renderiza el
+          // estado en cola, se reinicia el watcher o se limpia el formulario;
+          // navegar a otro destino/snapshot nunca detiene su watcher.
+          if (routeMatches()) {
             renderManualSubmissionStatus(target.id, "pending", { variant: "queued" });
             void startManualSubmissionWatch(target.id, { delayMs: 0 });
+            if (document.getElementById("manualUploadForm") === form) form.reset();
           }
-          form.reset();
           return result;
-        }, "Subiendo...").catch(() => {});
-      } catch (error) {
-        errorBox.textContent = error && error.message ? error.message : "No se pudo subir la version.";
-        errorBox.style.display = "";
-        throw error;
+        } catch (error) {
+          // Estado terminal local: región vacía y aviso inline solo sobre el
+          // formulario vivo; jamás se limpia la región de otro destino.
+          if (routeMatches()) renderManualSubmissionStatus(target.id, null);
+          if (document.getElementById("manualUploadForm") === form) {
+            const inlineError = document.getElementById("manualUploadError") || errorBox;
+            inlineError.textContent = error && error.message ? error.message : "No se pudo subir la version.";
+            inlineError.style.display = "";
+          }
+          throw error;
+        } finally {
+          setSubmitting(false);
+        }
+      })();
+      manualSubmissionInFlight.promise = uploadPromise;
+      try {
+        return await uploadPromise;
+      } finally {
+        if (manualSubmissionInFlight && manualSubmissionInFlight.targetId === gateKey) {
+          manualSubmissionInFlight = null;
+        }
       }
     }
 
@@ -2883,7 +3091,9 @@ vaultline-worker service status`;
       if (form) {
         form.addEventListener("submit", event => {
           event.preventDefault();
-          void handleManualUploadSubmit(target);
+          // Los fallos (validacion o transporte) se muestran inline; sin
+          // rechazos sin gestion y sin reenvios silenciosos.
+          handleManualUploadSubmit(target).catch(() => {});
         });
       }
       const editForm = document.getElementById("manualTargetEditForm");
@@ -2911,11 +3121,21 @@ vaultline-worker service status`;
       stopManualSubmissionWatch();
       const isAdmin = state.currentRole === "admin";
       const detailTargetId = currentManualDetailTargetId();
+      const detailVersionId = currentManualDetailVersionId();
       if (detailTargetId) {
+        if (detailVersionId) {
+          // Ruta acotada de un solo snapshot (S4): resuelto contra la lista
+          // confirmada existente, sin rutas nuevas de backend.
+          await renderManualSnapshotDetail(content, detailTargetId, detailVersionId, isAdmin);
+          return;
+        }
         // Modo detalle: solo ese target (S1/S2); la vuelta es el hash `#/manualbackups`.
+        // Cualquier ruta hermana invalida una resolución de snapshot en vuelo.
+        manualSnapshotDetailRequestSeq += 1;
         await renderManualTargetDetail(content, detailTargetId, isAdmin);
         return;
       }
+      manualSnapshotDetailRequestSeq += 1;
       const rows = (state.manualTargets || []).map(manualTargetRowMarkup).join("")
         || `<tr><td colspan="${isAdmin ? 7 : 3}" class="empty-state">${isAdmin ? "Sin targets manuales" : "Sin targets manuales asignados"}</td></tr>`;
       content.innerHTML = `

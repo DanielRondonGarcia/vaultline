@@ -17,6 +17,14 @@ running server and asserts the manual backups contract:
 - disabled targets render read-only, admin management posts create/PATCH
   payloads with exactly the documented fields, and the retention-run button
   calls the admin-only dispatch route;
+- the detail route (T3 workspace) keeps one semantic breadcrumb, one heading
+  with the target name and state, the upload form behind a single primary
+  ``Nueva version`` trigger, history (``Ver contenido`` + ``Descargar`` per
+  confirmed version) before the admin-only collapsed configuration, the
+  external ``manualTargetSubmissionStatus`` region outside the upload form,
+  and preview that only ever renders the per-version authorized download
+  route as inert ``textContent`` inside a dialog (bounded 512 KiB stream,
+  strict UTF-8, binary/large/error rejections, clear/abort on close);
 - no configuration content, snapshot identities or job log lines are ever
   rendered by the manual backups block.
 """
@@ -122,15 +130,37 @@ def extract(pattern, label, source):
     return match.group(0)
 
 
+def manual_download_route(target_id, job_id):
+    """The existing authorized per-version download route (same origin)."""
+    return f"/api/v1/manual-backup-targets/{target_id}/versions/{job_id}/download"
+
+
 def run_node(script):
-    return subprocess.run(
-        ["node", "--input-type=commonjs", "--eval", script],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        check=False,
-        timeout=40,
-    )
+    """Evaluate one Node script from a temp file instead of ``--eval``.
+
+    Windows bounds a spawned process command line to roughly 32 KiB; the
+    assembled scripts carry the whole extracted manual backups block and
+    grow past that bound as the workspace surface grows.  Evaluation from a
+    file keeps the identical commonjs semantics (the harness prelude opens
+    with ``"use strict"``) and every returned/raised outcome.
+    """
+    handle, script_path = tempfile.mkstemp(prefix="manual-ui-node-", suffix=".js")
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as script_file:
+            script_file.write(script)
+        return subprocess.run(
+            ["node", "--input-type=commonjs", script_path],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+            timeout=40,
+        )
+    finally:
+        try:
+            os.unlink(script_path)
+        except FileNotFoundError:
+            pass
 
 
 def run_node_json(script):
@@ -743,20 +773,39 @@ console.log(JSON.stringify(result));
         # management + history table, never the list or the create accordion.
         detail_markup = result["detailMarkup"]
         self.assertIn("edge-router", detail_markup)
-        self.assertIn('href="#/manualbackups"', detail_markup)
-        self.assertIn("manual-target-meta-table", detail_markup)
-        self.assertIn("worker-a", detail_markup)
-        self.assertIn(self.profile_id, detail_markup)
-        self.assertIn(self.policy_id, detail_markup)
-        self.assertIn("operator1", detail_markup)
+        self.assertIn('class="manual-detail-crumb" href="#/manualbackups"', detail_markup)
+        self.assertIn("manual-detail-head", detail_markup)
+        # Exactly one heading carries the target name next to its state pill.
+        self.assertEqual(detail_markup.count("<h2"), 1)
+        self.assertIn("Habilitado", detail_markup)
+        self.assertIn('id="manualNewVersionButton"', detail_markup)
+        self.assertIn("+ Nueva versión", detail_markup)
+        self.assertIn('id="manualTargetSubmissionStatus"', detail_markup)
+        self.assertIn('<details class="form-section manual-upload-details" id="manualUploadDetails">', detail_markup)
+        self.assertNotIn('id="manualUploadDetails" open', detail_markup)
+        self.assertIn("Subir nueva versión", detail_markup)
         self.assertIn('id="manualUploadForm"', detail_markup)
+        # Workspace order: history first, the admin-only configuration collapsed
+        # and last (no UUID metadata table above the history), then the dialog.
+        history_index = detail_markup.find('id="manualTargetDetailHistory"')
+        config_index = detail_markup.find('id="manualTargetConfigSection"')
+        dialog_index = detail_markup.find('id="manualPreviewDialog"')
+        self.assertTrue(0 <= history_index < config_index < dialog_index)
+        self.assertNotIn("manual-target-meta-table", detail_markup)
+        self.assertIn('<details class="form-section manual-config-details" id="manualTargetConfigSection">', detail_markup)
+        self.assertNotIn('id="manualTargetConfigSection" open', detail_markup)
+        self.assertIn("Almacenamiento", detail_markup)
+        self.assertIn("Retención", detail_markup)
         self.assertIn("manualTargetEditForm", detail_markup)
+        self.assertIn('id="manualUploadForm"', detail_markup)
         self.assertIn("manualTargetDetailHistory", detail_markup)
         self.assertIn("Cargando historial...", detail_markup)
+        self.assertIn('id="manualPreviewDialog"', detail_markup)
         self.assertIn("Sin versiones confirmadas todavia", result["detailHistory"])
         self.assertNotIn("Crear target manual", detail_markup)
         self.assertNotIn("manualTargetCreateForm", detail_markup)
         self.assertNotIn("Targets manuales", detail_markup)
+        self.assertNotIn("Detalle del target manual", detail_markup)
         # Admin miss (absent id): scoped empty state with the back link.
         self.assertIn("Sin targets manuales", result["adminMiss"])
         self.assertIn('href="#/manualbackups"', result["adminMiss"])
@@ -971,6 +1020,560 @@ console.log(JSON.stringify(result));
         self.assertNotIn('href="#/manualbackups"\u2190', list_markup)
         self.assertNotIn("manualTargetEditForm", list_markup)
         self.assertNotIn("manualTargetCreateForm", list_markup)
+
+
+class ManualBackupUIDetailWorkspaceTests(ManualBackupUIFixture):
+    """T3 version workspace: trigger, status region, collapsed config (names)
+    and the same-origin bounded text preview over the authorized route."""
+
+    PREVIEW_NOT_TEXT = "El archivo no se puede mostrar como texto legible. Descárgalo para revisarlo."
+    PREVIEW_TOO_LARGE = "La vista previa solo cubre archivos de hasta 512 KiB. Usa Descargar para obtener el archivo completo."
+    PREVIEW_UNAVAILABLE = "No se pudo cargar la vista previa. Descarga el archivo para revisarlo."
+    PREVIEW_BODY_BYTES = 512 * 1024
+
+    PREVIEW_ENV_JS = r'''
+const dialogHandlers = {};
+let dialogShown = 0;
+const downloadAttrs = {};
+elementsRegistry['manualPreviewDialog'] = fakeElement({
+  showModal: () => { dialogShown += 1; },
+  addEventListener: (type, handler) => { dialogHandlers[type] = handler; },
+});
+elementsRegistry['manualPreviewTitle'] = fakeElement({ textContent: "Vista previa" });
+elementsRegistry['manualPreviewBody'] = fakeElement({ textContent: "" });
+elementsRegistry['manualPreviewError'] = fakeElement({ textContent: "", style: { display: "none" } });
+elementsRegistry['manualPreviewDownload'] = fakeElement({
+  href: "#", style: { display: "none" },
+  setAttribute: (name, value) => { downloadAttrs[name] = value; },
+});
+'''
+
+    def run_preview(self, page, target_id, job_id, filename, confirmed_at, stub_js, tail=""):
+        body = "\n".join(
+            (
+                "state.currentRole = 'operator';",
+                "state.manualTargets = [{ id: " + json.dumps(target_id) + ", name: 'edge-router', enabled: true }];",
+                "apiRouter = () => ({ items: [] });",
+                self.PREVIEW_ENV_JS,
+                stub_js,
+                "const result = await showManualVersionPreview("
+                + json.dumps(target_id)
+                + ", "
+                + json.dumps({"job_id": job_id, "filename": filename, "confirmed_at": confirmed_at})
+                + ");",
+                tail or "void result;",
+                "return {",
+                "  fetchCalls, dialogShown, downloadAttrs, windowHref: window.location.href,",
+                "  title: elementsRegistry['manualPreviewTitle'].textContent,",
+                "  text: elementsRegistry['manualPreviewBody'].textContent,",
+                "  previewInnerHTML: elementsRegistry['manualPreviewBody'].innerHTML,",
+                "  errorText: elementsRegistry['manualPreviewError'].textContent,",
+                "  errorDisplay: elementsRegistry['manualPreviewError'].style.display,",
+                "  downloadHref: elementsRegistry['manualPreviewDownload'].href,",
+                "  downloadDisplay: elementsRegistry['manualPreviewDownload'].style.display,",
+                "  streamState: globalThis.__stream || null,",
+                "};",
+            )
+        )
+        return run_node_json(self.ui_script(page, body))
+
+    def stream_stub(self, chunks_js, capture="streamCapture"):
+        return (
+            "const fetchCalls = [];"
+            "globalThis.__stream = { cancelled: false, reads: 0 };"
+            "const " + capture + " = globalThis.__stream;"
+            "globalThis.fetch = async (path, init) => {"
+            "  fetchCalls.push({ path, signalGiven: !!(init && init.signal) });"
+            "  return { ok: true, status: 200, body: { getReader: () => ({"
+            "    read: async () => { const list = " + chunks_js + ";"
+            "      if (" + capture + ".reads >= list.length) return { done: true };"
+            "      " + capture + ".reads += 1;"
+            "      return { done: false, value: list[" + capture + ".reads - 1] }; },"
+            "    cancel: async () => { " + capture + ".cancelled = true; },"
+            "  }) } };"
+            "};"
+        )
+
+    def test_detail_workspace_keeps_one_heading_history_first_and_admin_config_last(self):
+        self.require_node()
+        page = self.ui_page("admin1")
+        targets_json = json.dumps([
+            {"id": self.target.id, "name": "edge-router", "enabled": True,
+             "worker_id": "worker-a", "storage_profile_id": self.profile_id,
+             "retention_policy_id": self.policy_id, "allowed_usernames": ["operator1"]},
+        ])
+        script = self.ui_script(
+            page,
+            "\n".join(
+                (
+                    "window.location.hash = '#/manualbackups/' + " + json.dumps(self.target.id) + ";",
+                    "state.manualTargets = JSON.parse(" + json.dumps(targets_json) + ");",
+                    "apiRouter = () => ({ items: [] });",
+                    "await renderManualBackups(contentElement);",
+                    "const detailMarkup = contentElement.innerHTML;",
+                    "window.location.hash = '#/manualbackups/absent-id';",
+                    "await renderManualBackups(contentElement);",
+                    "const adminMiss = contentElement.innerHTML;",
+                    "const detailHistory = elementsRegistry['manualTargetDetailHistory'].innerHTML;",
+                    "return { detailMarkup, adminMiss, detailHistory, alerts };",
+                )
+            ),
+        ).replace("const alert = () => {};", ManualBackupUIDetailRouteTests.ALERT_COLLECTOR, 1)
+        result = run_node_json(script)
+        self.assertEqual(result["alerts"], [])
+        markup = result["detailMarkup"]
+        # The back/breadcrumb is the first element, semantic and left placed.
+        self.assertTrue(markup.startswith('<a class="manual-detail-crumb" href="#/manualbackups">'))
+        self.assertIn("Todos los destinos manuales", markup)
+        self.assertIn('<span aria-hidden="true">←</span>', markup)
+        # One heading block with the target name and its state together.
+        self.assertIn('class="manual-detail-title"', markup)
+        self.assertIn('class="manual-detail-heading"', markup)
+        self.assertEqual(markup.count("<h2"), 1)
+        order = [markup.index(name) for name in (
+            'class="manual-detail-head"',
+            'id="manualTargetSubmissionStatus"',
+            'id="manualUploadDetails"',
+            'id="manualTargetDetailHistory"',
+            'id="manualTargetConfigSection"',
+            'id="manualPreviewDialog"',
+        )]
+        self.assertEqual(order, sorted(order))
+
+    def test_submission_status_region_stays_outside_the_upload_form(self):
+        self.require_node()
+        page = self.ui_page("operator1")
+        targets_json = json.dumps([{"id": self.target.id, "name": "edge-router", "enabled": True}])
+        script = self.ui_script(
+            page,
+            "\n".join(
+                (
+                    "window.location.hash = '#/manualbackups/' + " + json.dumps(self.target.id) + ";",
+                    "state.manualTargets = JSON.parse(" + json.dumps(targets_json) + ");",
+                    "apiRouter = () => ({ items: [] });",
+                    "await renderManualBackups(contentElement);",
+                    "const enabledMarkup = contentElement.innerHTML;",
+                    "state.manualTargets = [{ id: " + json.dumps(self.disabled_target.id) + ", name: 'legacy-router', enabled: false }];",
+                    "window.location.hash = '#/manualbackups/' + " + json.dumps(self.disabled_target.id) + ";",
+                    "await renderManualBackups(contentElement);",
+                    "const disabledMarkup = contentElement.innerHTML;",
+                    "return { enabledMarkup, disabledMarkup };",
+                )
+            ),
+        )
+        result = run_node_json(script)
+        for markup in (result["enabledMarkup"], result["disabledMarkup"]):
+            self.assertEqual(markup.count('id="manualTargetSubmissionStatus"'), 1)
+            form_start = markup.find('<form id="manualUploadForm"')
+            if form_start != -1:
+                form_end = markup.find("</form>", form_start)
+                region_index = markup.find('id="manualTargetSubmissionStatus"')
+                self.assertFalse(form_start < region_index < form_end)
+        self.assertIn('class="manual-submission-status"', result["enabledMarkup"])
+
+    def test_admin_config_prefers_names_over_raw_ids_when_names_are_available(self):
+        self.require_node()
+        page = self.ui_page("admin1")
+        profile = {"id": "prof-aa11", "name": "Rclone Sede Norte"}
+        policy = {"id": "pol-bb22", "name": "Mensual"}
+        worker = {"id": "worker-9f2", "hostname": "sede-norte-worker", "status": "online"}
+        target = {
+            "id": "target-cc33", "name": "edge-router", "enabled": True,
+            "worker_id": worker["id"], "storage_profile_id": profile["id"],
+            "retention_policy_id": policy["id"], "allowed_usernames": ["operator1"],
+        }
+        script = self.ui_script(
+            page,
+            "\n".join(
+                (
+                    "state.currentRole = 'admin';",
+                    "state.storageProfiles = JSON.parse(" + json.dumps(json.dumps([profile])) + ");",
+                    "state.retentionPolicies = JSON.parse(" + json.dumps(json.dumps([policy])) + ");",
+                    "state.workers = JSON.parse(" + json.dumps(json.dumps([worker])) + ");",
+                    "state.manualTargets = JSON.parse(" + json.dumps(json.dumps([target])) + ");",
+                    "apiRouter = () => ({ items: [] });",
+                    "window.location.hash = '#/manualbackups/' + " + json.dumps(target["id"]) + ";",
+                    "await renderManualBackups(contentElement);",
+                    "const markup = contentElement.innerHTML;",
+                    "const metaStart = markup.indexOf('class=\"manual-config-meta\"');",
+                    "const metaEnd = markup.indexOf('id=\"manualTargetEditForm\"');",
+                    "return { markup, meta: metaStart === -1 || metaEnd === -1 ? '' : markup.slice(metaStart, metaEnd) };",
+                )
+            ),
+        )
+        result = run_node_json(script)
+        markup = result["markup"]
+        meta = result["meta"]
+        self.assertIn("Rclone Sede Norte", meta)
+        self.assertIn("Mensual", meta)
+        self.assertIn("sede-norte-worker", meta)
+        self.assertIn("Ejecutor", meta)
+        self.assertIn("Usuarios autorizados", meta)
+        self.assertIn("operator1", meta)
+        for raw in ("prof-aa11", "pol-bb22", "worker-9f2"):
+            self.assertNotIn(raw, meta)
+        history_index = markup.find('id="manualTargetDetailHistory"')
+        config_index = markup.find('id="manualTargetConfigSection"')
+        self.assertTrue(0 <= history_index < config_index)
+        self.assertNotIn("manual-target-meta-table", markup)
+
+    def test_nueva_version_trigger_opens_the_same_upload_form(self):
+        self.require_node()
+        page = self.ui_page("operator1")
+        targets_json = json.dumps([{"id": self.target.id, "name": "edge-router", "enabled": True}])
+        script = self.ui_script(
+            page,
+            "\n".join(
+                (
+                    "state.currentRole = 'operator';",
+                    "state.manualTargets = JSON.parse(" + json.dumps(targets_json) + ");",
+                    "apiRouter = () => ({ items: [] });",
+                    "const triggerHandlers = [];",
+                    "let focused = false;",
+                    "elementsRegistry['manualNewVersionButton'] = fakeElement({",
+                    "  addEventListener: (type, handler) => { if (type === 'click') triggerHandlers.push(handler); },",
+                    "});",
+                    "const firstField = fakeElement({ focus: () => { focused = true; } });",
+                    "elementsRegistry['manualUploadDetails'] = fakeElement({",
+                    "  open: false, querySelector: () => firstField,",
+                    "  scrollIntoView: () => {},",
+                    "});",
+                    "window.location.hash = '#/manualbackups/' + " + json.dumps(self.target.id) + ";",
+                    "await renderManualBackups(contentElement);",
+                    "const attached = triggerHandlers.length;",
+                    "if (triggerHandlers[0]) triggerHandlers[0]();",
+                    "return { attached, focused, open: elementsRegistry['manualUploadDetails'].open };",
+                )
+            ),
+        )
+        result = run_node_json(script)
+        self.assertEqual(result["attached"], 1)
+        self.assertTrue(result["open"])
+        self.assertTrue(result["focused"])
+
+    def test_preview_fetches_only_on_explicit_row_click(self):
+        self.seed_confirmed_version()
+        history = self.history_for(self.target.id, actor="operator1")
+        version = history["items"][0]
+        self.require_node()
+        page = self.ui_page("operator1")
+        version_json = json.dumps(version)
+        stub = self.stream_stub(
+            "[new TextEncoder().encode(" + json.dumps("hostname edge-router") + ")]",
+        )
+        script = self.ui_script(
+            page,
+            "\n".join(
+                (
+                    "state.currentRole = 'operator';",
+                    "state.manualTargets = [{ id: " + json.dumps(self.target.id) + ", name: 'edge-router', enabled: true }];",
+                    "apiRouter = () => (" + json.dumps(history) + ");",
+                    self.PREVIEW_ENV_JS,
+                    "let rowClickHandler = null;",
+                    "const rowButton = fakeElement({",
+                    "  dataset: " + json.dumps({
+                        "manualPreview": version["job_id"],
+                        "manualFilename": version["filename"],
+                        "manualConfirmed": version.get("confirmed_at") or "",
+                    }) + ",",
+                    "  addEventListener: (type, handler) => { if (type === 'click') rowClickHandler = handler; },",
+                    "});",
+                    "elementsRegistry['manualTargetDetailHistory'] = fakeElement({",
+                    "  querySelectorAll: selector => (selector === 'button[data-manual-preview]' ? [rowButton] : []),",
+                    "});",
+                    stub,
+                    "window.location.hash = '#/manualbackups/' + " + json.dumps(self.target.id) + ";",
+                    "await renderManualBackups(contentElement);",
+                    "const rowMarkup = elementsRegistry['manualTargetDetailHistory'].innerHTML;",
+                    "const callsBeforeClick = fetchCalls.length;",
+                    "void rowClickHandler();",
+                    "await new Promise(resolve => setTimeout(resolve, 10));",
+                    "return { rowMarkup, callsBeforeClick, fetchCalls, dialogShown,",
+                    "  text: elementsRegistry['manualPreviewBody'].textContent };",
+                )
+            ),
+        )
+        result = run_node_json(script)
+        self.assertIn("Ver contenido", result["rowMarkup"])
+        route = manual_download_route(self.target.id, version["job_id"])
+        self.assertIn('href="' + route + '"', result["rowMarkup"])
+        self.assertEqual(result["callsBeforeClick"], 0)
+        self.assertEqual([call["path"] for call in result["fetchCalls"]],
+                         [manual_download_route(self.target.id, version["job_id"])])
+        self.assertEqual(result["dialogShown"], 1)
+        self.assertEqual(result["text"], "hostname edge-router")
+
+    def seed_confirmed_version(self):
+        record = ManualBackupVersionRecord(
+            job_id="ui-preview-job-1",
+            target_id=self.target.id,
+            uploader_username="operator1",
+            filename="detail.cfg",
+            repository_fingerprint=resolve_manual_backup_repository_identity(
+                self.targets_service, self.target
+            ),
+            submitted_at=datetime.now(timezone.utc) - timedelta(seconds=10),
+            change_ticket="CHG-71",
+        )
+        self.versions.register(record)
+        self.versions.confirm(record.job_id, SNAPSHOT_A, datetime.now(timezone.utc))
+
+    def test_preview_uses_the_authorized_route_and_renders_text_via_textcontent(self):
+        self.seed_confirmed_version()
+        history = self.history_for(self.target.id, actor="operator1")
+        version = history["items"][0]
+        self.require_node()
+        page = self.ui_page("operator1")
+        inert = 'hostname edge-router\nvlan 10\nline "<script>alert(1)</script>" &amp; <b>not html</b>'
+        stub = self.stream_stub("[new TextEncoder().encode(" + json.dumps(inert) + ")]")
+        result = self.run_preview(
+            page, self.target.id, version["job_id"], version["filename"], version["confirmed_at"], stub,
+        )
+        route = manual_download_route(self.target.id, version["job_id"])
+        self.assertEqual([call["path"] for call in result["fetchCalls"]], [route])
+        self.assertTrue(result["fetchCalls"][0]["signalGiven"])
+        self.assertEqual(result["dialogShown"], 1)
+        self.assertIn("detail.cfg", result["title"])
+        # Inert literal rendering: textContent only, never innerHTML.
+        self.assertEqual(result["text"], inert)
+        self.assertEqual(result["previewInnerHTML"], "")
+        self.assertEqual(result["errorDisplay"], "none")
+        self.assertEqual(result["downloadHref"], route)
+        self.assertNotEqual(result["downloadDisplay"], "none")
+        self.assertEqual(result["downloadAttrs"], {"download": "detail.cfg"})
+
+    def test_preview_streams_utf8_across_chunk_boundaries(self):
+        self.require_node()
+        page = self.ui_page("operator1")
+        text = "línea ñ áé — config"
+        data = text.encode("utf-8")
+        split = data.find("ñ".encode("utf-8")) + 1  # split mid multi-byte sequence
+        chunks = "[new Uint8Array(" + json.dumps(list(data[:split])) + "), new Uint8Array(" + json.dumps(list(data[split:])) + ")]"
+        stub = self.stream_stub(chunks)
+        result = self.run_preview(
+            page, self.target.id, "job-utf8-1", "utf8.cfg", "", stub,
+        )
+        self.assertEqual(result["text"], text)
+        self.assertEqual(result["errorText"], "")
+        self.assertEqual(result["errorDisplay"], "none")
+
+    def test_preview_rejects_binary_and_control_character_files_with_safe_message(self):
+        self.require_node()
+        page = self.ui_page("operator1")
+        route = manual_download_route(self.target.id, "job-bin-1")
+        for label, bytes_list in (
+            ("nul", [0]),
+            ("bell", [97, 7, 98, 10]),
+            ("invalid_utf8", [195, 40]),
+        ):
+            stub = self.stream_stub("[new Uint8Array(" + json.dumps(bytes_list) + ")]")
+            result = self.run_preview(
+                page, self.target.id, "job-bin-1", "bin.cfg", "", stub,
+            )
+            self.assertEqual(result["fetchCalls"][0]["path"], route)
+            self.assertEqual(result["errorText"], self.PREVIEW_NOT_TEXT, label)
+            self.assertNotEqual(result["errorDisplay"], "none")
+            self.assertEqual(result["text"], "", label)
+            self.assertEqual(result["previewInnerHTML"], "", label)
+            # Download stays available next to the rejection.
+            self.assertEqual(result["downloadHref"], route)
+            self.assertNotEqual(result["downloadDisplay"], "none")
+
+    def test_preview_cancels_the_stream_at_512_kib_with_safe_message(self):
+        self.require_node()
+        page = self.ui_page("operator1")
+        chunk = b"a" * 65536
+        chunks_js = "[" + ", ".join(
+            "new Uint8Array(" + json.dumps(list(chunk)) + ")" for _ in range(9)
+        ) + "]"  # 576 KiB total: crosses the 512 KiB bound during chunk 9
+        stub = self.stream_stub(chunks_js)
+        result = self.run_preview(
+            page, self.target.id, "job-big-1", "big.cfg", "", stub,
+        )
+        stream_state = result["streamState"]
+        self.assertTrue(stream_state["cancelled"])
+        self.assertGreaterEqual(stream_state["reads"], 9)
+        self.assertIn("512 KiB", result["errorText"])
+        self.assertEqual(result["errorText"], self.PREVIEW_TOO_LARGE)
+        self.assertEqual(result["text"], "")
+        self.assertNotEqual(result["downloadDisplay"], "none")
+
+    def test_preview_http_and_auth_failures_show_safe_messages(self):
+        self.require_node()
+        page = self.ui_page("operator1")
+        route = manual_download_route(self.target.id, "job-err-1")
+        denied_stub = (
+            "const fetchCalls = [];"
+            "globalThis.fetch = async (path, init) => {"
+            "  fetchCalls.push({ path, signalGiven: !!(init && init.signal) });"
+            "  return { ok: false, status: 403, statusText: 'Forbidden' };"
+            "};"
+        )
+        result = self.run_preview(
+            page, self.target.id, "job-err-1", "detail.cfg", "", denied_stub,
+        )
+        self.assertEqual(result["errorText"], self.PREVIEW_UNAVAILABLE)
+        self.assertNotIn("403", result["errorText"])
+        self.assertEqual(result["text"], "")
+        self.assertNotEqual(result["downloadDisplay"], "none")
+        auth_stub = (
+            "const fetchCalls = [];"
+            "globalThis.fetch = async (path, init) => {"
+            "  fetchCalls.push({ path, signalGiven: !!(init && init.signal) });"
+            "  return { ok: false, status: 401, statusText: 'Unauthorized' };"
+            "};"
+        )
+        result = self.run_preview(
+            page, self.target.id, "job-err-1", "detail.cfg", "", auth_stub,
+        )
+        self.assertEqual(result["windowHref"], "/login")
+        self.assertEqual(result["errorText"], "")
+        self.assertEqual(result["downloadHref"], route)
+
+    def test_preview_close_clears_content_and_ignores_stale_responses(self):
+        self.seed_confirmed_version()
+        history = self.history_for(self.target.id, actor="operator1")
+        version = history["items"][0]
+        self.require_node()
+        page = self.ui_page("operator1")
+        version_json = json.dumps(version)
+        stale_stub = (
+            "const fetchCalls = []; const streamCapture = { cancelled: false, reads: 0 };"
+            "let settleFirst = null;"
+            "globalThis.fetch = async (path, init) => {"
+            "  fetchCalls.push({ path, signalGiven: !!(init && init.signal) });"
+            "  return { ok: true, status: 200, body: { getReader: () => ({"
+            "    read: async () => { streamCapture.reads += 1;"
+            "      if (streamCapture.reads === 1) return new Promise(resolve => { settleFirst = resolve; });"
+            "      return { done: true }; },"
+            "    cancel: async () => { streamCapture.cancelled = true; },"
+            "  }) } };"
+            "};"
+        )
+        script = self.ui_script(
+            page,
+            "\n".join(
+                (
+                    "state.currentRole = 'operator';",
+                    "state.manualTargets = [{ id: " + json.dumps(self.target.id) + ", name: 'edge-router', enabled: true }];",
+                    "apiRouter = () => (" + json.dumps(history) + ");",
+                    self.PREVIEW_ENV_JS,
+                    "let rowClickHandler = null;",
+                    "const rowButton = fakeElement({",
+                    "  dataset: " + json.dumps({
+                        "manualPreview": version["job_id"],
+                        "manualFilename": version["filename"],
+                        "manualConfirmed": version.get("confirmed_at") or "",
+                    }) + ",",
+                    "  addEventListener: (type, handler) => { if (type === 'click') rowClickHandler = handler; },",
+                    "});",
+                    "elementsRegistry['manualTargetDetailHistory'] = fakeElement({",
+                    "  querySelectorAll: selector => (selector === 'button[data-manual-preview]' ? [rowButton] : []),",
+                    "});",
+                    stale_stub,
+                    "window.location.hash = '#/manualbackups/' + " + json.dumps(self.target.id) + ";",
+                    "await renderManualBackups(contentElement);",
+                    "void rowClickHandler();",
+                    "await new Promise(resolve => setTimeout(resolve, 5));",
+                    "const shownBeforeClose = dialogShown;",
+                    "dialogHandlers.close();",
+                    "settleFirst({ done: false, value: new TextEncoder().encode('<b>stale</b>') });",
+                    "await new Promise(resolve => setTimeout(resolve, 15));",
+                    "return { shownBeforeClose, fetchCalls, dialogShown,",
+                    "  title: elementsRegistry['manualPreviewTitle'].textContent,",
+                    "  text: elementsRegistry['manualPreviewBody'].textContent,",
+                    "  errorText: elementsRegistry['manualPreviewError'].textContent,",
+                    "  errorDisplay: elementsRegistry['manualPreviewError'].style.display,",
+                    "  downloadDisplay: elementsRegistry['manualPreviewDownload'].style.display };",
+                )
+            ),
+        )
+        result = run_node_json(script)
+        self.assertEqual(result["shownBeforeClose"], 1)
+        self.assertEqual(result["dialogShown"], 1, "close never reopens the dialog")
+        self.assertEqual(result["title"], "Vista previa")
+        self.assertEqual(result["text"], "", "stale responses never render after close")
+        self.assertEqual(result["errorText"], "")
+        self.assertEqual(result["errorDisplay"], "none")
+        self.assertEqual(result["downloadDisplay"], "none")
+
+    def test_preview_aborts_on_route_exit_from_the_detail(self):
+        self.seed_confirmed_version()
+        history = self.history_for(self.target.id, actor="operator1")
+        version = history["items"][0]
+        self.require_node()
+        page = self.ui_page("operator1")
+        route = manual_download_route(self.target.id, version["job_id"])
+        stale_stub = (
+            "const fetchCalls = [];"
+            "let settleFirst = null; let readCalls = 0;"
+            "globalThis.fetch = async (path, init) => {"
+            "  fetchCalls.push({ path });"
+            "  return { ok: true, status: 200, body: { getReader: () => ({"
+            "    read: async () => { readCalls += 1;"
+            "      if (readCalls === 1) return new Promise(resolve => { settleFirst = resolve; });"
+            "      return { done: true }; },"
+            "    cancel: async () => {},"
+            "  }) } };"
+            "};"
+        )
+        script = self.ui_script(
+            page,
+            "\n".join(
+                (
+                    "state.currentRole = 'operator';",
+                    "state.manualTargets = [{ id: " + json.dumps(self.target.id) + ", name: 'edge-router', enabled: true }];",
+                    "apiRouter = () => (" + json.dumps(history) + ");",
+                    self.PREVIEW_ENV_JS,
+                    "let rowClickHandler = null;",
+                    "const rowButton = fakeElement({",
+                    "  dataset: " + json.dumps({
+                        "manualPreview": version["job_id"],
+                        "manualFilename": version["filename"],
+                        "manualConfirmed": version.get("confirmed_at") or "",
+                    }) + ",",
+                    "  addEventListener: (type, handler) => { if (type === 'click') rowClickHandler = handler; },",
+                    "});",
+                    "elementsRegistry['manualTargetDetailHistory'] = fakeElement({",
+                    "  querySelectorAll: selector => (selector === 'button[data-manual-preview]' ? [rowButton] : []),",
+                    "});",
+                    stale_stub,
+                    "window.location.hash = '#/manualbackups/' + " + json.dumps(self.target.id) + ";",
+                    "await renderManualBackups(contentElement);",
+                    "void rowClickHandler();",
+                    "await new Promise(resolve => setTimeout(resolve, 5));",
+                    "const routeCalls = fetchCalls.slice();",
+                    "window.location.hash = '#/manualbackups';",
+                    "await renderManualBackups(contentElement);",
+                    "const listMarkup = contentElement.innerHTML;",
+                    "settleFirst({ done: false, value: new TextEncoder().encode('<b>stale</b>') });",
+                    "await new Promise(resolve => setTimeout(resolve, 15));",
+                    "return { routeCalls, listMarkup,",
+                    "  text: elementsRegistry['manualPreviewBody'].textContent,",
+                    "  errorText: elementsRegistry['manualPreviewError'].textContent };",
+                )
+            ),
+        )
+        result = run_node_json(script)
+        self.assertEqual([call["path"] for call in result["routeCalls"]],
+                         [route])
+        self.assertIn("Targets manuales", result["listMarkup"])
+        self.assertEqual(result["text"], "", "route exit aborts the in-flight preview")
+        self.assertEqual(result["errorText"], "")
+
+    def test_preview_never_uses_iframes_blob_urls_or_remote_navigation(self):
+        page = self.ui_page("admin1")
+        block = extract(UI_EXTRACTS["manual_block"], "manual block", page)
+        for forbidden in (
+            "<iframe", "iframe", "srcdoc", "createObjectURL", "new Blob", "Blob(",
+            "document.write", "window.open", "http://", "https://", "target=\"_blank\"",
+        ):
+            self.assertNotIn(forbidden, block)
+        # The preview reads only the existing authorized per-version route and
+        # renders through textContent.
+        self.assertIn("fetch(manualDownloadHref(targetId, version.job_id)", block)
+        self.assertIn("body.textContent = text", block)
+        self.assertNotIn('manualPreviewBody").innerHTML', block)
 
 
 class ManualBackupUIUploadTests(ManualBackupUIFixture):
@@ -1365,11 +1968,21 @@ return {
         self.assertIn("manualRetentionRun", admin_markup)
         self.assertIn(" disabled", admin_markup)
         # The disabled detail is reachable via its hash route and read-only:
-        # back link to the list, no upload form (no submit), admin meta still
-        # visible only for the admin role.
-        self.assertIn('href="#/manualbackups"', operator_markup)
-        self.assertIn("manual-target-meta-table", admin_markup)
+        # crumb back to the list, no upload form or version trigger (no submit),
+        # admin configuration collapsed after the history and visible only for
+        # the admin role.
+        self.assertIn('class="manual-detail-crumb" href="#/manualbackups"', operator_markup)
+        self.assertNotIn('id="manualNewVersionButton"', operator_markup)
+        self.assertNotIn('id="manualUploadForm"', operator_markup)
+        self.assertNotIn('id="manualUploadDetails"', operator_markup)
+        self.assertIn('id="manualTargetSubmissionStatus"', operator_markup)
+        self.assertIn('id="manualTargetConfigSection"', admin_markup)
+        self.assertNotIn('id="manualTargetConfigSection" open', admin_markup)
         self.assertIn("worker-a", admin_markup)
+        history_index = admin_markup.find('id="manualTargetDetailHistory"')
+        config_index = admin_markup.find('id="manualTargetConfigSection"')
+        self.assertTrue(0 <= history_index < config_index)
+        self.assertNotIn("manual-target-meta-table", admin_markup)
         self.assertNotIn("manual-target-meta-table", operator_markup)
         self.assertNotIn("manualTargetCreateForm", admin_markup)
         self.assertNotIn('id="manualUploadForm"', operator_markup)

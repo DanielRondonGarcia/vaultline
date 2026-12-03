@@ -1856,6 +1856,14 @@ vaultline-worker service status`;
     // identidades de repositorio o snapshot.
     const MANUAL_BACKUP_MAX_BYTES = 16 * 1024 * 1024;
     const MANUAL_BACKUP_SIZE_MESSAGE = "El archivo supera el limite de 16 MiB por export manual.";
+    // Vista previa acotada: mismo origen, ruta autorizada por version, sin
+    // almacenamiento ni registro del contenido (riesgo 2 de T3).
+    const MANUAL_PREVIEW_MAX_BYTES = 512 * 1024;
+    const MANUAL_PREVIEW_TOO_LARGE = "La vista previa solo cubre archivos de hasta 512 KiB. Usa Descargar para obtener el archivo completo.";
+    const MANUAL_PREVIEW_NOT_TEXT = "El archivo no se puede mostrar como texto legible. Descárgalo para revisarlo.";
+    const MANUAL_PREVIEW_UNAVAILABLE = "No se pudo cargar la vista previa. Descarga el archivo para revisarlo.";
+    let manualPreviewGeneration = 0;
+    let manualPreviewController = null;
 
     function manualTargetStatusPill(target) {
       return target.enabled
@@ -1877,22 +1885,29 @@ vaultline-worker service status`;
           <td class="mono">${fmtDate(version.submitted_at || version.confirmed_at)}</td>
           <td class="mono">${escapeHtml(version.change_ticket || "—")}</td>
           <td class="mono">${escapeHtml(version.note || "—")}</td>
-          <td><a class="btn sm" href="${escapeHtml(manualDownloadHref(targetId, version.job_id))}">Descargar</a></td>
+          <td>
+            <div class="manual-version-actions">
+              <button type="button" class="btn sm" data-manual-preview="${escapeHtml(version.job_id)}" data-manual-filename="${escapeHtml(version.filename)}" data-manual-confirmed="${escapeHtml(version.confirmed_at || version.submitted_at || "")}">Ver contenido</button>
+              <a class="btn sm" href="${escapeHtml(manualDownloadHref(targetId, version.job_id))}">Descargar</a>
+            </div>
+          </td>
         </tr>`).join("");
     }
 
     function manualHistoryTable(targetId, versions) {
       return `
-        <div class="page-header"><div><h2>Historial de versiones</h2><div class="subtitle">Versiones confirmadas, de mas reciente a mas antigua; la descarga entrega el archivo original</div></div></div>
-        <div class="table-wrap"><div class="sheet"><table class="table manual-versions-table" aria-label="Historial de versiones manuales">
-          <thead><tr><th>Archivo</th><th>Subido por</th><th>Fecha</th><th>Ticket</th><th>Nota</th><th>Descargar</th></tr></thead>
-          <tbody>${manualVersionRowsMarkup(targetId, versions)}</tbody>
-        </table></div></div>`;
+        <section class="manual-history">
+          <div class="manual-section-head"><h3>Historial de versiones</h3><p class="manual-section-subtitle">Versiones confirmadas, de mas reciente a mas antigua; la descarga entrega el archivo original</p></div>
+          <div class="table-wrap"><div class="sheet"><table class="table manual-versions-table" aria-label="Historial de versiones manuales">
+            <thead><tr><th>Archivo</th><th>Subido por</th><th>Fecha</th><th>Ticket</th><th>Nota</th><th>Acciones</th></tr></thead>
+            <tbody>${manualVersionRowsMarkup(targetId, versions)}</tbody>
+          </table></div></div>
+        </section>`;
     }
 
     function manualUploadFormMarkup() {
       return `
-        <details class="form-section"><summary>Subir nuevo export</summary><div class="form-body">
+        <details class="form-section manual-upload-details" id="manualUploadDetails"><summary>Subir nueva versión</summary><div class="form-body">
           <form id="manualUploadForm">
             <div class="form-grid">
               <div class="field"><label for="manualUploadFile">Archivo exportado</label><input id="manualUploadFile" type="file" /></div>
@@ -1917,7 +1932,6 @@ vaultline-worker service status`;
         .join("");
       const users = (target.allowed_usernames || []).join(", ");
       return `
-        <details class="form-section"><summary>Gestion (admin)</summary><div class="form-body">
           <form id="manualTargetEditForm" data-manual-target="${escapeHtml(target.id)}">
             <div class="form-grid">
               <div class="field"><label for="manualEditName">Nombre</label><input id="manualEditName" value="${escapeHtml(target.name)}" required /></div>
@@ -1934,7 +1948,30 @@ vaultline-worker service status`;
             <div class="helper">${target.retention_policy_id ? "La retencion usa la politica configurada; nunca se aplica automaticamente." : "Ejecutar retencion requiere una politica configurada."}</div>
             <div id="manualEditStatus" class="helper" role="status" aria-live="polite"></div>
             <div id="manualEditError" class="form-error" role="alert" style="display:none;"></div>
-          </form>
+          </form>`;
+    }
+
+    function manualTargetConfigMetaMarkup(target) {
+      const nameOf = (found, fallback) => found ? (found.name || found.hostname || fallback) : fallback;
+      const worker = (state.workers || []).find(item => String(item.id) === String(target.worker_id));
+      const profile = (state.storageProfiles || []).find(item => String(item.id) === String(target.storage_profile_id));
+      const policy = (state.retentionPolicies || []).find(item => String(item.id) === String(target.retention_policy_id));
+      const rows = [
+        ["Ejecutor", nameOf(worker, target.worker_id || "—")],
+        ["Almacenamiento", nameOf(profile, target.storage_profile_id || "—")],
+        ["Retención", nameOf(policy, target.retention_policy_id || null)],
+        ["Usuarios autorizados", (target.allowed_usernames || []).join(", ") || "—"],
+      ];
+      return `<div class="manual-config-meta" aria-label="Configuración del destino manual">${rows.map(([label, value]) => `
+        <div class="manual-config-meta-row"><span class="manual-config-label">${escapeHtml(label)}</span><span class="manual-config-value">${escapeHtml(value == null ? "—" : value)}</span></div>`).join("")}
+      </div>`;
+    }
+
+    function manualTargetConfigMarkup(target) {
+      return `
+        <details class="form-section manual-config-details" id="manualTargetConfigSection"><summary>Configuración del destino</summary><div class="form-body">
+          ${manualTargetConfigMetaMarkup(target)}
+          ${manualEditFormMarkup(target)}
         </div></details>`;
     }
 
@@ -1990,17 +2027,180 @@ vaultline-worker service status`;
       try { return decodeURIComponent(raw); } catch (_) { return raw; }
     }
 
-    function manualTargetAdminMetaRow(target) {
+    function manualTargetSubmissionStatusMarkup() {
+      // Región de estado de la última subida: fuera del formulario de subida
+      // y persistente para la integración de feedback (T5); nunca expone
+      // detalles internos del job.
+      return '<div id="manualTargetSubmissionStatus" class="manual-submission-status" role="status" aria-live="polite"></div>';
+    }
+
+    function manualDetailCrumbMarkup() {
+      return '<a class="manual-detail-crumb" href="#/manualbackups"><span aria-hidden="true">←</span> Todos los destinos manuales</a>';
+    }
+
+    function manualPreviewDialogMarkup() {
       return `
-        <div class="table-wrap"><div class="sheet"><table class="table manual-target-meta-table" aria-label="Detalles del target manual">
-          <thead><tr><th>Worker</th><th>Storage</th><th>Retencion</th><th>Usuarios</th></tr></thead>
-          <tbody><tr>
-            <td class="mono">${escapeHtml(target.worker_id)}</td>
-            <td class="mono">${escapeHtml(target.storage_profile_id)}</td>
-            <td class="mono">${escapeHtml(target.retention_policy_id || "—")}</td>
-            <td class="mono">${escapeHtml((target.allowed_usernames || []).join(", ") || "—")}</td>
-          </tr></tbody>
-        </table></div></div>`;
+        <dialog id="manualPreviewDialog" class="manual-preview-dialog" aria-labelledby="manualPreviewTitle">
+          <div class="manual-preview-head">
+            <h3 id="manualPreviewTitle">Vista previa</h3>
+            <a id="manualPreviewDownload" class="btn sm" href="#" download style="display:none;">Descargar</a>
+          </div>
+          <div id="manualPreviewError" class="form-error" role="alert" style="display:none;"></div>
+          <pre id="manualPreviewBody" class="manual-preview-pre" tabindex="0"></pre>
+          <div class="btn-row"><button type="button" class="btn sm" id="manualPreviewClose">Cerrar</button></div>
+        </dialog>`;
+    }
+
+    function manualPreviewFailure(code) {
+      const error = new Error("manual preview failed");
+      error.code = code;
+      return error;
+    }
+
+    function manualPreviewSafeMessage(error) {
+      if (error && error.code === "manual_preview_too_large") return MANUAL_PREVIEW_TOO_LARGE;
+      if (error && error.code === "manual_preview_not_text") return MANUAL_PREVIEW_NOT_TEXT;
+      return MANUAL_PREVIEW_UNAVAILABLE;
+    }
+
+    function abortManualPreview() {
+      manualPreviewGeneration += 1;
+      if (manualPreviewController) {
+        if (typeof manualPreviewController.abort === "function") manualPreviewController.abort();
+        manualPreviewController = null;
+      }
+      const title = document.getElementById("manualPreviewTitle");
+      const body = document.getElementById("manualPreviewBody");
+      const errorBox = document.getElementById("manualPreviewError");
+      const downloadLink = document.getElementById("manualPreviewDownload");
+      if (title) title.textContent = "Vista previa";
+      if (body) body.textContent = "";
+      if (errorBox) { errorBox.textContent = ""; errorBox.style.display = "none"; }
+      if (downloadLink) { downloadLink.style.display = "none"; downloadLink.href = "#"; }
+    }
+
+    function closeManualPreview() {
+      const dialog = document.getElementById("manualPreviewDialog");
+      if (dialog && typeof dialog.close === "function" && dialog.open) dialog.close();
+      abortManualPreview();
+    }
+
+    async function loadManualPreviewText(targetId, version) {
+      manualPreviewController = typeof AbortController === "function" ? new AbortController() : null;
+      const init = { headers: { Accept: "text/plain, */*;q=0.8" } };
+      if (manualPreviewController) init.signal = manualPreviewController.signal;
+      const response = await fetch(manualDownloadHref(targetId, version.job_id), init);
+      if (response.status === 401) { window.location.href = "/login"; throw new Error("auth"); }
+      if (!response.ok) throw manualPreviewFailure("manual_preview_unavailable");
+      const chunks = [];
+      let total = 0;
+      const reader = response.body && typeof response.body.getReader === "function" ? response.body.getReader() : null;
+      const rejectWith = code => {
+        if (reader && typeof reader.cancel === "function") void reader.cancel();
+        throw manualPreviewFailure(code);
+      };
+      if (reader) {
+        for (;;) {
+          const step = await reader.read();
+          if (!step || step.done) break;
+          const chunk = step.value instanceof Uint8Array ? step.value : new Uint8Array(step.value || []);
+          total += chunk.length;
+          if (total > MANUAL_PREVIEW_MAX_BYTES) rejectWith("manual_preview_too_large");
+          if (chunk.includes(0)) rejectWith("manual_preview_not_text");
+          chunks.push(chunk);
+        }
+      } else {
+        const buffer = new Uint8Array(await response.arrayBuffer());
+        total = buffer.length;
+        if (total > MANUAL_PREVIEW_MAX_BYTES) rejectWith("manual_preview_too_large");
+        if (buffer.includes(0)) rejectWith("manual_preview_not_text");
+        chunks.push(buffer);
+      }
+      // Decodificación UTF-8 estricta; un binario válido UTF-8 con caracteres
+      // de control también se rechaza (riesgo 2: contenido no confiable).
+      const decoder = new TextDecoder("utf-8", { fatal: true });
+      let text = "";
+      try {
+        for (const chunk of chunks) text += decoder.decode(chunk, { stream: true });
+        text += decoder.decode();
+      } catch (e) {
+        throw manualPreviewFailure("manual_preview_not_text");
+      }
+      if (/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/.test(text)) {
+        throw manualPreviewFailure("manual_preview_not_text");
+      }
+      return text;
+    }
+
+    async function showManualVersionPreview(targetId, version) {
+      const dialog = document.getElementById("manualPreviewDialog");
+      const title = document.getElementById("manualPreviewTitle");
+      const body = document.getElementById("manualPreviewBody");
+      const errorBox = document.getElementById("manualPreviewError");
+      const downloadLink = document.getElementById("manualPreviewDownload");
+      if (!dialog || !body || !version || !version.job_id) return;
+      // Cancela cualquier vista previa previa (en curso) antes de empezar.
+      abortManualPreview();
+      const generation = manualPreviewGeneration;
+      if (title) title.textContent = `${version.filename || "versión"} · ${fmtDate(version.confirmed_at || version.submitted_at)}`;
+      body.textContent = "";
+      if (errorBox) { errorBox.textContent = ""; errorBox.style.display = "none"; }
+      if (downloadLink) {
+        downloadLink.href = manualDownloadHref(targetId, version.job_id);
+        downloadLink.setAttribute("download", version.filename || "export.cfg");
+        downloadLink.style.display = "";
+      }
+      if (typeof dialog.showModal === "function") dialog.showModal();
+      let text;
+      try {
+        text = await loadManualPreviewText(targetId, version);
+      } catch (error) {
+        if (error && error.message === "auth") return;
+        if (generation !== manualPreviewGeneration || dialog.open === false) return;
+        if (errorBox) {
+          errorBox.textContent = manualPreviewSafeMessage(error);
+          errorBox.style.display = "";
+        }
+        return;
+      }
+      // Respuestas tardías (tras cerrar o al abrir otra versión) se descartan.
+      if (generation !== manualPreviewGeneration || dialog.open === false) return;
+      body.textContent = text;
+    }
+
+    function bindManualPreviewActions(target, container) {
+      if (!container || typeof container.querySelectorAll !== "function") return;
+      const buttons = container.querySelectorAll("button[data-manual-preview]") || [];
+      buttons.forEach(button => {
+        if (!button || typeof button.addEventListener !== "function" || !button.dataset) return;
+        button.addEventListener("click", () => {
+          void showManualVersionPreview(target.id, {
+            job_id: button.dataset.manualPreview,
+            filename: button.dataset.manualFilename,
+            confirmed_at: button.dataset.manualConfirmed,
+          });
+        });
+      });
+    }
+
+    function bindManualPreviewDialogControls() {
+      const dialog = document.getElementById("manualPreviewDialog");
+      if (dialog && typeof dialog.addEventListener === "function") {
+        dialog.addEventListener("close", abortManualPreview);
+      }
+      const closeButton = document.getElementById("manualPreviewClose");
+      if (closeButton && typeof closeButton.addEventListener === "function") {
+        closeButton.addEventListener("click", closeManualPreview);
+      }
+    }
+
+    function openManualUploadPanel() {
+      const panel = document.getElementById("manualUploadDetails");
+      if (!panel) return;
+      if ("open" in panel) panel.open = true;
+      const firstField = panel.querySelector ? panel.querySelector("input") : null;
+      if (firstField && typeof firstField.focus === "function") firstField.focus();
+      if (typeof panel.scrollIntoView === "function") panel.scrollIntoView({ block: "nearest" });
     }
 
     function manualBase64Url(value) {
@@ -2080,34 +2280,45 @@ vaultline-worker service status`;
     }
 
     async function renderManualTargetDetail(content, targetId, isAdmin) {
-      const backLink = '<a class="btn sm" href="#/manualbackups">← Volver</a>';
       const target = (state.manualTargets || []).find(item => String(item.id) === String(targetId));
       if (!target) {
         // Miss uniforme (target ausente o fuera de alcance): estado vacio
         // acotado con vuelta a la lista, nunca un volcado de error.
-        content.innerHTML = `
-          <div class="page-header"><div><h2>Backups manuales</h2><div class="subtitle">Versiones guardadas manualmente por target</div></div></div>
-          ${backLink}
+        abortManualPreview();
+        content.innerHTML = `${manualDetailCrumbMarkup()}
           <div class="helper" role="status">${isAdmin ? "Sin targets manuales" : "Sin targets manuales asignados"}</div>`;
         return;
       }
+      abortManualPreview();
       const disabledNotice = target.enabled
         ? ""
         : '<div class="helper" role="status">Target deshabilitado: historial de solo lectura.</div>';
-      content.innerHTML = `
-        ${backLink}
-        <div class="page-header"><div><h2>Backups manuales</h2><div class="subtitle">Detalle del target manual</div></div></div>
-        <div class="page-header"><div><h2>${escapeHtml(target.name)}</h2><div class="subtitle">${manualTargetStatusPill(target)} Versiones manuales</div></div></div>
-        ${isAdmin ? manualTargetAdminMetaRow(target) : ""}
+      // Espacio de trabajo de versiones: una sola cabecera con nombre y estado,
+      // el historial antes de la configuracion y la gestion admin colapsada al
+      // final (S1); el estado de subida vive fuera del formulario (T5).
+      content.innerHTML = `${manualDetailCrumbMarkup()}
+        <div class="manual-detail-head">
+          <div class="manual-detail-title">
+            <div class="manual-detail-heading"><h2>${escapeHtml(target.name)}</h2>${manualTargetStatusPill(target)}</div>
+            <p class="manual-detail-subtitle">Respaldos manuales de configuración</p>
+          </div>
+          ${target.enabled ? '<button type="button" class="btn primary" id="manualNewVersionButton">+ Nueva versión</button>' : ""}
+        </div>
+        ${manualTargetSubmissionStatusMarkup()}
         ${disabledNotice}
         ${target.enabled ? manualUploadFormMarkup() : ""}
-        ${isAdmin ? manualEditFormMarkup(target) : ""}
-        <div id="manualTargetDetailHistory" class="helper" role="status">Cargando historial...</div>`;
+        <section class="manual-history-zone">
+          <div id="manualTargetDetailHistory" class="helper" role="status">Cargando historial...</div>
+        </section>
+        ${isAdmin ? manualTargetConfigMarkup(target) : ""}
+        ${manualPreviewDialogMarkup()}`;
+      bindManualPreviewDialogControls();
       bindManualDetail(target);
       try {
         const response = await apiGet(`/api/v1/manual-backup-targets/${encodeURIComponent(target.id)}/versions`);
         const historyContainer = document.getElementById("manualTargetDetailHistory");
         if (historyContainer) historyContainer.innerHTML = manualHistoryTable(target.id, response.items || []);
+        bindManualPreviewActions(target, historyContainer);
       } catch (error) {
         if (error.message === "auth") return;
         const historyContainer = document.getElementById("manualTargetDetailHistory");
@@ -2196,6 +2407,10 @@ vaultline-worker service status`;
     }
 
     function bindManualDetail(target) {
+      const trigger = document.getElementById("manualNewVersionButton");
+      if (trigger && typeof trigger.addEventListener === "function") {
+        trigger.addEventListener("click", openManualUploadPanel);
+      }
       const form = document.getElementById("manualUploadForm");
       if (form) {
         form.addEventListener("submit", event => {
@@ -2217,6 +2432,8 @@ vaultline-worker service status`;
     }
 
     async function renderManualBackups(content) {
+      // Salir del detalle (o reentrar) cancela cualquier vista previa vigente.
+      abortManualPreview();
       const isAdmin = state.currentRole === "admin";
       const detailTargetId = currentManualDetailTargetId();
       if (detailTargetId) {

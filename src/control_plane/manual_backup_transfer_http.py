@@ -11,7 +11,11 @@ Two focused routes, both served before the shared generic body reader:
   (duplicates, ``Transfer-Encoding`` and invalid lengths are rejected and the
   connection is safely closed), and metadata travels in the bounded
   ``X-Manual-Backup-Metadata`` header as canonical base64url UTF-8 JSON with
-  exactly ``filename`` and optional ``change_ticket``/``note``. At most 4
+  exactly ``filename`` and optional ``change_ticket``/``note`` keys; the
+  coordinator at the staging handoff then requires a nonblank ``note`` for
+  every new submission (missing, null or whitespace-only → fixed
+  ``400 {"error": "note is required"}`` with no staging, registration or
+  job side effects). At most 4
   uploads are in flight application-wide (nonblocking ``503``); the read is
   bounded by a total monotonic deadline with a per-chunk socket timeout, and
   the original socket timeout is restored. On success the submission
@@ -349,7 +353,8 @@ class ManualBackupTransferHTTPMixin:
         UTF-8, non-object JSON, duplicate JSON keys and any key outside the
         required ``filename`` plus optional ``change_ticket``/``note`` are
         rejected generically; metadata values themselves are validated by the
-        coordinator at the staging handoff.
+        coordinator at the staging handoff (which requires a nonblank
+        ``note`` for every new submission).
         """
         values = self.headers.get_all(MANUAL_BACKUP_METADATA_HEADER) or []
         invalid = ManualTransferBodyError(400, "submission metadata is invalid")

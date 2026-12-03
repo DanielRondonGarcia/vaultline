@@ -2044,7 +2044,7 @@ class ManualBackupDownloadResticRoundtripTests(ManualBackupDownloadFixture):
             status, raw, _ = self.request(
                 "POST", SUBMISSION_PATH_FMT.format(target=derived_target.id), payload,
                 actor="operator1",
-                extra_headers={"Content-Type": "application/octet-stream", METADATA_HEADER: encode_metadata({"filename": "derived.cfg"})},
+                extra_headers={"Content-Type": "application/octet-stream", METADATA_HEADER: encode_metadata({"filename": "derived.cfg", "note": "derived volume snapshot"})},
             )
             self.assertEqual(status, 202, raw)
             return json.loads(raw)["job_id"]

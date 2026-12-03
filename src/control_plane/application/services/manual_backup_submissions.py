@@ -25,9 +25,10 @@ Caller obligations this module relies on and documents explicitly:
    filename (Unicode allowed; no separators, Windows-illegal characters,
    control characters, empty/dot names or Windows-reserved device basenames;
    at most 255 UTF-8 bytes) and the optional change ticket (<= 128 UTF-8
-   bytes) and note (<= 1024 UTF-8 bytes, line breaks allowed, no other
-   control characters). Only metadata is trimmed; the bytes are stored and
-   referenced value-exact and are never mutated. Input is never logged.
+   bytes) and the required nonblank note for every new submission
+   (<= 1024 UTF-8 bytes, line breaks allowed, no other control characters).
+   Only metadata is trimmed; the bytes are stored and referenced value-exact
+   and are never mutated. Input is never logged.
 3. The trusted eligible-worker callback decides dispatch eligibility (wired
    by the HTTP integration using the existing worker validation); the trusted
    ``repository_fingerprint`` resolver validates the target's current
@@ -547,14 +548,25 @@ class ManualBackupSubmissionService:
 
     @staticmethod
     def _validate_note(note):
+        """Every new submission carries a required nonblank note.
+
+        Missing, ``None`` and whitespace-only notes are the fixed
+        ``"note is required"`` typed validation error; prior validation is
+        unchanged for non-string notes, disallowed control characters and the
+        1024 UTF-8-byte limit. Confirmed historical versions without notes
+        stay readable: they were created before this contract and are never
+        rewritten.
+        """
         if note is None:
-            return None
+            raise ManualBackupSubmissionValidationError("note is required")
         if not isinstance(note, str):
             raise ManualBackupSubmissionValidationError(
                 "note must be text"
             )
         text = note.strip()
-        if not text or _has_disallowed_control_character(text, allowed=("\n", "\r")):
+        if not text:
+            raise ManualBackupSubmissionValidationError("note is required")
+        if _has_disallowed_control_character(text, allowed=("\n", "\r")):
             raise ManualBackupSubmissionValidationError(
                 "note must be text without control characters other than line breaks"
             )

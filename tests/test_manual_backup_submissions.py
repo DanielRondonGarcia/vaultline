@@ -524,6 +524,43 @@ class SubmitContractTests(unittest.TestCase):
             [name for name, _ in self.fixture.ops()], []
         )
 
+    def test_submit_requires_nonblank_note(self):
+        """S3: a new submission without a trimmed nonblank note fails closed."""
+        for note in (None, "", "   ", " \n\t "):
+            with self.subTest(note=note):
+                with self.assertRaises(ManualBackupSubmissionValidationError) as raised:
+                    self.fixture.submit(note=note)
+                self.assertEqual(str(raised.exception), "note is required")
+                assert_no_durable_writes(self, self.fixture)
+                self.assertEqual(self.fixture.ops(), [])
+
+    def test_submit_requires_an_explicit_note_keyword(self):
+        with self.assertRaises(ManualBackupSubmissionValidationError) as raised:
+            self.fixture.service.submit(
+                "op-1",
+                ROLE_OPERATOR,
+                TARGET_ID,
+                CONTENTS,
+                filename="edge-router.cfg",
+                change_ticket="CHG-7",
+            )
+        self.assertEqual(str(raised.exception), "note is required")
+        assert_no_durable_writes(self, self.fixture)
+        self.assertEqual(self.fixture.ops(), [])
+
+    def test_note_requirement_never_precedes_target_authorization(self):
+        """Authorization stays step 1: a uniform miss or disabled target is
+        reported before the note is ever looked at."""
+        for username, role in (("op-9", ROLE_OPERATOR), ("op-1", ROLE_VIEWER)):
+            self.assertIsNone(
+                self.fixture.service.submit(
+                    username, role, TARGET_ID, CONTENTS, **submit_kwargs(note="")
+                )
+            )
+        disabled = CoordinatorFixture(target={"enabled": False})
+        self.assertRaises(ManualBackupSubmissionUnavailableError, disabled.submit, note="")
+        self.assertEqual(disabled.ops(), [])
+
     def test_submit_rejects_non_string_metadata(self):
         for bad_filename in (7, b"name.cfg", None):
             self.assertRaises(

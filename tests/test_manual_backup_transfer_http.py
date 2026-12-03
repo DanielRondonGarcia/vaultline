@@ -207,7 +207,7 @@ class ManualBackupTransferRouteTestCase(unittest.TestCase):
 
     def upload(self, body, *, actor="operator1", metadata=None, target=None, content_type="application/octet-stream"):
         headers = self.metadata_headers(
-            **(metadata if metadata is not None else {"filename": "edge-router.cfg"})
+            **(metadata if metadata is not None else {"filename": "edge-router.cfg", "note": "edge router snapshot"})
         )
         headers["Content-Type"] = content_type
         return self.request_with_headers("POST", self.upload_path(target), body, actor, headers)
@@ -365,7 +365,7 @@ class ManualBackupTransferRouteTestCase(unittest.TestCase):
         self.assertEqual(raw, CONTENTS)
 
     def test_empty_export_roundtrip(self):
-        status, raw_body, _ = self.upload(b"", metadata={"filename": "empty.cfg"})
+        status, raw_body, _ = self.upload(b"", metadata={"filename": "empty.cfg", "note": "empty export probe"})
         self.assertEqual(status, 202, raw_body)
         claimed = self.claim(job_id=json.loads(raw_body)["job_id"])
         status, raw, headers = self.signed_worker_request(
@@ -576,6 +576,30 @@ class ManualBackupTransferRouteTestCase(unittest.TestCase):
         self.assertEqual(version.change_ticket, "CHG-7")
         self.assertEqual(version.note, "before\nmigration")
         self.assertEqual(self.staged_bytes(), 1)
+
+    def test_upload_requires_nonblank_note_on_new_submissions(self):
+        """S3: the same submission route rejects a missing, null, empty or
+        whitespace note with the fixed safe 400 and no side effects."""
+        cases = [
+            ("missing note", {"filename": "x.cfg"}),
+            ("whitespace-only note", {"filename": "x.cfg", "note": "   \n\t "}),
+            ("empty note", {"filename": "x.cfg", "note": ""}),
+        ]
+        for label, metadata in cases:
+            with self.subTest(label):
+                status, raw, _ = self.upload(CONTENTS, metadata=metadata)
+                self.assertEqual((status, json.loads(raw)), (400, {"error": "note is required"}))
+                self.assertEqual(self.staged_bytes(), 0)
+                self.assertEqual(list(self.versions._items), [])
+        # A JSON-null note key reaches the coordinator the same way.
+        headers = {METADATA_HEADER: metadata_b64({"filename": "x.cfg", "note": None})}
+        headers["Content-Type"] = "application/octet-stream"
+        status, raw, _ = self.request_with_headers(
+            "POST", self.upload_path(), CONTENTS, actor="operator1", extra_headers=headers
+        )
+        self.assertEqual((status, json.loads(raw)), (400, {"error": "note is required"}))
+        self.assertEqual(self.staged_bytes(), 0)
+        self.assertEqual(list(self.versions._items), [])
 
     def test_incomplete_upload_is_rejected(self):
         headers = [
@@ -868,7 +892,7 @@ class ManualBackupTransferRouteTestCase(unittest.TestCase):
             f"POST {self.upload_path()} HTTP/1.1\r\nHost: localhost\r\n"
             f"Connection: keep-alive\r\nCookie: {self.cookies['operator1']}\r\n"
             f"Content-Type: application/octet-stream\r\n"
-            f"{METADATA_HEADER}: {metadata_b64({'filename': 'conn.cfg'})}\r\n"
+            f"{METADATA_HEADER}: {metadata_b64({'filename': 'conn.cfg', 'note': 'connectivity snapshot'})}\r\n"
             f"Content-Length: {len(body)}\r\n\r\n"
         ).encode() + body
         sock = self._open_connection()
@@ -922,7 +946,7 @@ class ManualBackupTransferRouteTestCase(unittest.TestCase):
             f"POST {self.upload_path()} HTTP/1.1\r\nHost: localhost\r\n"
             f"Cookie: {self.cookies['operator1']}\r\n"
             f"Content-Type: application/octet-stream\r\n"
-            f"{METADATA_HEADER}: {metadata_b64({'filename': 'rt.cfg'})}\r\n"
+            f"{METADATA_HEADER}: {metadata_b64({'filename': 'rt.cfg', 'note': 'round trip snapshot'})}\r\n"
             f"Content-Length: {len(body)}\r\n\r\n"
         ).encode() + body
         get_keep = b"GET /api/v1/targets HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n"

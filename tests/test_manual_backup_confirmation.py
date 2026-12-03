@@ -686,7 +686,7 @@ class ManualDerivedEnvironmentTests(unittest.TestCase):
             versions=derived_fixture.versions, clock=derived_fixture.clock,
         )
         job_id = runtime.submissions.submit(
-            "admin", ROLE_ADMIN, derived_fixture.target.id, CONTENTS, filename="edge.cfg"
+            "admin", ROLE_ADMIN, derived_fixture.target.id, CONTENTS, filename="edge.cfg", note="manual version snapshot"
         )
         resolved = runtime.resolve_worker_environment(job_id)
 
@@ -712,7 +712,7 @@ class ManualDerivedEnvironmentTests(unittest.TestCase):
             versions=explicit_fixture.versions, clock=explicit_fixture.clock,
         )
         job_id = runtime.submissions.submit(
-            "admin", ROLE_ADMIN, explicit_fixture.target.id, CONTENTS, filename="edge.cfg"
+            "admin", ROLE_ADMIN, explicit_fixture.target.id, CONTENTS, filename="edge.cfg", note="manual version snapshot"
         )
         resolved = runtime.resolve_worker_environment(job_id)
         self.assertNotIn(MANUAL_BACKUP_INIT_REPOSITORY_ENVIRONMENT_KEY, resolved)
@@ -728,7 +728,7 @@ class ManualDerivedEnvironmentTests(unittest.TestCase):
             fixture.cp, targets=fixture.target_service, versions=fixture.versions, clock=fixture.clock,
         )
         job_id = runtime.submissions.submit(
-            "admin", ROLE_ADMIN, fixture.target.id, CONTENTS, filename="edge.cfg"
+            "admin", ROLE_ADMIN, fixture.target.id, CONTENTS, filename="edge.cfg", note="manual version snapshot"
         )
         original = transfer_runtime.resolve_manual_backup_worker_environment
 
@@ -760,7 +760,7 @@ class ManualDerivedEnvironmentTests(unittest.TestCase):
         )
         content = b"derived-export\x00\xff"
         job_id = runtime.submissions.submit(
-            "admin", ROLE_ADMIN, fixture.target.id, content, filename="edge.cfg"
+            "admin", ROLE_ADMIN, fixture.target.id, content, filename="edge.cfg", note="manual version snapshot"
         )
         job = fixture.cp.job_repository.get(job_id)
         self.assertEqual(job.payload, {})
@@ -800,7 +800,7 @@ class SubmissionPayloadPurityTests(unittest.TestCase):
         fixture = ManualBackupFixture(with_rclone_conf=False)
         runtime, jobs = self._runtime_services(fixture)
         job_id = runtime.submissions.submit(
-            "admin", ROLE_ADMIN, fixture.target.id, CONTENTS, filename="edge.cfg"
+            "admin", ROLE_ADMIN, fixture.target.id, CONTENTS, filename="edge.cfg", note="manual version snapshot"
         )
 
         job = jobs.get(job_id)
@@ -819,7 +819,7 @@ class SubmissionPayloadPurityTests(unittest.TestCase):
         self.assertIsNone(runtime.resolve_worker_environment(JOB_ID))
 
         job_id = runtime.submissions.submit(
-            "admin", ROLE_ADMIN, fixture.target.id, CONTENTS, filename="edge.cfg"
+            "admin", ROLE_ADMIN, fixture.target.id, CONTENTS, filename="edge.cfg", note="manual version snapshot"
         )
         self.assertEqual(jobs.get(job_id).payload, {})
         resolved = runtime.resolve_worker_environment(job_id)
@@ -949,7 +949,7 @@ class ManualExportRouteEnvironmentTests(unittest.TestCase):
             clock=fixture.clock,
         )
         job_id = runtime.submissions.submit(
-            "admin", ROLE_ADMIN, fixture.target.id, CONTENTS, filename="edge.cfg"
+            "admin", ROLE_ADMIN, fixture.target.id, CONTENTS, filename="edge.cfg", note="manual version snapshot"
         )
         job = fixture.cp.job_repository.get(job_id)
         job.status = JobStatus.IN_PROGRESS

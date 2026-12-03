@@ -1,0 +1,14 @@
+{
+  "title": "Historial por snapshot",
+  "brief": "Una entrada por snapshot, acciones dentro del respaldo, notas obligatorias y estados visibles de envío y lectura.",
+  "feature": "odd/tasks/manual-backup-snapshot-experience.md",
+  "artboards": [
+    {
+      "file": "01-snapshot-history.html",
+      "title": "Cada snapshot tiene su propio detalle",
+      "tradeoff": "Un paso más para ver o descargar; el historial queda limpio y la lectura tiene un espacio propio.",
+      "width": 1440,
+      "height": 900
+    }
+  ]
+}

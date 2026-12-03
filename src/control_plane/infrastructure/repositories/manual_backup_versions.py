@@ -177,6 +177,19 @@ class InMemoryManualBackupVersionRepository(ManualBackupVersionRepository):
             job_id=best.job_id, is_confirmed=not best.is_pending
         )
 
+    def list_pending_job_ids(self, target_id: str) -> List[str]:
+        """Bounded target-scoped job-id projection inside the write lock."""
+        with self._lock:
+            pending = [
+                record
+                for record in self._items.values()
+                if record.target_id == target_id and record.is_pending
+            ]
+        return [
+            record.job_id
+            for record in sorted(pending, key=_confirmed_order_key, reverse=True)
+        ]
+
 
 class SQLiteManualBackupVersionRepository(ManualBackupVersionRepository):
     """Dedicated-table SQLite store using the shared connection policy."""
@@ -334,6 +347,20 @@ class SQLiteManualBackupVersionRepository(ManualBackupVersionRepository):
         if row is None:
             return None
         return ManualBackupSubmissionHead(job_id=row["job_id"], is_confirmed=bool(row[1]))
+
+    def list_pending_job_ids(self, target_id: str) -> List[str]:
+        """Bounded projection: job identifiers only, over the target index."""
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT job_id FROM manual_backup_versions
+                WHERE target_id = ?
+                  AND snapshot_id IS NULL AND confirmed_at IS NULL
+                ORDER BY submitted_at DESC, job_id DESC
+                """,
+                (target_id,),
+            ).fetchall()
+        return [row["job_id"] for row in rows]
 
     @staticmethod
     def _row_to_record(row: sqlite3.Row) -> ManualBackupVersionRecord:

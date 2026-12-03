@@ -13,20 +13,30 @@ import dataclasses
 import shutil
 import tempfile
 import unittest
+from datetime import datetime, timezone
 
 from src.control_plane.application.ports.manual_backup_targets import (
     ManualBackupTargetRepository,
 )
 from src.control_plane.domain.manual_backup_targets import ManualBackupTargetRecord
-from src.control_plane.domain.models import BackupTargetRecord
+from src.control_plane.domain.manual_backup_versions import (
+    ManualBackupVersionRecord,
+)
+from src.control_plane.domain.models import BackupTargetRecord, JobRecord, JobStatus
 from src.control_plane.infrastructure.repositories.in_memory import (
+    InMemoryJobRepository,
     InMemoryTargetRepository,
 )
 from src.control_plane.infrastructure.repositories.manual_backup_targets import (
     InMemoryManualBackupTargetRepository,
     SQLiteManualBackupTargetRepository,
 )
+from src.control_plane.infrastructure.repositories.manual_backup_versions import (
+    InMemoryManualBackupVersionRepository,
+    SQLiteManualBackupVersionRepository,
+)
 from src.control_plane.infrastructure.repositories.sqlite import (
+    SQLiteJobRepository,
     SQLiteTargetRepository,
 )
 
@@ -134,6 +144,17 @@ class ManualBackupTargetRepositoryContract:
         second = repository.list()
         self.assertEqual([item.id for item in second], [saved.id])
         self.assertEqual(second[0].name, "moved")
+
+    def test_delisting_the_record_reports_absence_afterwards(self):
+        repository = self.make_repository()
+        saved = repository.save(make_manual_target())
+        keeper = repository.save(make_manual_target(name="keeper", id="keeper-id"))
+        self.assertTrue(repository.delete(saved.id))
+        self.assertIsNone(repository.get(saved.id))
+        self.assertEqual([item.id for item in repository.list()], ["keeper-id"])
+        self.assertFalse(repository.delete(saved.id), "a second delete reports absence")
+        self.assertFalse(repository.delete("never-existed"))
+        self.assertEqual(repository.get("keeper-id"), keeper)
 
     def test_get_unknown_id_returns_none(self):
         repository = self.make_repository()
@@ -246,6 +267,17 @@ class SQLiteManualBackupTargetRepositoryTests(
         self.assertEqual(reopened.save(target).id, target.id)
         self.assertEqual(reopened.get(target.id), expected)
 
+    def test_deleted_targets_stay_deleted_after_reopening_the_database(self):
+        first = self.make_repository()
+        target = first.save(make_manual_target(id="gone-target"))
+        first.save(make_manual_target(name="keeper", id="keeper-target"))
+        self.assertTrue(first.delete(target.id))
+        reopened = SQLiteManualBackupTargetRepository(self.database_path)
+        self.assertIsNone(reopened.get("gone-target"))
+        self.assertEqual([item.id for item in reopened.list()], ["keeper-target"])
+        reopened.save(target)
+        self.assertEqual(reopened.get("gone-target"), target)
+
     def test_two_repository_instances_share_one_dedicated_table(self):
         first = self.make_repository()
         second = self.make_repository()
@@ -257,6 +289,150 @@ class SQLiteManualBackupTargetRepositoryTests(
         self.assertEqual(
             first.get(second_first_target.id).name, "edge-router"
         )
+
+
+PROJECTION_NOW = datetime(2025, 3, 1, 12, 30, 0, tzinfo=timezone.utc)
+PROJECTION_FINGERPRINT = "c" * 64
+
+
+def version_record(job_id, target_id, *, submitted_at=PROJECTION_NOW):
+    return ManualBackupVersionRecord(
+        job_id=job_id,
+        target_id=target_id,
+        uploader_username="op-1",
+        filename="edge.cfg",
+        repository_fingerprint=PROJECTION_FINGERPRINT,
+        submitted_at=submitted_at,
+    )
+
+
+class ManualBackupDeletionGuardProjectionContract:
+    """Bounded metadata reads the guarded DELETE relies on (both modes).
+
+    The delete guard never loads whole job histories or payloads: it reads a
+    target-scoped pending-submission projection from the version store and a
+    command-scoped active-retention flag from the job repository.
+    """
+
+    def make_targets(self):
+        raise NotImplementedError
+
+    def make_versions(self):
+        raise NotImplementedError
+
+    def make_jobs(self):
+        raise NotImplementedError
+
+    def test_pending_submission_projection_is_target_scoped_and_newest_first(self):
+        versions = self.make_versions()
+        earlier = PROJECTION_NOW
+        later = datetime(2025, 3, 2, 8, 0, 0, tzinfo=timezone.utc)
+        versions.register(version_record("pending-old", "target-1", submitted_at=earlier))
+        versions.register(version_record("pending-new", "target-1", submitted_at=later))
+        versions.register(version_record("pending-other", "target-2", submitted_at=later))
+        versions.register(version_record("pending-confirmed", "target-1", submitted_at=earlier))
+        versions.confirm("pending-confirmed", "a" * 64, later)
+        self.assertEqual(
+            versions.list_pending_job_ids("target-1"),
+            ["pending-new", "pending-old"],
+        )
+        self.assertEqual(versions.list_pending_job_ids("target-2"), ["pending-other"])
+        self.assertEqual(versions.list_pending_job_ids("unknown-target"), [])
+
+    def test_active_retention_pinned_payload_is_the_only_reference_blocked(self):
+        jobs = self.make_jobs()
+        target_id = "manual-target-1"
+        jobs.save(
+            JobRecord(
+                id="retention-active-1",
+                worker_id="worker-a",
+                command="manual_backup.retention",
+                payload={"manual_target_id": target_id, "forget_args": ["--keep-daily", "7"]},
+                requested_by="manual_backups",
+                target_id=None,
+                trigger="manual_backups",
+                status=JobStatus.IN_PROGRESS,
+            )
+        )
+        self.assertTrue(jobs.has_active_manual_retention_for_target(target_id))
+        # Terminal outcomes and other targets never block.
+        terminal = jobs.get("retention-active-1")
+        terminal.status = JobStatus.FAILED
+        jobs.save(terminal)
+        self.assertFalse(jobs.has_active_manual_retention_for_target(target_id))
+        jobs.save(
+            JobRecord(
+                id="retention-active-2",
+                worker_id="worker-a",
+                command="manual_backup.retention",
+                payload={"manual_target_id": "another-target", "forget_args": []},
+                requested_by="manual_backups",
+                target_id=None,
+                trigger="manual_backups",
+                status=JobStatus.PENDING,
+            )
+        )
+        self.assertFalse(jobs.has_active_manual_retention_for_target(target_id))
+        self.assertTrue(jobs.has_active_manual_retention_for_target("another-target"))
+        # A manual retention job is never mistaken for a legacy target-bound
+        # job, and a dump job pinned to a confirmed version is never read as
+        # a manual-target reference.
+        jobs.save(
+            JobRecord(
+                id="legacy-active-1",
+                worker_id="worker-a",
+                command="backup.run",
+                payload={"manual_target_id": target_id},
+                requested_by="system",
+                target_id=target_id,
+                trigger="scheduled",
+                status=JobStatus.PENDING,
+            )
+        )
+        jobs.save(
+            JobRecord(
+                id="dump-active-1",
+                worker_id="worker-a",
+                command="manual_backup.version_dump",
+                payload={"version_job_id": "confirmed-job-1"},
+                requested_by="manual_backups",
+                target_id=None,
+                trigger="manual_backups",
+                status=JobStatus.PENDING,
+            )
+        )
+        self.assertFalse(jobs.has_active_manual_retention_for_target(target_id))
+
+
+class InMemoryManualBackupDeletionGuardProjectionTests(
+    ManualBackupDeletionGuardProjectionContract, unittest.TestCase
+):
+    def make_targets(self):
+        return InMemoryManualBackupTargetRepository()
+
+    def make_versions(self):
+        return InMemoryManualBackupVersionRepository()
+
+    def make_jobs(self):
+        return InMemoryJobRepository()
+
+
+class SQLiteManualBackupDeletionGuardProjectionTests(
+    ManualBackupDeletionGuardProjectionContract, unittest.TestCase
+):
+    def setUp(self):
+        self._temp_directory = tempfile.mkdtemp(prefix="manual-deletion-guard-")
+        self.addCleanup(shutil.rmtree, self._temp_directory, True)
+        self.database_path = f"{self._temp_directory}/manual-deletion.sqlite3"
+
+    def make_targets(self):
+        return SQLiteManualBackupTargetRepository(self.database_path)
+
+    def make_versions(self):
+        return SQLiteManualBackupVersionRepository(self.database_path)
+
+    def make_jobs(self):
+        return SQLiteJobRepository(self.database_path)
 
 
 if __name__ == "__main__":

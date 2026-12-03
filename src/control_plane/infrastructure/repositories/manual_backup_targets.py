@@ -14,7 +14,9 @@ Both modes store and read metadata only, share no storage with the legacy
 reads, dashboard, worker ownership — can observe manual targets), and list
 results in a deterministic order with the identifier as tie-breaker. Records
 are frozen value objects; reads never expose mutable state, and updates are
-explicit replacements saved by identifier.
+explicit replacements saved by identifier. ``delete`` removes exactly one
+registry record and never cascades: version metadata, jobs, storage profiles
+and remote data are entirely outside this port.
 """
 
 import json
@@ -71,6 +73,11 @@ class InMemoryManualBackupTargetRepository(ManualBackupTargetRepository):
         with self._lock:
             snapshot = list(self._items.values())
         return sorted(snapshot, key=list_order_key)
+
+    def delete(self, target_id: str) -> bool:
+        """Remove the target record by identifier; report actual removal."""
+        with self._lock:
+            return self._items.pop(target_id, None) is not None
 
 
 class SQLiteManualBackupTargetRepository(ManualBackupTargetRepository):
@@ -133,6 +140,14 @@ class SQLiteManualBackupTargetRepository(ManualBackupTargetRepository):
                 "SELECT * FROM manual_backup_targets ORDER BY name ASC, id ASC"
             ).fetchall()
         return [self._row_to_record(row) for row in rows]
+
+    def delete(self, target_id: str) -> bool:
+        """One targeted DELETE; the affected row count is the only truth."""
+        with self._lock, self._connect() as connection:
+            cursor = connection.execute(
+                "DELETE FROM manual_backup_targets WHERE id = ?", (target_id,)
+            )
+        return cursor.rowcount == 1
 
     @staticmethod
     def _row_to_record(row: sqlite3.Row) -> ManualBackupTargetRecord:

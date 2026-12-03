@@ -19,6 +19,7 @@ from abc import ABC, abstractmethod
 from datetime import datetime
 from typing import List, Optional
 
+
 from src.control_plane.domain.manual_backup_versions import (
     ManualBackupSubmissionHead,
     ManualBackupVersionRecord,
@@ -96,4 +97,15 @@ class ManualBackupVersionRepository(ABC):
         visible. Implementations select only this metadata and read nothing
         beyond it; other targets and other uploaders' attempts are never
         observable through this read.
+        """
+
+    @abstractmethod
+    def list_pending_job_ids(self, target_id: str) -> List[str]:
+        """That target's still-pending submission job identifiers, bounded.
+
+        The bounded, target-scoped projection the guarded delete relies on:
+        implementations select only the job identifiers (never filenames,
+        fingerprints or other metadata) and return them newest first with the
+        job identifier as tie-breaker. A target without pending submissions
+        answers an empty list; unknown targets are the same empty list.
         """

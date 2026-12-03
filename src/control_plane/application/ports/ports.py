@@ -4,6 +4,11 @@ from typing import Any, Dict, List, Optional, Tuple
 
 LEASE_DIAGNOSTIC_CODE = "worker_lease_expired"
 
+#: The durable manual retention command. It is defined here — outside the
+#: manual download service — so the job repositories can answer the guarded
+#: delete's bounded retention-reference query without importing services.
+MANUAL_BACKUP_RETENTION_COMMAND = "manual_backup.retention"
+
 from src.control_plane.domain.models import (
     BackupTargetRecord,
     CacheGenerationRecord,
@@ -274,6 +279,35 @@ class JobRepository(ABC):
             if JobStatus.normalize(job.status) in (JobStatus.PENDING, JobStatus.IN_PROGRESS)
             and (job.worker_id == worker_id or job.owner_worker_id == worker_id)
         ]
+
+    def has_active_manual_retention_for_target(self, manual_target_id: str) -> bool:
+        """Bounded active-work check for the guarded manual-target delete.
+
+        Durable manual retention jobs pin the manual target id inside their
+        payload with ``target_id`` unset, so no target_id column can find
+        them; this query is scoped by the retention command and the payload
+        reference instead of loading every job payload. Manual write jobs
+        link through version metadata, not job payloads, and are therefore
+        checked by the guarded delete through the version registry — not
+        here; ``manual_backup.version_dump`` jobs are closed out by the
+        confirmed-version guard independently.
+
+        Fail closed: every matching retention status is treated as active
+        except the known terminal outcomes — exact ``succeeded``, ``failed``
+        and ``canceled`` values (the documented ``cancelled`` alias
+        normalizes to ``canceled``). A missing or unknown status can never
+        prove the work is over, so it blocks defensively.
+        """
+        for job in self.list():
+            if job.command != MANUAL_BACKUP_RETENTION_COMMAND:
+                continue
+            payload = job.payload if isinstance(job.payload, dict) else {}
+            if payload.get("manual_target_id") != manual_target_id:
+                continue
+            status = JobStatus.normalize(job.status) if job.status is not None else None
+            if status not in (JobStatus.SUCCEEDED, JobStatus.FAILED, JobStatus.CANCELED):
+                return True
+        return False
 
     def list_for_unconfirmed_outcomes(self) -> List[JobRecord]:
         """Awaiting-confirmation candidates for the 24-hour outcome reconciliation.

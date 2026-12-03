@@ -1,10 +1,12 @@
 """Persistence port for manual backup target metadata.
 
 The port is intentionally small: save/upsert one metadata record, get by
-identifier, and list everything in a deterministic order. Actor permission
-decisions, reference validation and admin filtering live in the consuming
-layers. Nothing here accepts or persists export bytes, credentials,
-schedules or runtime paths.
+identifier, list everything in a deterministic order, and remove one record
+by identifier (the guarded admin delete is the only removal path; it never
+touches version metadata, jobs, storage profiles or Restic data). Actor
+permission decisions, reference validation and admin filtering live in the
+consuming layers. Nothing here accepts or persists export bytes,
+credentials, schedules or runtime paths.
 """
 
 from abc import ABC, abstractmethod
@@ -31,6 +33,17 @@ class ManualBackupTargetRepository(ABC):
     @abstractmethod
     def get(self, target_id: str) -> Optional[ManualBackupTargetRecord]:
         """Return the manual target with this identifier, or None."""
+
+    @abstractmethod
+    def delete(self, target_id: str) -> bool:
+        """Remove the manual target record under this identifier.
+
+        A successful removal removes only the target registry record; the
+        return value reports whether a record was actually removed, so a
+        second delete of the same identifier reports absence. Implementations
+        must never cascade into version metadata, jobs, storage profiles or
+        remote data.
+        """
 
     @abstractmethod
     def list(self) -> List[ManualBackupTargetRecord]:

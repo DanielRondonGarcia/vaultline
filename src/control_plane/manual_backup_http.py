@@ -20,6 +20,19 @@ Semantics of the routes this boundary serves:
 - ``PATCH /api/v1/manual-backup-targets/{id}`` — administrators only, same
   body handling; only passed metadata fields are replaced and the storage
   profile binding of a target is immutable.
+- ``DELETE /api/v1/manual-backup-targets/{id}`` — administrators only and
+  metadata-only: an unused target's registry record is removed and nothing
+  else. Authentication precedes any check. The response is bodyless ``204``
+  with ``Cache-Control: no-store``; an absent target is the uniform ``404``;
+  a target still pinned by a confirmed version answers ``409`` with ``code``
+  ``manual_backup_target_has_versions``, and one pinned by a queued,
+  running, still-reconcilable (including pending submissions whose job is
+  missing, command-mismatching or succeeded-but-unconfirmed) manual write
+  attempt or in-flight retention work answers ``409`` with ``code``
+  ``manual_backup_target_has_active_jobs``. Failed or canceled attempts
+  never block and their audit/version metadata is never erased, and no
+  Restic call is ever issued and no storage profile, credential, worker or
+  legacy-target record is touched.
 
 Every response is private (``Cache-Control: no-store``) and ``HEAD`` serves
 bytes only through ``Content-Length``. Requests without authentication, with
@@ -33,6 +46,7 @@ import logging
 from src.control_plane.application.services.manual_backup_targets import (
     ManualBackupTargetAccessDenied,
     ManualBackupTargetConflict,
+    ManualBackupTargetDeleteBlocked,
     ManualBackupTargetUnavailable,
 )
 from src.control_plane.auth import ROLE_ADMIN, ROLE_VIEWER
@@ -240,6 +254,43 @@ class ManualBackupTargetsHTTPMixin:
             return self._write_json(403, _FORBIDDEN, extra_headers=_NO_STORE)
         serialized = self._serialize_manual_backup_target(record, admin_view=True)
         return self._write_json(200, serialized, extra_headers=_NO_STORE)
+
+    def _handle_manual_backup_target_delete(self, target_id: str):
+        """Admin-only guarded delete; authenticates before any check or change.
+
+        Responses are private (``no-store``); success is the bodyless ``204``,
+        an absent target the uniform ``404`` and a pinned target the tracker
+        ``409`` with its ``code``. The service owns the guard and the shared
+        lifecycle lock; nothing here decides idleness.
+        """
+        session = self._require_auth(ROLE_ADMIN, api_mode=True)
+        if session is None:
+            return
+        service = self._manual_backup_target_service()
+        if service is None:
+            return self._write_json(404, _NOT_FOUND, extra_headers=_NO_STORE)
+        try:
+            service.delete_target(session["username"], session["role"], target_id)
+        except ManualBackupTargetDeleteBlocked as blocked:
+            return self._write_json(
+                409,
+                {"error": str(blocked), "code": blocked.code},
+                extra_headers=_NO_STORE,
+            )
+        except ManualBackupTargetConflict as error:
+            if str(error) == "unknown manual backup target":
+                return self._write_json(
+                    404,
+                    {"error": "manual backup target not found"},
+                    extra_headers=_NO_STORE,
+                )
+            return self._write_json(400, {"error": str(error)}, extra_headers=_NO_STORE)
+        except ManualBackupTargetAccessDenied as error:
+            self._log_manual_target_denial(
+                error, f"/api/v1/manual-backup-targets/{target_id}"
+            )
+            return self._write_json(403, _FORBIDDEN, extra_headers=_NO_STORE)
+        return self._write_empty(204, extra_headers=_NO_STORE)
 
     def _log_manual_target_denial(self, error, path: str):
         logger.info(

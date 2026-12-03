@@ -49,9 +49,36 @@ Design limits the caller must keep in mind:
   unknown/non-string role) and are matched exactly: a supplied session
   username is never aliased via implicit stripping.
 - ``create_target``/``update_target`` serialize validation and write per
-  service instance, so a concurrent conflicting create cannot slip between
-  validation and persistence.
-- There is deliberately no delete operation on this boundary.
+  service instance and — together with ``delete_target`` — under the shared
+  single-deployment lifecycle lock in the fixed order lifecycle-lock-first,
+  metadata-write-lock-second, so a concurrent conflicting create cannot slip
+  between validation and persistence and no metadata write can read a record
+  and upsert-resurrect it after a guarded delete removed it.
+- ``delete_target`` (S1/S2) is the guarded, admin-only, metadata-only
+  removal of an unused manual target: it confirms there is no confirmed
+  version and no still-reconcilable write attempt (queued, running,
+  unconfirmed, succeeded-but-unconfirmed, unknown or missing job status, or
+  a pending submission whose job is missing or command-mismatching) and no
+  in-flight retention job, then removes the registry record only. The
+  version gate reads the pending set first and the confirmed set second
+  inside the lock, and the terminal confirmation publish takes the same
+  lock, so the guard always answers for one consistent snapshot. Terminal
+  failed/canceled attempts stay inert (their audit/version metadata is
+  never erased), and nothing is ever sent to Restic: no profile, credential,
+  worker or legacy-target record is read for mutation and no data is deleted
+  remotely.
+- Deletion and every manual enqueue (submissions, retention) are serialized
+  by :data:`MANUAL_TARGET_LIFECYCLE_LOCK`, one shared lock for the whole
+  single-Control-Plane deployment: the guarded delete takes it around its
+  complete check-and-remove span, and the enqueue paths take it from before
+  target revalidation to after the durable job write. The lock is never held
+  across waiting for worker results (the submission coordinator stages,
+  registers and saves without waiting; the bounded download wait happens
+  outside any enqueue). Because the check-and-remove and the enqueuer's
+  durable writes each run inside that same lock, no interleaving can delete
+  an in-use target or enqueue against a removed one. This is an in-process
+  boundary: multi-instance deployments would additionally need cross-instance
+  serialization, which the single deployment does not have.
 """
 
 import re
@@ -62,7 +89,11 @@ from typing import Any, Callable, List, Optional, Tuple, Union
 from src.control_plane.application.ports.manual_backup_targets import (
     ManualBackupTargetRepository,
 )
+from src.control_plane.application.ports.manual_backup_versions import (
+    ManualBackupVersionRepository,
+)
 from src.control_plane.application.ports.ports import (
+    JobRepository,
     RetentionPolicyRepository,
     SecretRepository,
     StorageProfileRepository,
@@ -71,8 +102,10 @@ from src.control_plane.application.ports.ports import (
 )
 from src.control_plane.auth import ROLE_ADMIN, ROLE_OPERATOR, ROLE_ORDER, ROLE_VIEWER
 from src.control_plane.domain.manual_backup_targets import ManualBackupTargetRecord
+from src.control_plane.domain.models import JobStatus
 from src.manual_backup_limits import (
     MANUAL_BACKUP_DERIVED_NAMESPACE,
+    MANUAL_BACKUP_WRITE_COMMAND,
     is_vaultline_derived_manual_repository,
 )
 
@@ -150,6 +183,35 @@ class ManualBackupTargetUnavailable(ManualBackupTargetError):
     """An authorized submission is rejected: disabled or stale storage."""
 
 
+#: 409 ``code`` for a delete refused because a confirmed version exists.
+MANUAL_BACKUP_TARGET_DELETE_BLOCKED_HAS_VERSIONS = "manual_backup_target_has_versions"
+#: 409 ``code`` for a delete refused because a still-reconcilable manual
+#: write attempt or in-flight retention work exists for the target.
+MANUAL_BACKUP_TARGET_DELETE_BLOCKED_HAS_ACTIVE_JOBS = "manual_backup_target_has_active_jobs"
+
+
+class ManualBackupTargetDeleteBlocked(ManualBackupTargetError):
+    """The guarded delete was refused: the target is still pinned.
+
+    ``code`` is the API tracker code: ``manual_backup_target_has_versions"
+    for a confirmed version, ``manual_backup_target_has_active_jobs`` for a
+    queued/running/still-reconcilable attempt or in-flight retention work.
+    A refused delete never touches stored state of any kind.
+    """
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
+#: One shared manual-target lifecycle lock for the whole single Control
+#: Plane deployment. The guarded delete holds it across its complete
+#: check-and-remove span; the manual submit and retention dispatch paths
+#: hold it from before target revalidation to after their durable job
+#: write. It is never held across waiting for worker results.
+MANUAL_TARGET_LIFECYCLE_LOCK = threading.RLock()
+
+
 @dataclass(frozen=True)
 class ManualBackupTargetView:
     """Redacted target shape for member viewers and operators.
@@ -178,6 +240,8 @@ class ManualBackupTargetService:
         retention_policies: RetentionPolicyRepository,
         secrets: SecretRepository,
         legacy_targets: TargetRepository,
+        manual_versions: Optional[ManualBackupVersionRepository] = None,
+        manual_jobs: Optional[JobRepository] = None,
         profile_rclone_remote_resolver: Optional[Callable[[Any], Optional[str]]] = None,
         settings_provider: Optional[Callable[[], Any]] = None,
         legacy_effective_repository_resolver: Optional[Callable[[Any], Optional[str]]] = None,
@@ -188,6 +252,12 @@ class ManualBackupTargetService:
         self.retention_policies = retention_policies
         self.secrets = secrets
         self.legacy_targets = legacy_targets
+        #: The metadata-only manual version registry and the durable job
+        #: repository, trusted collaborators for the guarded delete's bounded
+        #: idleness checks. Applications wired without them cannot prove a
+        #: target unused, so deletion fails closed instead of guessing.
+        self.manual_versions = manual_versions
+        self.manual_jobs = manual_jobs
         #: The Control Plane's own profile-scoped rclone.conf resolution,
         #: reduced to the validated remote alias only (no conf content, no
         #: global configuration fallback).
@@ -218,7 +288,11 @@ class ManualBackupTargetService:
     ) -> ManualBackupTargetRecord:
         """Create one manual target; admin-only, no deletion counterpart."""
         self._require_role(username, role, ROLE_ADMIN)
-        with self._write_lock:
+        # Same proven order as ``delete_target``: the shared single-deployment
+        # lifecycle lock first, then the per-instance metadata write lock, so
+        # a create/update can never interleave with (or resurrect across) a
+        # guarded delete's check-and-remove.
+        with MANUAL_TARGET_LIFECYCLE_LOCK, self._write_lock:
             normalized_name = self._normalise_name(name)
             usernames = self._normalise_usernames(allowed_usernames)
             if not isinstance(enabled, bool):
@@ -263,7 +337,10 @@ class ManualBackupTargetService:
         """Replace only the explicitly passed metadata fields; admin-only."""
         self._require_role(username, role, ROLE_ADMIN)
         target_id = self._normalise_identifier(target_id, "target_id")
-        with self._write_lock:
+        # Same proven order as ``delete_target``: lifecycle lock first, then
+        # the per-instance metadata write lock — a stale read-and-upsert can
+        # therefore never resurrect a record a guarded delete removed.
+        with MANUAL_TARGET_LIFECYCLE_LOCK, self._write_lock:
             existing = self.manual_targets.get(target_id)
             if existing is None:
                 raise ManualBackupTargetConflict("unknown manual backup target")
@@ -368,6 +445,112 @@ class ManualBackupTargetService:
         # change elsewhere; the stored state of this target is untouched.
         self.revalidate_target_storage(target.id)
         return target
+
+    # ---- guarded admin delete (S1/S2) -----------------------------------------
+
+    def delete_target(self, username: str, role: str, target_id: str) -> None:
+        """Delete one unused manual backup target; admin-only, metadata-only.
+
+        The unknown target is the same uniform
+        ``ManualBackupTargetConflict("unknown manual backup target")`` miss
+        the update path serves; a pinned target raises
+        :class:`ManualBackupTargetDeleteBlocked` with the tracker ``code``.
+        A successful delete removes exactly the manual target registry record
+        under the shared lifecycle plus metadata write locks (in that fixed
+        order, like every metadata write): no confirmed version, no still-
+        reconcilable write attempt and no in-flight retention job may exist.
+        Version metadata (failed/canceled attempts) stays inert, and no
+        Restic call, profile change, credential change or worker change ever
+        happens here.
+        """
+        self._require_role(username, role, ROLE_ADMIN)
+        target_id = self._normalise_identifier(target_id, "target_id")
+        # The delete shares the metadata write lock used by
+        # ``create_target``/``update_target`` in the fixed order (lifecycle
+        # first, metadata write second, everywhere): the guarded
+        # check-and-remove is therefore serialized against every metadata
+        # write, and a concurrent PATCH can never read the record, observe
+        # the delete, and upsert-resurrect it afterwards.
+        with MANUAL_TARGET_LIFECYCLE_LOCK, self._write_lock:
+            target = self.manual_targets.get(target_id)
+            if target is None:
+                raise ManualBackupTargetConflict("unknown manual backup target")
+            self._assert_target_is_unused(target)
+            if not self.manual_targets.delete(target_id):
+                raise ManualBackupTargetConflict("unknown manual backup target")
+
+    def _assert_target_is_unused(self, target: ManualBackupTargetRecord) -> None:
+        """Refuse any deletion while versions or reconcilable work pin it.
+
+        The checks read bounded, target-scoped metadata only. Both version
+        reads run inside the lifecycle lock, and every state transition that
+        could change either (submission enqueue/rollback and the terminal
+        confirmation publish) takes the same lock, so reading the *pending*
+        set first and the *confirmed* set second is one consistent snapshot:
+        a submission pending at the first read is still pending here (nothing
+        can confirm or discard it mid-guard), and a version confirmed at any
+        point before the second read is present in it. A version that becomes
+        confirmed mid-guard is therefore impossible, and one already
+        confirmed is always caught — a confirmed version keeps its exact
+        ``versions`` code and priority over the ``active`` code.
+
+        1. A version confirmed in that snapshot answers the ``versions`` code
+           — dumps link through the confirmed version, so they are closed out
+           here too.
+        2. Every pending submission's job must be *provably* terminal:
+           deletion proceeds only for an exact FAILED or CANCELED outcome —
+           no transition exists from a terminal outcome back to an in-flight
+           or succeeded state, claims take only PENDING rows, and the
+           confirmation gate publishes only from a SUCCEEDED report, so a
+           failed/canceled attempt can never publish a version later and its
+           metadata may stay inert. A missing or command-mismatching job
+           (the write job can no longer be reconciled), a
+           queued/running/unknown/missing status, a succeeded-but-still-
+           unconfirmed record and any other unconfirmed status all fail
+           closed with the ``active`` code; blocking the succeeded-unconfirmed
+           case is what prevents an orphan confirmation.
+        3. Any in-flight (queued/running/unconfirmed) retention job pinned to
+           this target in its payload answers the ``active`` code, even with
+           zero confirmed versions.
+
+        Without the history collaborators wired (version registry and job
+        repository) the boundary cannot prove idleness at all and fails
+        closed with the ``active`` code instead of guessing or deleting.
+        """
+        versions, jobs = self.manual_versions, self.manual_jobs
+        if versions is None or jobs is None:
+            raise ManualBackupTargetDeleteBlocked(
+                MANUAL_BACKUP_TARGET_DELETE_BLOCKED_HAS_ACTIVE_JOBS,
+                "the manual backup target cannot be proven unused and was not deleted",
+            )
+        # Consistent snapshot: pending first, confirmed second (see above).
+        pending_job_ids = versions.list_pending_job_ids(target.id)
+        if versions.list_confirmed(target.id):
+            raise ManualBackupTargetDeleteBlocked(
+                MANUAL_BACKUP_TARGET_DELETE_BLOCKED_HAS_VERSIONS,
+                "the manual backup target has confirmed versions and cannot be deleted",
+            )
+        for job_id in pending_job_ids:
+            job = jobs.get(job_id)
+            if job is None or job.command != MANUAL_BACKUP_WRITE_COMMAND:
+                raise ManualBackupTargetDeleteBlocked(
+                    MANUAL_BACKUP_TARGET_DELETE_BLOCKED_HAS_ACTIVE_JOBS,
+                    "a manual backup write attempt cannot be reconciled and was not deleted",
+                )
+            status = JobStatus.normalize(job.status)
+            # Fail closed: only a provably terminal FAILED/CANCELED outcome
+            # may pass; every other status — including unknown legacy values
+            # and a missing status — is treated as still-reconcilable.
+            if status not in (JobStatus.FAILED, JobStatus.CANCELED):
+                raise ManualBackupTargetDeleteBlocked(
+                    MANUAL_BACKUP_TARGET_DELETE_BLOCKED_HAS_ACTIVE_JOBS,
+                    "the manual backup target has active backup jobs and cannot be deleted",
+                )
+        if jobs.has_active_manual_retention_for_target(target.id):
+            raise ManualBackupTargetDeleteBlocked(
+                MANUAL_BACKUP_TARGET_DELETE_BLOCKED_HAS_ACTIVE_JOBS,
+                "the manual backup target has active retention jobs and cannot be deleted",
+            )
 
     # ---- trusted-coordinator revalidation ---------------------------------------
 

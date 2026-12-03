@@ -1918,6 +1918,11 @@ class ControlPlaneRequestHandler(ManualBackupTransferHTTPMixin, ManualBackupDown
                 if not deleted:
                     return self._write_json(404, {"error": "user not found"})
                 return self._write_empty(204)
+            # Manual backup targets are scoped, guarded metadata: their DELETE
+            # is admin-authenticated again exactly like the POST/PATCH routes
+            # and never reaches the legacy target paths below.
+            if len(parts) == 4 and parts[:3] == ["api", "v1", "manual-backup-targets"]:
+                return self._handle_manual_backup_target_delete(parts[3])
             if len(parts) == 4 and parts[:3] == ["api", "v1", "targets"]:
                 deleted = self._control_plane_service().delete_target(parts[3])
                 if not deleted:
@@ -2412,8 +2417,10 @@ class ControlPlaneRequestHandler(ManualBackupTransferHTTPMixin, ManualBackupDown
             return self._write_json(403, {"error": "forbidden"}, head_only=head_only)
         return self._write_file(candidate, content_type, head_only=head_only)
 
-    def _write_empty(self, status_code: int):
+    def _write_empty(self, status_code: int, extra_headers: dict | None = None):
         self.send_response(status_code)
+        for key, value in (extra_headers or {}).items():
+            self.send_header(key, value)
         self.send_header("Content-Length", "0")
         self.end_headers()
 
@@ -2601,6 +2608,11 @@ def build_application() -> ControlPlaneApplication:
         profile_rclone_remote_resolver=_profile_rclone_remote_alias_resolver(control_plane_service),
         settings_provider=control_plane_service.get_settings,
         legacy_effective_repository_resolver=_legacy_effective_repository_resolver(control_plane_service),
+        # The guarded delete reuses the same version registry and job
+        # repository the submission/retention enqueuers write, so idleness is
+        # proven against one shared, bounded metadata view.
+        manual_versions=manual_version_repository,
+        manual_jobs=control_plane_service.job_repository,
     )
     # Submission coordinator assembled over the shared mode repositories, the
     # application-owned upload slots and the idle purge lane. Export of staged

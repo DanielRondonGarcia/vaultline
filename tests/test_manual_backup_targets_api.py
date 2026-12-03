@@ -12,6 +12,7 @@ caller scope.
 
 import base64
 import http.client
+import datetime
 import json
 import os
 import tempfile
@@ -31,15 +32,27 @@ from src.control_plane.auth import AuthService
 from src.control_plane.domain.manual_backup_versions import ManualBackupVersionRecord
 from src.control_plane.domain.models import BackupTargetRecord, JobRecord, JobStatus, SecretRecord
 from src.manual_backup_limits import MANUAL_BACKUP_WRITE_COMMAND
+from src.control_plane.infrastructure.repositories.in_memory import (
+    InMemoryJobRepository,
+)
 from src.control_plane.infrastructure.repositories.manual_backup_targets import (
     InMemoryManualBackupTargetRepository,
     SQLiteManualBackupTargetRepository,
+)
+from src.control_plane.infrastructure.repositories.manual_backup_versions import (
+    InMemoryManualBackupVersionRepository,
 )
 import src.control_plane.main as main_module
 
 MASTER_KEY = base64.urlsafe_b64encode(b"0" * 32).decode()
 MANUAL_REPOSITORY = "rclone:manual-repo:manual-backups"
 REPOSITORY_MARKER = "rclone:manual-repo"
+MANUAL_RETENTION_COMMAND = "manual_backup.retention"
+MANUAL_JOB_REQUESTED_BY = "manual_backups"
+MANUAL_JOB_TRIGGER = "manual_backups"
+SNAPSHOT_ID = "a" * 64
+FINGERPRINT_HEX = "f" * 64
+FIXED_NOW = datetime.datetime(2025, 3, 1, 12, 30, 0, tzinfo=datetime.timezone.utc)
 
 ADMIN_FIELDS = (
     "id",
@@ -201,7 +214,7 @@ class ManualBackupTargetsRouteTestCase(unittest.TestCase):
         profile = self.application.control_plane_service.create_storage_profile(
             name=f"profile-{self._profile_seq}",
             backend_type="rclone",
-            environment={"RESTIC_REPOSITORY": "rclone:other-repo:manual-backups"},
+            environment={"RESTIC_REPOSITORY": f"rclone:other-repo-{self._profile_seq}:manual-backups"},
             secret_refs={"RESTIC_PASSWORD": secret.id},
         )
         return profile.id
@@ -683,6 +696,316 @@ class ManualBackupTargetsRouteTestCase(unittest.TestCase):
 
     # --- closed routes, scoped version routes and isolation ------------------
 
+    # --- guarded admin DELETE (T1, S1/S2) ------------------------------------
+
+    def delete_history_fixture(self):
+        """A delete-capable target service plus synthetic history stores.
+
+        Version and job metadata are seeded through the same public
+        repositories the delete guard reads; nothing here runs real worker
+        execution, touches Restic data or changes any storage profile.
+        """
+        versions = InMemoryManualBackupVersionRepository()
+        jobs = InMemoryJobRepository()
+        service = ManualBackupTargetService(
+            manual_targets=self.service.manual_targets,
+            workers=self.service.workers,
+            storage_profiles=self.service.storage_profiles,
+            retention_policies=self.service.retention_policies,
+            secrets=self.service.secrets,
+            legacy_targets=self.service.legacy_targets,
+            manual_versions=versions,
+            manual_jobs=jobs,
+        )
+        self.application.manual_backup_target_service = service
+        return service, versions, jobs
+
+    def seed_write_submission(self, target, versions, *, job_id):
+        versions.register(
+            ManualBackupVersionRecord(
+                job_id=job_id,
+                target_id=target.id,
+                uploader_username="operator1",
+                filename="edge-router.cfg",
+                repository_fingerprint=FINGERPRINT_HEX,
+                submitted_at=FIXED_NOW,
+            )
+        )
+
+    def seed_write_job(self, target, jobs, *, job_id, status, command=MANUAL_BACKUP_WRITE_COMMAND):
+        jobs.save(
+            JobRecord(
+                id=job_id,
+                worker_id=target.worker_id,
+                command=command,
+                payload={},
+                requested_by=MANUAL_JOB_REQUESTED_BY,
+                target_id=None,
+                trigger=MANUAL_JOB_TRIGGER,
+                status=status,
+            )
+        )
+
+    def seed_confirmed_version(self, target, versions, *, job_id):
+        self.seed_write_submission(target, versions, job_id=job_id)
+        versions.confirm(job_id, SNAPSHOT_ID, FIXED_NOW)
+
+    def seed_retention_job(self, target, jobs, *, job_id, status):
+        jobs.save(
+            JobRecord(
+                id=job_id,
+                worker_id=target.worker_id,
+                command=MANUAL_RETENTION_COMMAND,
+                payload={
+                    "manual_target_id": target.id,
+                    "forget_args": ["--keep-daily", "7"],
+                },
+                requested_by=MANUAL_JOB_REQUESTED_BY,
+                target_id=None,
+                trigger=MANUAL_JOB_TRIGGER,
+                status=status,
+            )
+        )
+
+    def delete_detail(self, target_id, actor="admin1"):
+        status, payload, headers = self.request(
+            "DELETE", f"/api/v1/manual-backup-targets/{target_id}", actor=actor
+        )
+        return status, payload, headers
+
+    def test_delete_is_admin_only_204_bodyless_and_spares_storage(self):
+        target = self.seed_manual_target()
+        service, versions, jobs = self.delete_history_fixture()
+        detail = f"/api/v1/manual-backup-targets/{target.id}"
+        # Authentication and role are checked before any mutation.
+        self.assertEqual(self.request("DELETE", detail, actor=None)[0], 401)
+        self.assertIsNotNone(service.manual_targets.get(target.id))
+        for actor in ("operator1", "viewer1"):
+            with self.subTest(actor=actor):
+                status, payload, _ = self.request("DELETE", detail, actor=actor)
+                self.assertEqual(status, 403)
+                self.assertEqual(payload, {"error": "forbidden"})
+                self.assertIsNotNone(service.manual_targets.get(target.id))
+        status, payload, headers = self.request("DELETE", detail)
+        self.assertEqual(status, 204)
+        self.assertIsNone(payload)
+        self.assertEqual(headers.get("Cache-Control"), "no-store")
+        self.assertEqual(headers.get("Content-Length"), "0")
+        self.assertEqual(
+            self.request("GET", detail)[1],
+            {"error": "manual backup target not found"},
+        )
+        self.assertEqual(self.target_ids(), [])
+        # No Restic call, no profile/policy/credential/worker change and no
+        # job was enqueued by the deletion itself.
+        control_plane = self.application.control_plane_service
+        self.assertIsNotNone(control_plane.storage_profile_repository.get(self.profile_id))
+        self.assertIsNotNone(control_plane.secret_repository.get(self.password_secret_id))
+        self.assertIsNotNone(control_plane.retention_policy_repository.get(self.policy_id))
+        self.assertIsNotNone(control_plane.worker_repository.get("worker-a"))
+        self.assertEqual(control_plane.target_repository.list(), [])
+        self.assertEqual(jobs.list(), [])
+        self.assertEqual(versions.list_confirmed(target.id), [])
+        # The freed metadata stays fully creatable again.
+        recreated = self.seed_manual_target(name="edge-router-again")
+        self.assertIsNotNone(service.manual_targets.get(recreated.id))
+
+    def test_delete_with_terminal_failed_attempt_succeeds_keeps_metadata_inert(self):
+        for attempt_status in (JobStatus.FAILED, JobStatus.CANCELED):
+            with self.subTest(attempt=attempt_status):
+                target = self.seed_manual_target(enabled=False)
+                service, versions, jobs = self.delete_history_fixture()
+                job_id = "write-inert-1"
+                self.seed_write_submission(target, versions, job_id=job_id)
+                self.seed_write_job(target, jobs, job_id=job_id, status=attempt_status)
+                status, payload, headers = self.request(
+                    "DELETE", f"/api/v1/manual-backup-targets/{target.id}"
+                )
+                self.assertEqual(status, 204)
+                record = versions.get_submission(job_id)
+                self.assertIsNotNone(record)
+                self.assertTrue(record.is_pending)
+                self.assertEqual(record.target_id, target.id)
+                self.assertEqual(versions.list_confirmed(target.id), [])
+                self.assertEqual(jobs.get(job_id).status, attempt_status)
+
+    def test_delete_absent_target_is_a_uniform_404(self):
+        service, versions, jobs = self.delete_history_fixture()
+        status, payload, headers = self.request(
+            "DELETE", "/api/v1/manual-backup-targets/no-such-target"
+        )
+        self.assertEqual(status, 404)
+        self.assertEqual(payload, {"error": "manual backup target not found"})
+        self.assertEqual(headers.get("Cache-Control"), "no-store")
+        self.assertEqual(service.manual_targets.list(), [])
+
+    def test_delete_blocked_by_confirmed_version_answers_409_versions(self):
+        target = self.seed_manual_target()
+        service, versions, jobs = self.delete_history_fixture()
+        self.seed_confirmed_version(target, versions, job_id="write-confirmed-1")
+        self.seed_write_job(
+            target, jobs, job_id="write-confirmed-1", status=JobStatus.SUCCEEDED
+        )
+        status, payload, headers = self.request(
+            "DELETE", f"/api/v1/manual-backup-targets/{target.id}"
+        )
+        self.assertEqual(status, 409)
+        self.assertEqual(
+            payload,
+            {
+                "error": "the manual backup target has confirmed versions and cannot be deleted",
+                "code": "manual_backup_target_has_versions",
+            },
+        )
+        self.assertEqual(
+            headers.get("Cache-Control"), "no-store"
+        )
+        self.assertIsNotNone(service.manual_targets.get(target.id))
+        # The confirmation and its durable job row stay exactly as they were.
+        record = versions.get_submission("write-confirmed-1")
+        self.assertFalse(record.is_pending)
+        self.assertEqual(record.snapshot_id, SNAPSHOT_ID)
+        self.assertIsNotNone(jobs.get("write-confirmed-1"))
+
+    def test_delete_blocks_queued_running_and_unconfirmed_attempts(self):
+        cases = (
+            ("queued", JobStatus.PENDING),
+            ("running", JobStatus.IN_PROGRESS),
+            ("still-reconcilable", JobStatus.UNCONFIRMED),
+        )
+        for attempt, attempt_status in cases:
+            with self.subTest(attempt=attempt):
+                # A blocked delete keeps its target, so every attempt gets its
+                # own isolated storage profile (manual repositories are
+                # exclusive).
+                target = self.seed_manual_target(
+                    name=f"{attempt}-router", storage_profile_id=self.seed_second_profile()
+                )
+                service, versions, jobs = self.delete_history_fixture()
+                self.seed_write_submission(target, versions, job_id=f"write-{attempt}-1")
+                self.seed_write_job(
+                    target, jobs, job_id=f"write-{attempt}-1", status=attempt_status
+                )
+                status, payload, headers = self.request(
+                    "DELETE", f"/api/v1/manual-backup-targets/{target.id}"
+                )
+                self.assertEqual(status, 409)
+                self.assertEqual(
+                    payload["code"], "manual_backup_target_has_active_jobs"
+                )
+                self.assertIsNotNone(service.manual_targets.get(target.id))
+                self.assertTrue(versions.get_submission(f"write-{attempt}-1").is_pending)
+                self.assertEqual(jobs.get(f"write-{attempt}-1").status, attempt_status)
+
+    def test_delete_cannot_orphan_a_succeeded_but_unconfirmed_attempt(self):
+        target = self.seed_manual_target(name="late-confirm-router")
+        service, versions, jobs = self.delete_history_fixture()
+        self.seed_write_submission(target, versions, job_id="write-late-1")
+        self.seed_write_job(
+            target, jobs, job_id="write-late-1", status=JobStatus.SUCCEEDED
+        )
+        status, payload, _ = self.request(
+            "DELETE", f"/api/v1/manual-backup-targets/{target.id}"
+        )
+        self.assertEqual(status, 409)
+        self.assertEqual(payload["code"], "manual_backup_target_has_active_jobs")
+        # Once the attempt confirms, only the confirmed-version guard remains:
+        # deletion is blocked again instead of orphaning the confirmation.
+        versions.confirm("write-late-1", SNAPSHOT_ID, FIXED_NOW)
+        status, payload, _ = self.request(
+            "DELETE", f"/api/v1/manual-backup-targets/{target.id}"
+        )
+        self.assertEqual(status, 409)
+        self.assertEqual(payload["code"], "manual_backup_target_has_versions")
+        self.assertIsNotNone(service.manual_targets.get(target.id))
+
+    def test_delete_blocks_pending_version_with_missing_or_nonmatching_job(self):
+        cases = (
+            ("missing", None),
+            ("nonmatching", "backup.run"),
+        )
+        for attempt, command in cases:
+            with self.subTest(attempt=attempt):
+                # A blocked delete keeps its target, so every attempt gets its
+                # own isolated storage profile (manual repositories are
+                # exclusive).
+                target = self.seed_manual_target(
+                    name=f"{attempt}-router", storage_profile_id=self.seed_second_profile()
+                )
+                service, versions, jobs = self.delete_history_fixture()
+                self.seed_write_submission(
+                    target, versions, job_id=f"write-{attempt}-1"
+                )
+                if command is not None:
+                    self.seed_write_job(
+                        target,
+                        jobs,
+                        job_id=f"write-{attempt}-1",
+                        status=JobStatus.SUCCEEDED,
+                        command=command,
+                    )
+                status, payload, _ = self.request(
+                    "DELETE", f"/api/v1/manual-backup-targets/{target.id}"
+                )
+                self.assertEqual(status, 409)
+                self.assertEqual(
+                    payload["code"], "manual_backup_target_has_active_jobs"
+                )
+                self.assertIsNotNone(service.manual_targets.get(target.id))
+
+    def test_delete_blocks_inflight_retention_even_with_zero_confirmed_versions(self):
+        for attempt, attempt_status in (
+            ("queued", JobStatus.PENDING),
+            ("running", JobStatus.IN_PROGRESS),
+            ("still-reconcilable", JobStatus.UNCONFIRMED),
+        ):
+            with self.subTest(attempt=attempt):
+                # A blocked delete keeps its target, so every attempt gets its
+                # own isolated storage profile (manual repositories are
+                # exclusive).
+                target = self.seed_manual_target(
+                    name=f"retention-{attempt}", storage_profile_id=self.seed_second_profile()
+                )
+                service, versions, jobs = self.delete_history_fixture()
+                self.seed_retention_job(
+                    target, jobs, job_id=f"retention-{attempt}-1", status=attempt_status
+                )
+                self.assertEqual(versions.list_confirmed(target.id), [])
+                status, payload, _ = self.request(
+                    "DELETE", f"/api/v1/manual-backup-targets/{target.id}"
+                )
+                self.assertEqual(status, 409)
+                self.assertEqual(
+                    payload["code"], "manual_backup_target_has_active_jobs"
+                )
+                self.assertIsNotNone(service.manual_targets.get(target.id))
+                self.assertEqual(
+                    jobs.get(f"retention-{attempt}-1").status, attempt_status
+                )
+        # A terminal retention outcome no longer pins the target.
+        target = self.seed_manual_target(name="retention-finished")
+        service, versions, jobs = self.delete_history_fixture()
+        self.seed_retention_job(
+            target, jobs, job_id="retention-finished-1", status=JobStatus.FAILED
+        )
+        status, _, _ = self.request("DELETE", f"/api/v1/manual-backup-targets/{target.id}")
+        self.assertEqual(status, 204)
+        self.assertEqual(jobs.get("retention-finished-1").status, JobStatus.FAILED)
+
+    def test_legacy_target_delete_route_behavior_is_unchanged(self):
+        legacy_repository = self.application.control_plane_service.target_repository
+        saved = legacy_repository.save(
+            BackupTargetRecord(name="legacy-router", worker_id="worker-a")
+        )
+        status, payload, _ = self.request("DELETE", f"/api/v1/targets/{saved.id}")
+        self.assertEqual(status, 204)
+        self.assertIsNone(legacy_repository.get(saved.id))
+        status, payload, _ = self.request("DELETE", "/api/v1/targets/missing-legacy-id")
+        # Existing legacy behavior: an unknown legacy target is a ValueError
+        # rejection, unchanged by the manual DELETE route.
+        self.assertEqual(status, 400)
+        self.assertEqual(payload, {"error": "target not found: missing-legacy-id"})
+
     def test_derived_profile_target_resolves_through_the_real_build_wiring(self):
         """S1: an rclone profile in this picker list is accepted, with the
         repository derived through the real build_application-wired resolvers.
@@ -798,13 +1121,19 @@ class ManualBackupTargetsRouteTestCase(unittest.TestCase):
             ("POST", f"/api/v1/manual-backup-targets/{target.id}", {"tags": []}),
             ("POST", f"/api/v1/manual-backup-targets/{target.id}/versions", {"tags": []}),
             ("PATCH", "/api/v1/manual-backup-targets", {"tags": []}),
-            ("DELETE", f"/api/v1/manual-backup-targets/{target.id}", "unset"),
         ]
         for method, path, body in closed:
             with self.subTest(method=method, path=path):
                 response = self.request(method, path, body)
                 self.assertEqual(response[0], 404)
                 self.assertEqual(response[0:2], (404, {"error": "not found"}))
+        # T1: DELETE of a known target is the guarded admin route, never a
+        # closed 404; without the history collaborators the route fails
+        # closed on the active-jobs tracker code instead of deleting.
+        status, payload, headers = self.delete_detail(target.id)
+        self.assertEqual(status, 409)
+        self.assertEqual(payload["code"], "manual_backup_target_has_active_jobs")
+        self.assertEqual(headers.get("Cache-Control"), "no-store")
 
     def test_manual_targets_never_join_a_legacy_route_response(self):
         self.seed_manual_target(name="manual-edge")
@@ -977,6 +1306,10 @@ class ManualBackupTargetsMissingServiceTestCase(unittest.TestCase):
         )
         self.assertEqual(
             self.request("PATCH", "/api/v1/manual-backup-targets/some-id", {"name": "x"}),
+            (404, {"error": "not found"}),
+        )
+        self.assertEqual(
+            self.request("DELETE", "/api/v1/manual-backup-targets/some-id"),
             (404, {"error": "not found"}),
         )
 

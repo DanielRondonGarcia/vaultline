@@ -10,20 +10,35 @@ never deletes, enqueues, dispatches, decrypts, or touches the network.
 """
 
 import dataclasses
+import shutil
+import tempfile
 import threading
 import unittest
+from datetime import datetime, timezone
 
 from src.control_plane.application.services.manual_backup_targets import (
     ManualBackupTargetAccessDenied,
     ManualBackupTargetConflict,
+    ManualBackupTargetDeleteBlocked,
     ManualBackupTargetError,
     ManualBackupTargetService,
     ManualBackupTargetUnavailable,
 )
+from src.control_plane.application.services.manual_backup_staging import (
+    ManualBackupStaging,
+)
+from src.control_plane.application.services.manual_backup_submissions import (
+    ManualBackupSubmissionService,
+)
 from src.control_plane.auth import ROLE_ADMIN, ROLE_OPERATOR, ROLE_VIEWER
 from src.control_plane.domain.manual_backup_targets import ManualBackupTargetRecord
+from src.control_plane.domain.manual_backup_versions import (
+    ManualBackupVersionRecord,
+)
 from src.control_plane.domain.models import (
     BackupTargetRecord,
+    JobRecord,
+    JobStatus,
     RetentionPolicyRecord,
     SecretRecord,
     SettingsRecord,
@@ -31,6 +46,7 @@ from src.control_plane.domain.models import (
     WorkerRecord,
 )
 from src.control_plane.infrastructure.repositories.in_memory import (
+    InMemoryJobRepository,
     InMemoryRetentionPolicyRepository,
     InMemorySecretRepository,
     InMemoryStorageProfileRepository,
@@ -39,6 +55,14 @@ from src.control_plane.infrastructure.repositories.in_memory import (
 )
 from src.control_plane.infrastructure.repositories.manual_backup_targets import (
     InMemoryManualBackupTargetRepository,
+    SQLiteManualBackupTargetRepository,
+)
+from src.control_plane.infrastructure.repositories.manual_backup_versions import (
+    InMemoryManualBackupVersionRepository,
+    SQLiteManualBackupVersionRepository,
+)
+from src.control_plane.infrastructure.repositories.sqlite import (
+    SQLiteJobRepository,
 )
 
 MANUAL_REPOSITORY = "rclone:daniel.actsis:manual-backups"
@@ -54,6 +78,10 @@ ADMIN = "admin-user"
 OPERATOR = "operator-user"
 VIEWER = "viewer-user"
 STRANGER = "stranger-user"
+
+RACE_FINGERPRINT = "e" * 64
+SNAPSHOT_ID = "a" * 64
+SEED_NOW = datetime(2025, 3, 1, 12, 30, 0, tzinfo=timezone.utc)
 
 
 def make_worker(worker_id="worker-a"):
@@ -353,9 +381,18 @@ class ManualBackupTargetServiceTestCase(unittest.TestCase):
         self.assertEqual([view.id for view in viewer_views], [target.id])
         self.assertEqual(self.service.list_targets(STRANGER, ROLE_OPERATOR), [])
 
-    def test_no_deletion_surface_exists(self):
-        for method in ("delete_target", "remove_target", "destroy_target"):
+    def test_target_management_delete_is_a_single_admin_guarded_surface(self):
+        # T1 (S1/S2): the boundary now has exactly one intentional delete
+        # surface, and it is the guarded, admin-only ``delete_target``.
+        self.assertTrue(hasattr(self.service, "delete_target"))
+        for method in ("remove_target", "destroy_target", "drop_target"):
             self.assertFalse(hasattr(self.service, method))
+        target = self.seed_target()
+        for username, role in ((OPERATOR, ROLE_OPERATOR), (VIEWER, ROLE_VIEWER)):
+            with self.subTest(identity=(username, role)):
+                with self.assertRaises(ManualBackupTargetAccessDenied):
+                    self.service.delete_target(username, role, target.id)
+                self.assertIsNotNone(self.manual_targets.get(target.id))
 
     # --- reads ---------------------------------------------------------------
 
@@ -1096,6 +1133,655 @@ class ManualBackupDerivedRepositoryTests(unittest.TestCase):
         self.settings = SettingsRecord(restic_repository_base="", restic_password_secret_id=DEFAULT_PASSWORD_REF)
         with self.assertRaises(ManualBackupTargetUnavailable):
             self.service.revalidate_target_storage(target.id)
+
+
+class _RaceClock:
+    def __init__(self):
+        self.value = datetime(2025, 3, 1, 12, 30, 0, tzinfo=timezone.utc)
+
+    def __call__(self):
+        return self.value
+
+
+def _signal_after_register(versions, event):
+    """Set ``event`` after every successful registration (mode-agnostic)."""
+    original_register = versions.register
+
+    def register(record):
+        result = original_register(record)
+        event.set()
+        return result
+
+    versions.register = register
+    return versions
+
+
+def _seed_write_attempt(targets, target_id, *, job_id, job_status=None, job_command="manual_backup.write"):
+    """Seed one pending submission and (optionally) its durable write job."""
+    targets.manual_versions.register(
+        ManualBackupVersionRecord(
+            job_id=job_id,
+            target_id=target_id,
+            uploader_username="admin-user",
+            filename="edge.cfg",
+            repository_fingerprint=RACE_FINGERPRINT,
+            submitted_at=SEED_NOW,
+        )
+    )
+    if job_status is not None:
+        targets.manual_jobs.save(
+            JobRecord(
+                id=job_id,
+                worker_id="worker-a",
+                command=job_command,
+                payload={},
+                requested_by="manual_backups",
+                target_id=None,
+                trigger="manual_backups",
+                status=job_status,
+            )
+        )
+
+
+class ManualBackupTargetDeletionTests(unittest.TestCase):
+    """The guarded admin-only delete over the T7 target service (S1/S2).
+
+    Version and job metadata are synthetic, bounded, seeded through the same
+    public repositories the guard reads. Nothing here touches Restic data,
+    storage profiles, credentials or legacy targets, and nothing is enqueued
+    by the deletion path itself.
+    """
+
+    def setUp(self):
+        self.manual_targets = InMemoryManualBackupTargetRepository()
+        self.legacy_targets = InMemoryTargetRepository()
+        self.workers = InMemoryWorkerRepository()
+        self.storage_profiles = InMemoryStorageProfileRepository()
+        self.retention_policies = InMemoryRetentionPolicyRepository()
+        self.secrets = InMemorySecretRepository()
+        self.workers.save(make_worker("worker-a"))
+        self.storage_profiles.save(make_profile())
+        self.retention_policies.save(make_policy())
+        self.secrets.save(make_secret())
+        self.versions = InMemoryManualBackupVersionRepository()
+        self.jobs = InMemoryJobRepository()
+        self.service = self.build_service(with_history=True)
+
+    def build_service(self, *, with_history):
+        kwargs = (
+            {"manual_versions": self.versions, "manual_jobs": self.jobs}
+            if with_history
+            else {}
+        )
+        return ManualBackupTargetService(
+            manual_targets=self.manual_targets,
+            workers=self.workers,
+            storage_profiles=self.storage_profiles,
+            retention_policies=self.retention_policies,
+            secrets=self.secrets,
+            legacy_targets=self.legacy_targets,
+            **kwargs,
+        )
+
+    def seed_target(self, *, name="edge", enabled=True):
+        return self.service.create_target(
+            "admin-user",
+            ROLE_ADMIN,
+            name=name,
+            worker_id="worker-a",
+            storage_profile_id="profile-1",
+            enabled=enabled,
+        )
+
+    def delete_blocked(self, target_id):
+        with self.assertRaises(ManualBackupTargetDeleteBlocked) as context:
+            self.service.delete_target("admin-user", ROLE_ADMIN, target_id)
+        self.assertIsNotNone(self.manual_targets.get(target_id))
+        return context.exception
+
+    def write_job(self, target_id, *, job_id="write-1", status=JobStatus.PENDING):
+        return self.jobs.save(
+            JobRecord(
+                id=job_id,
+                worker_id="worker-a",
+                command="manual_backup.write",
+                payload={},
+                requested_by="manual_backups",
+                target_id=None,
+                trigger="manual_backups",
+                status=status,
+            )
+        )
+
+    def retention_job(self, target_id, *, job_id="retention-1", status=JobStatus.PENDING):
+        return self.jobs.save(
+            JobRecord(
+                id=job_id,
+                worker_id="worker-a",
+                command="manual_backup.retention",
+                payload={"manual_target_id": target_id, "forget_args": ["--keep-daily", "7"]},
+                requested_by="manual_backups",
+                target_id=None,
+                trigger="manual_backups",
+                status=status,
+            )
+        )
+
+    def submission(self, job_id="write-1"):
+        self.versions.register(
+            ManualBackupVersionRecord(
+                job_id=job_id,
+                target_id=self.target_id,
+                uploader_username="admin-user",
+                filename="edge.cfg",
+                repository_fingerprint=RACE_FINGERPRINT,
+                submitted_at=SEED_NOW,
+            )
+        )
+
+    # --- authorization ---------------------------------------------------------
+
+    def test_delete_requires_admin_and_gives_a_uniform_miss_on_absence(self):
+        self.target_id = self.seed_target().id
+        for username, role in (
+            ("viewer-user", ROLE_VIEWER),
+            ("operator-user", ROLE_OPERATOR),
+            ("admin-user", ROLE_OPERATOR),
+            ("", ROLE_ADMIN),
+        ):
+            with self.subTest(identity=(username, role)):
+                with self.assertRaises(ManualBackupTargetAccessDenied):
+                    self.service.delete_target(username, role, self.target_id)
+                self.assertIsNotNone(self.manual_targets.get(self.target_id))
+        with self.assertRaises(ManualBackupTargetConflict) as absent:
+            self.service.delete_target("admin-user", ROLE_ADMIN, "no-such-target")
+        self.assertEqual(str(absent.exception), "unknown manual backup target")
+        self.assertEqual([item.id for item in self.manual_targets.list()], [self.target_id])
+
+    # --- guards ------------------------------------------------------------------
+
+    def test_delete_is_blocked_by_a_confirmed_version_with_the_versions_code(self):
+        target = self.seed_target()
+        _seed_write_attempt(self.service, target.id, job_id="write-1")
+        self.versions.confirm("write-1", SNAPSHOT_ID, SEED_NOW)
+        blocked = self.delete_blocked(target.id)
+        self.assertEqual(blocked.code, "manual_backup_target_has_versions")
+        # The confirmed record stays exactly as it was after the refusal.
+        confirmed = self.versions.get_submission("write-1")
+        self.assertFalse(confirmed.is_pending)
+        self.assertIsNotNone(confirmed.snapshot_id)
+
+    def test_delete_is_blocked_by_reconcilable_write_attempts_with_the_active_code(self):
+        for attempt, status, command in (
+            ("missing-job", None, "manual_backup.write"),
+            ("nonmatching-command", JobStatus.SUCCEEDED, "backup.run"),
+            ("queued", JobStatus.PENDING, "manual_backup.write"),
+            ("running", JobStatus.IN_PROGRESS, "manual_backup.write"),
+            ("unconfirmed-status", JobStatus.UNCONFIRMED, "manual_backup.write"),
+            ("succeeded-unconfirmed", JobStatus.SUCCEEDED, "manual_backup.write"),
+        ):
+            with self.subTest(attempt=attempt):
+                self.setUp()
+                target = self.seed_target(name=attempt)
+                _seed_write_attempt(
+                    self.service,
+                    target.id,
+                    job_id="write-1",
+                    job_status=status,
+                    job_command=command,
+                )
+                blocked = self.delete_blocked(target.id)
+                self.assertEqual(blocked.code, "manual_backup_target_has_active_jobs")
+                self.assertTrue(self.versions.get_submission("write-1").is_pending)
+                if status is not None:
+                    self.assertEqual(self.jobs.get("write-1").status, status)
+                    self.assertEqual(self.jobs.get("write-1").command, command)
+
+    def test_delete_is_blocked_by_inflight_retention_even_without_versions(self):
+        for attempt, status in (
+            ("queued", JobStatus.PENDING),
+            ("running", JobStatus.IN_PROGRESS),
+            ("unconfirmed", JobStatus.UNCONFIRMED),
+        ):
+            with self.subTest(attempt=attempt):
+                self.setUp()
+                target = self.seed_target(name=f"retention-{attempt}")
+                self.retention_job(target.id, status=status)
+                self.assertEqual(self.versions.list_confirmed(target.id), [])
+                blocked = self.delete_blocked(target.id)
+                self.assertEqual(blocked.code, "manual_backup_target_has_active_jobs")
+                self.assertEqual(self.jobs.get("retention-1").status, status)
+
+    # --- allowed deletions ------------------------------------------------------
+
+    def test_delete_succeeds_with_terminal_failed_attempts_and_keeps_metadata_inert(self):
+        for attempt, status in (("failed", JobStatus.FAILED), ("canceled", JobStatus.CANCELED)):
+            with self.subTest(attempt=attempt):
+                self.setUp()
+                target = self.seed_target(name=attempt, enabled=False)
+                _seed_write_attempt(
+                    self.service,
+                    target.id,
+                    job_id="write-1",
+                    job_status=status,
+                )
+                self.service.delete_target("admin-user", ROLE_ADMIN, target.id)
+                self.assertIsNone(self.manual_targets.get(target.id))
+                # No attempts, remote data or audit metadata are erased.
+                record = self.versions.get_submission("write-1")
+                self.assertIsNotNone(record)
+                self.assertTrue(record.is_pending)
+                self.assertEqual(record.target_id, target.id)
+                self.assertEqual(self.versions.list_confirmed(target.id), [])
+                self.assertEqual(self.jobs.get("write-1").status, status)
+                self.assertEqual(
+                    [job.command for job in self.jobs.list()],
+                    ["manual_backup.write"],
+                )
+
+    def test_delete_after_terminal_retention_succeeds(self):
+        target = self.seed_target(name="retention-done")
+        self.retention_job(target.id, status=JobStatus.FAILED)
+        self.service.delete_target("admin-user", ROLE_ADMIN, target.id)
+        self.assertIsNone(self.manual_targets.get(target.id))
+        self.assertEqual(self.jobs.get("retention-1").status, JobStatus.FAILED)
+
+    # --- limits ------------------------------------------------------------------
+
+    def test_delete_without_history_collaborators_fails_closed(self):
+        target = self.seed_target()
+        bare = self.build_service(with_history=False)
+        with self.assertRaises(ManualBackupTargetDeleteBlocked) as context:
+            bare.delete_target("admin-user", ROLE_ADMIN, target.id)
+        self.assertEqual(context.exception.code, "manual_backup_target_has_active_jobs")
+        self.assertIsNotNone(self.manual_targets.get(target.id))
+
+    def test_delete_fails_closed_on_unknown_or_missing_write_job_status(self):
+        # Allow-by-exclusion is fail-open: any status that is not provably a
+        # terminal FAILED/CANCELED attempt (including unknown legacy values
+        # and a missing status) must fail closed on the active-jobs code.
+        for attempt, status in (
+            ("legacy-unknown", "reconciling"),
+            ("missing-status", None),
+        ):
+            with self.subTest(attempt=attempt):
+                self.setUp()
+                target = self.seed_target(name=attempt)
+                _seed_write_attempt(self.service, target.id, job_id="write-1")
+                self.write_job(target.id, job_id="write-1", status=status)
+                blocked = self.delete_blocked(target.id)
+                self.assertEqual(blocked.code, "manual_backup_target_has_active_jobs")
+                self.assertIsNotNone(self.manual_targets.get(target.id))
+
+    def test_a_concurrent_patch_cannot_resurrect_a_deleted_target(self):
+        target = self.seed_target(name="resurrect")
+        patch_read_the_record = threading.Event()
+        delete_finished = threading.Event()
+        original_get = self.manual_targets.get
+
+        def get(target_id):
+            result = original_get(target_id)
+            # Hold the PATCH exactly between its metadata read and its write
+            # until the delete has finished. Under one shared serialization
+            # the delete simply cannot start while the PATCH holds the span,
+            # so this wait expires and the bounded timeout keeps the test
+            # deadlock-free; without it, the delete removes the record and
+            # the stale write below resurrects it.
+            patch_read_the_record.set()
+            delete_finished.wait(timeout=1.0)
+            return result
+
+        self.manual_targets.get = get
+        patch_outcome = {}
+
+        def patch_late():
+            try:
+                patch_outcome["result"] = self.service.update_target(
+                    "admin-user", ROLE_ADMIN, target.id, name="resurrected"
+                )
+            except Exception as error:
+                patch_outcome["error"] = error
+
+        patcher = threading.Thread(target=patch_late)
+        patcher.start()
+        self.assertTrue(patch_read_the_record.wait(5))
+        self.service.delete_target("admin-user", ROLE_ADMIN, target.id)
+        delete_finished.set()
+        patcher.join(5)
+        self.assertFalse(patcher.is_alive())
+        self.assertIsNone(
+            self.manual_targets.get(target.id),
+            "a metadata write serialized after (or during) a successful delete "
+            "must never resurrect the deleted registry record",
+        )
+
+    def test_a_delete_that_wins_makes_the_concurrent_patch_a_uniform_miss(self):
+        target = self.seed_target(name="delete-first")
+        delete_removed_the_record = threading.Event()
+        original_delete = self.manual_targets.delete
+
+        def delete(target_id):
+            result = original_delete(target_id)
+            delete_removed_the_record.set()
+            return result
+
+        self.manual_targets.delete = delete
+        patch_outcome = {}
+
+        def patch_after_delete():
+            delete_removed_the_record.wait(5)
+            try:
+                patch_outcome["result"] = self.service.update_target(
+                    "admin-user", ROLE_ADMIN, target.id, name="too-late"
+                )
+            except Exception as error:
+                patch_outcome["error"] = error
+
+        patcher = threading.Thread(target=patch_after_delete)
+        patcher.start()
+        self.service.delete_target("admin-user", ROLE_ADMIN, target.id)
+        patcher.join(5)
+        self.assertFalse(patcher.is_alive())
+        self.assertIsInstance(patch_outcome.get("error"), ManualBackupTargetConflict)
+        self.assertEqual(
+            str(patch_outcome["error"]), "unknown manual backup target"
+        )
+        self.assertIsNone(self.manual_targets.get(target.id))
+
+    def test_deletion_never_touches_shared_profile_state_or_enqueues_anything(self):
+        target = self.seed_target(name="spared-storage")
+        _seed_write_attempt(
+            self.service, target.id, job_id="write-1", job_status=JobStatus.FAILED
+        )
+        self.service.delete_target("admin-user", ROLE_ADMIN, target.id)
+        self.assertIsNotNone(self.storage_profiles.get("profile-1"))
+        self.assertIsNotNone(self.secrets.get("secret-1"))
+        self.assertIsNotNone(self.retention_policies.get("policy-1"))
+        self.assertEqual(self.legacy_targets.list(), [])
+        self.assertEqual(
+            [job.command for job in self.jobs.list()],
+            ["manual_backup.write"],
+            "only the pre-seeded synthetic write job exists; deletion enqueued nothing",
+        )
+        recreated = self.seed_target(name="spared-storage-again")
+        self.assertIsNotNone(self.manual_targets.get(recreated.id))
+
+
+class _LifetimeRaceWorld:
+    """Both repository modes for the delete-vs-enqueue lifecycle race tests."""
+
+    sqlite = False
+
+    def make_manual_targets(self):
+        if self.sqlite:
+            self.database_path = f"{self._temp_directory}/race-manual-targets.sqlite3"
+            return SQLiteManualBackupTargetRepository(self.database_path)
+        return InMemoryManualBackupTargetRepository()
+
+    def make_versions(self):
+        if self.sqlite:
+            return SQLiteManualBackupVersionRepository(self.database_path)
+        return InMemoryManualBackupVersionRepository()
+
+    def make_jobs(self):
+        if self.sqlite:
+            return SQLiteJobRepository(self.database_path)
+        return InMemoryJobRepository()
+
+    def make_world(self):
+        manual_targets = self.make_manual_targets()
+        versions = self.make_versions()
+        jobs = self.make_jobs()
+        workers = InMemoryWorkerRepository()
+        storage_profiles = InMemoryStorageProfileRepository()
+        retention_policies = InMemoryRetentionPolicyRepository()
+        secrets = InMemorySecretRepository()
+        legacy_targets = InMemoryTargetRepository()
+        workers.save(make_worker("worker-a"))
+        storage_profiles.save(make_profile())
+        retention_policies.save(make_policy())
+        secrets.save(make_secret())
+        targets = ManualBackupTargetService(
+            manual_targets=manual_targets,
+            workers=workers,
+            storage_profiles=storage_profiles,
+            retention_policies=retention_policies,
+            secrets=secrets,
+            legacy_targets=legacy_targets,
+            manual_versions=versions,
+            manual_jobs=jobs,
+        )
+        submission = ManualBackupSubmissionService(
+            targets=targets,
+            manual_targets=manual_targets,
+            versions=versions,
+            jobs=jobs,
+            staging=ManualBackupStaging(),
+            repository_fingerprint=lambda target: RACE_FINGERPRINT,
+            eligible_worker=lambda worker_id: True,
+            clock=_RaceClock(),
+        )
+        target = targets.create_target(
+            "admin-user", ROLE_ADMIN, name="edge", worker_id="worker-a", storage_profile_id="profile-1"
+        )
+        return targets, submission, target
+
+
+class ManualTargetLifecycleRaceContract:
+    """Delete vs manual submission enqueue under one shared lifecycle lock.
+
+    The single-Control-Plane lock makes both interleavings safe: either the
+    enqueue succeeds while the target still exists (so the guarded delete is
+    refused on the now-active attempt) or the delete wins (so the submission
+    revalidates against the removed target and misses without a durable
+    write). No other interleaving is acceptable.
+    """
+
+    def test_delete_loses_to_a_concurrent_submission_enqueue(self):
+        targets, submission, target = self.make_world()
+        registered = threading.Event()
+        _signal_after_register(targets.manual_versions, registered)
+        outcome = {}
+
+        def delete_once():
+            registered.wait(5)
+            try:
+                targets.delete_target("admin-user", ROLE_ADMIN, target.id)
+                outcome["result"] = "deleted"
+            except ManualBackupTargetDeleteBlocked as blocked:
+                outcome["result"] = blocked.code
+
+        deleter = threading.Thread(target=delete_once)
+        deleter.start()
+        job_id = submission.submit(
+            "admin-user", ROLE_ADMIN, target.id, b"race-bytes", filename="race.cfg"
+        )
+        deleter.join(5)
+        self.assertFalse(deleter.is_alive())
+        self.assertIsInstance(job_id, str)
+        self.assertEqual(outcome["result"], "manual_backup_target_has_active_jobs")
+        record = targets.manual_versions.get_submission(job_id)
+        self.assertIsNotNone(record)
+        self.assertTrue(record.is_pending)
+        self.assertIsNotNone(targets.manual_jobs.get(job_id))
+        # A later terminal outcome frees the target for deletion.
+        job = targets.manual_jobs.get(job_id)
+        job.status = JobStatus.FAILED
+        targets.manual_jobs.save(job)
+        targets.delete_target("admin-user", ROLE_ADMIN, target.id)
+        self.assertIsNone(targets.manual_targets.get(target.id))
+
+    def test_delete_wins_and_a_concurrent_submission_is_a_uniform_miss(self):
+        targets, submission, target = self.make_world()
+        inside_delete = threading.Event()
+        state = {"seen": False}
+        original_get = targets.manual_targets.get
+
+        def get(target_id):
+            result = original_get(target_id)
+            if not state["seen"]:
+                state["seen"] = True
+                inside_delete.set()
+            return result
+
+        targets.manual_targets.get = get
+        outcome = {}
+
+        def submit_late():
+            inside_delete.wait(5)
+            outcome["result"] = submission.submit(
+                "admin-user", ROLE_ADMIN, target.id, b"race-bytes", filename="race.cfg"
+            )
+
+        submitter = threading.Thread(target=submit_late)
+        submitter.start()
+        targets.delete_target("admin-user", ROLE_ADMIN, target.id)
+        submitter.join(5)
+        self.assertFalse(submitter.is_alive())
+        self.assertIsNone(targets.manual_targets.get(target.id))
+        self.assertIsNone(outcome.get("result"))
+        self.assertEqual(
+            [record.target_id for record in targets.manual_versions.list_confirmed(target.id)],
+            [],
+        )
+
+
+class MemoryRepositoryLifecycleRaceTests(
+    ManualTargetLifecycleRaceContract, _LifetimeRaceWorld, unittest.TestCase
+):
+    sqlite = False
+
+
+class SQLiteRepositoryLifecycleRaceTests(
+    ManualTargetLifecycleRaceContract, _LifetimeRaceWorld, unittest.TestCase
+):
+    sqlite = True
+
+    def setUp(self):
+        self._temp_directory = tempfile.mkdtemp(prefix="manual-target-race-")
+        self.addCleanup(shutil.rmtree, self._temp_directory, True)
+
+
+class _RetentionGuardWorld:
+    """Both job-repository modes for the retention status gate guard."""
+
+    sqlite = False
+    #: Only the in-memory job rows can carry a NULL status (the SQLite jobs
+    #: status column is NOT NULL); the SQL gate blocks NULL defensively anyway.
+    supports_null_status = False
+
+    def make_job_repository(self):
+        if self.sqlite:
+            self.database_path = f"{self._temp_directory}/retention-guard.sqlite3"
+            return SQLiteJobRepository(self.database_path)
+        return InMemoryJobRepository()
+
+    def make_world(self):
+        manual_targets = InMemoryManualBackupTargetRepository()
+        versions = InMemoryManualBackupVersionRepository()
+        jobs = self.make_job_repository()
+        workers = InMemoryWorkerRepository()
+        storage_profiles = InMemoryStorageProfileRepository()
+        retention_policies = InMemoryRetentionPolicyRepository()
+        secrets = InMemorySecretRepository()
+        workers.save(make_worker("worker-a"))
+        storage_profiles.save(make_profile())
+        retention_policies.save(make_policy())
+        secrets.save(make_secret())
+        targets = ManualBackupTargetService(
+            manual_targets=manual_targets,
+            workers=workers,
+            storage_profiles=storage_profiles,
+            retention_policies=retention_policies,
+            secrets=secrets,
+            legacy_targets=InMemoryTargetRepository(),
+            manual_versions=versions,
+            manual_jobs=jobs,
+        )
+        target = targets.create_target(
+            "admin-user", ROLE_ADMIN, name="retention-guard", worker_id="worker-a", storage_profile_id="profile-1"
+        )
+        return targets, versions, jobs, target
+
+    @staticmethod
+    def retention_job(jobs, target, *, job_id, status):
+        return jobs.save(
+            JobRecord(
+                id=job_id,
+                worker_id=target.worker_id,
+                command="manual_backup.retention",
+                payload={"manual_target_id": target.id, "forget_args": ["--keep-daily", "7"]},
+                requested_by="manual_backups",
+                target_id=None,
+                trigger="manual_backups",
+                status=status,
+            )
+        )
+
+
+class RetentionStatusGuardContract:
+    """One guard, both backing modes: the retention status gate fails closed.
+
+    The bounded retention-reference query matches the exact command and the
+    exact payload reference exactly as before, but every matching job status
+    is treated as active except the known terminal outcomes — the exact
+    ``succeeded``/``failed``/``canceled`` values (the documented ``cancelled``
+    alias normalizes to ``canceled``). An unknown status such as ``paused``
+    cannot prove active state is over, so the delete is refused with the
+    exact ``manual_backup_target_has_active_jobs`` code and no stored state
+    changes; a terminal retention job alone leaves the target deletable.
+    """
+
+    def test_retention_status_gate_is_fail_closed_for_unknown_states(self):
+        cases = [
+            ("unknown-paused", "paused", True),
+            ("terminal-succeeded", JobStatus.SUCCEEDED, False),
+            ("terminal-failed", JobStatus.FAILED, False),
+            ("terminal-canceled", JobStatus.CANCELED, False),
+            ("documented-cancelled-alias", "cancelled", False),
+        ]
+        if self.supports_null_status:
+            cases.append(("missing-status", None, True))
+        for attempt, status, should_block in cases:
+            with self.subTest(attempt=attempt):
+                targets, versions, jobs, target = self.make_world()
+                job_id = f"retention-{attempt}"
+                self.retention_job(jobs, target, job_id=job_id, status=status)
+                self.assertEqual(versions.list_confirmed(target.id), [])
+                if should_block:
+                    with self.assertRaises(ManualBackupTargetDeleteBlocked) as blocked:
+                        targets.delete_target("admin-user", ROLE_ADMIN, target.id)
+                    self.assertEqual(
+                        blocked.exception.code, "manual_backup_target_has_active_jobs"
+                    )
+                    self.assertIsNotNone(targets.manual_targets.get(target.id))
+                    stored = jobs.get(job_id)
+                    self.assertEqual(JobStatus.normalize(stored.status), JobStatus.normalize(status))
+                    self.assertEqual(stored.command, "manual_backup.retention")
+                    self.assertEqual(stored.payload["manual_target_id"], target.id)
+                else:
+                    targets.delete_target("admin-user", ROLE_ADMIN, target.id)
+                    self.assertIsNone(targets.manual_targets.get(target.id))
+                    stored = jobs.get(job_id)
+                    self.assertIsNotNone(stored)
+                    self.assertEqual(JobStatus.normalize(stored.status), JobStatus.normalize(status))
+
+
+class MemoryJobRepositoryRetentionStatusGuardTests(
+    RetentionStatusGuardContract, _RetentionGuardWorld, unittest.TestCase
+):
+    sqlite = False
+    supports_null_status = True
+
+
+class SQLiteJobRepositoryRetentionStatusGuardTests(
+    RetentionStatusGuardContract, _RetentionGuardWorld, unittest.TestCase
+):
+    sqlite = True
+
+    def setUp(self):
+        self._temp_directory = tempfile.mkdtemp(prefix="retention-status-guard-")
+        self.addCleanup(shutil.rmtree, self._temp_directory, True)
 
 
 if __name__ == "__main__":

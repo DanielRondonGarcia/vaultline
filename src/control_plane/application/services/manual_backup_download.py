@@ -60,6 +60,7 @@ from src.control_plane.application.ports.manual_backup_versions import (
 )
 from src.control_plane.application.ports.ports import (
     JobRepository,
+    MANUAL_BACKUP_RETENTION_COMMAND,
     RetentionPolicyRepository,
 )
 from src.control_plane.auth import ROLE_ADMIN
@@ -68,18 +69,19 @@ from src.control_plane.domain.manual_backup_versions import ManualBackupVersionR
 from src.restic_retention import build_restic_forget_command
 from src.manual_backup_limits import MANUAL_BACKUP_WRITE_COMMAND, MAX_MANUAL_BACKUP_BYTES
 
-try:  # typing-only import: the manual target service owns the read gate
-    from src.control_plane.application.services.manual_backup_targets import (
-        ManualBackupTargetService,
-    )
-except ImportError:  # pragma: no cover
-    ManualBackupTargetService = object
+from src.control_plane.application.services.manual_backup_targets import (
+    MANUAL_TARGET_LIFECYCLE_LOCK,
+    ManualBackupTargetService,
+)
 
 #: Durable manual commands: the scoped dump behind authorized downloads and
 #: the explicitly dispatched manual retention application. The worker module
 #: mirrors these values (a test pins the equality so they cannot drift).
 MANUAL_BACKUP_VERSION_DUMP_COMMAND = "manual_backup.version_dump"
-MANUAL_BACKUP_VERSION_RETENTION_COMMAND = "manual_backup.retention"
+#: Shared with the job repositories through ``ports`` so the guarded delete
+#: can answer its bounded retention-reference query without importing this
+#: service module.
+MANUAL_BACKUP_VERSION_RETENTION_COMMAND = MANUAL_BACKUP_RETENTION_COMMAND
 
 #: Safe fixed job labels, shared with the manual submission write job.
 MANUAL_BACKUP_JOB_REQUESTED_BY = "manual_backups"
@@ -526,44 +528,56 @@ class ManualBackupDownloadService:
             raise ManualBackupRetentionMissingPolicy()
         if not target.enabled:
             raise ManualBackupDownloadUnavailable()
-        # The dispatch pins the current storage fingerprint: the claim gate
-        # revalidates it, so a changed (or unresolvable) storage binding
-        # between dispatch and claim always fails closed instead of running
-        # retention against an unauthorized repository.
-        fingerprint = self._safe_fingerprint(target)
-        if fingerprint is None:
-            raise ManualBackupDownloadUnavailable()
-        # Known confirmed versions must all vouch for the verified current
-        # storage fingerprint; any known mismatch fails closed before dispatch.
-        if not self._known_versions_match_storage(target.id, fingerprint):
-            raise ManualBackupDownloadUnavailable()
-        try:
-            command_parts = build_restic_forget_command(
-                keep_last=policy.keep_last,
-                keep_hourly=policy.keep_hourly,
-                keep_daily=policy.keep_daily,
-                keep_weekly=policy.keep_weekly,
-                keep_monthly=policy.keep_monthly,
-                keep_yearly=policy.keep_yearly,
-                prune=bool(policy.prune),
+        # From here until the durable save the dispatch runs inside the shared
+        # single-deployment MANUAL_TARGET_LIFECYCLE_LOCK: the target-service
+        # revalidation through the verified repository fingerprint and the
+        # bounded version-history check precede the durable job write inside
+        # the same critical section, so a concurrent guarded admin delete can
+        # never interleave between revalidation and enqueue — the delete
+        # either sees the saved job and refuses, or ran first and the
+        # revalidation below fails closed on the removed target. The lock is
+        # never held across waiting for worker results: dispatch returns as
+        # soon as the job is durably saved.
+        with MANUAL_TARGET_LIFECYCLE_LOCK:
+            # The dispatch pins the current storage fingerprint: the claim
+            # gate revalidates it, so a changed (or unresolvable) storage
+            # binding between dispatch and claim always fails closed instead
+            # of running retention against an unauthorized repository.
+            fingerprint = self._safe_fingerprint(target)
+            if fingerprint is None:
+                raise ManualBackupDownloadUnavailable()
+            # Known confirmed versions must all vouch for the verified current
+            # storage fingerprint; any known mismatch fails closed before
+            # dispatch.
+            if not self._known_versions_match_storage(target.id, fingerprint):
+                raise ManualBackupDownloadUnavailable()
+            try:
+                command_parts = build_restic_forget_command(
+                    keep_last=policy.keep_last,
+                    keep_hourly=policy.keep_hourly,
+                    keep_daily=policy.keep_daily,
+                    keep_weekly=policy.keep_weekly,
+                    keep_monthly=policy.keep_monthly,
+                    keep_yearly=policy.keep_yearly,
+                    prune=bool(policy.prune),
+                )
+            except (TypeError, ValueError):
+                raise ManualBackupRetentionMissingPolicy() from None
+            job = JobRecord(
+                id=str(uuid4()),
+                worker_id=target.worker_id,
+                command=MANUAL_BACKUP_VERSION_RETENTION_COMMAND,
+                payload={
+                    "manual_target_id": target.id,
+                    "forget_args": command_parts[1:],
+                    "repository_fingerprint": fingerprint,
+                },
+                requested_by=MANUAL_BACKUP_JOB_REQUESTED_BY,
+                target_id=None,
+                trigger=MANUAL_BACKUP_JOB_TRIGGER,
             )
-        except (TypeError, ValueError):
-            raise ManualBackupRetentionMissingPolicy() from None
-        job = JobRecord(
-            id=str(uuid4()),
-            worker_id=target.worker_id,
-            command=MANUAL_BACKUP_VERSION_RETENTION_COMMAND,
-            payload={
-                "manual_target_id": target.id,
-                "forget_args": command_parts[1:],
-                "repository_fingerprint": fingerprint,
-            },
-            requested_by=MANUAL_BACKUP_JOB_REQUESTED_BY,
-            target_id=None,
-            trigger=MANUAL_BACKUP_JOB_TRIGGER,
-        )
-        self.jobs.save(job)
-        return job.id
+            self.jobs.save(job)
+            return job.id
 
     # ---- helpers ----------------------------------------------------------------
 

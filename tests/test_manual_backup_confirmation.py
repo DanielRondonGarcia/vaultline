@@ -17,7 +17,9 @@ import base64
 import email
 import io
 import json
+import threading
 import unittest
+
 from unittest.mock import patch
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -44,6 +46,7 @@ from src.control_plane.application.services.manual_backup_staging import (
     ManualBackupStaging,
 )
 from src.control_plane.application.services.manual_backup_targets import (
+    ManualBackupTargetDeleteBlocked,
     ManualBackupTargetService,
 )
 from src.control_plane.application.services import manual_backup_transfer_runtime as transfer_runtime
@@ -337,6 +340,127 @@ class ConfirmSucceededManualJobTests(unittest.TestCase):
         job.result_summary = {"state": "failed"}
         fixture.observe(job)
         self.assertTrue(fixture.versions.get_submission(JOB_ID).is_pending)
+
+    def test_confirmation_mutation_cannot_cross_a_running_delete_guard(self):
+        """The terminal publish participates in the same single-deployment
+        lifecycle lock as the guarded delete: while the delete guard is
+        reading its (pending-first, then confirmed) snapshot, no version can
+        be published mid-guard, so the guard answers for the exact state it
+        observed and a confirmed version always takes its own 409 code."""
+        fixture = ManualBackupFixture()
+        fixture.create_manual_job()
+        fixture.register_pending()
+        fixture.mark_succeeded(fixture.cp.job_repository.get(JOB_ID))
+        delete_service = ManualBackupTargetService(
+            manual_targets=fixture.target_service.manual_targets,
+            workers=fixture.cp.worker_repository,
+            storage_profiles=fixture.cp.storage_profile_repository,
+            retention_policies=fixture.cp.retention_policy_repository,
+            secrets=fixture.cp.secret_repository,
+            legacy_targets=fixture.cp.target_repository,
+            manual_versions=fixture.versions,
+            manual_jobs=fixture.cp.job_repository,
+        )
+        guard_started = threading.Event()
+        publish_started = threading.Event()
+        probe = {"publish_crossed_guard": False}
+        original_pending = fixture.versions.list_pending_job_ids
+        original_confirmed = fixture.versions.list_confirmed
+        original_confirm = fixture.versions.confirm
+
+        def list_pending_job_ids(target_id):
+            guard_started.set()
+            return original_pending(target_id)
+
+        def list_confirmed(target_id):
+            # Either read order must work: the publish attempt is given one
+            # bounded chance to slip in between the guard's version reads.
+            guard_started.set()
+            probe["publish_crossed_guard"] = publish_started.wait(timeout=1.0)
+            return original_confirmed(target_id)
+
+        def confirm(job_id, snapshot_id, confirmed_at):
+            publish_started.set()
+            return original_confirm(job_id, snapshot_id, confirmed_at)
+
+        fixture.versions.list_pending_job_ids = list_pending_job_ids
+        fixture.versions.list_confirmed = list_confirmed
+        fixture.versions.confirm = confirm
+
+        confirmed = threading.Event()
+
+        def confirm_late():
+            guard_started.wait(5)
+            fixture.observe()
+            confirmed.set()
+
+        confirmer = threading.Thread(target=confirm_late)
+        confirmer.start()
+        delete_outcome = {}
+        try:
+            delete_service.delete_target("admin", ROLE_ADMIN, fixture.target.id)
+            delete_outcome["result"] = "deleted"
+        except ManualBackupTargetDeleteBlocked as blocked:
+            delete_outcome["result"] = blocked.code
+        self.assertEqual(
+            delete_outcome["result"], "manual_backup_target_has_active_jobs"
+        )
+        self.assertFalse(
+            probe["publish_crossed_guard"],
+            "a version publication crossed the delete guard's version reads",
+        )
+        # Both deletes are refusals; the registry record always remains.
+        self.assertIsNotNone(
+            fixture.target_service.manual_targets.get(fixture.target.id)
+        )
+        confirmer.join(5)
+        self.assertFalse(confirmer.is_alive())
+        self.assertTrue(confirmed.is_set())
+        published = fixture.versions.get_submission(JOB_ID)
+        self.assertFalse(published.is_pending)
+        self.assertEqual(published.snapshot_id, SNAPSHOT_ID)
+        # Once published, only the confirmed-version code applies.
+        with self.assertRaises(ManualBackupTargetDeleteBlocked) as second:
+            delete_service.delete_target("admin", ROLE_ADMIN, fixture.target.id)
+        self.assertEqual(second.exception.code, "manual_backup_target_has_versions")
+
+    def test_target_deletion_keeps_failed_metadata_inert_and_confirms_nothing(self):
+        """Deleting an unused target never erases attempts, never touches the
+        profile, and leaves no path to an orphan confirmation: even a success
+        that appears only after the deletion can never publish a version."""
+        fixture = ManualBackupFixture()
+        fixture.create_manual_job(status=JobStatus.FAILED)
+        fixture.register_pending()
+        delete_service = ManualBackupTargetService(
+            manual_targets=fixture.target_service.manual_targets,
+            workers=fixture.cp.worker_repository,
+            storage_profiles=fixture.cp.storage_profile_repository,
+            retention_policies=fixture.cp.retention_policy_repository,
+            secrets=fixture.cp.secret_repository,
+            legacy_targets=fixture.cp.target_repository,
+            manual_versions=fixture.versions,
+            manual_jobs=fixture.cp.job_repository,
+        )
+        delete_service.delete_target("admin", ROLE_ADMIN, fixture.target.id)
+        self.assertIsNone(fixture.target_service.manual_targets.get(fixture.target.id))
+        # The audit/version metadata stays exactly as it was, and no remote
+        # data or profile record was touched.
+        record = fixture.versions.get_submission(JOB_ID)
+        self.assertIsNotNone(record)
+        self.assertTrue(record.is_pending)
+        self.assertEqual(record.target_id, fixture.target.id)
+        self.assertEqual(fixture.versions.list_confirmed(fixture.target.id), [])
+        self.assertEqual(fixture.cp.job_repository.get(JOB_ID).status, JobStatus.FAILED)
+        self.assertIsNotNone(fixture.cp.storage_profile_repository.get(fixture.profile.id))
+        self.assertIsNotNone(fixture.cp.secret_repository.get(fixture.password_secret.id))
+        # A success recorded only after the deletion cannot create an orphan
+        # confirmation: the gone target closes the confirmation gate.
+        job = fixture.cp.job_repository.get(JOB_ID)
+        fixture.mark_succeeded(job)
+        fixture.observe(job)
+        record = fixture.versions.get_submission(JOB_ID)
+        self.assertTrue(record.is_pending)
+        self.assertEqual(record.snapshot_id, None)
 
     def test_unknown_jobs_and_unregistered_outcomes_are_inert(self):
         fixture = ManualBackupFixture()

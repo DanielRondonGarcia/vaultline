@@ -93,6 +93,7 @@ from src.control_plane.application.services.manual_backup_staging import (
     ManualBackupStaging,
 )
 from src.control_plane.application.services.manual_backup_targets import (
+    MANUAL_TARGET_LIFECYCLE_LOCK,
     ManualBackupTargetAccessDenied,
     ManualBackupTargetService,
     ManualBackupTargetUnavailable,
@@ -217,7 +218,41 @@ class ManualBackupSubmissionService:
         Absent and nonmember targets are the uniform ``None``. Everything
         else is either a typed :class:`ManualBackupSubmissionError` outcome or
         the safe (opaque) durable job identifier the HTTP layer may pass on.
+
+        The whole enqueue path — target authorization and revalidation, the
+        staging handoff, the pending registration and the durable job write —
+        runs inside the shared single-deployment
+        :data:`MANUAL_TARGET_LIFECYCLE_LOCK`, so a concurrent guarded admin
+        delete can never interleave its check-and-remove between this
+        enqueue's revalidation and its durable write (and the delete's
+        refusals always observe the completed enqueue state). The lock is
+        never held across waiting for worker results: this method returns as
+        soon as the job is durably saved; every worker-side wait happens
+        elsewhere.
         """
+        with MANUAL_TARGET_LIFECYCLE_LOCK:
+            return self._submit_locked(
+                username,
+                role,
+                target_id,
+                contents,
+                filename=filename,
+                change_ticket=change_ticket,
+                note=note,
+            )
+
+    def _submit_locked(
+        self,
+        username,
+        role,
+        target_id,
+        contents,
+        *,
+        filename,
+        change_ticket=None,
+        note=None,
+    ) -> Optional[str]:
+        """The enqueue critical section; see :meth:`submit` for the contract."""
         target = self._authorize(username, role, target_id)
         if target is None:
             return None

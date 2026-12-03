@@ -18,6 +18,7 @@ stored job field.
 import dataclasses
 import json
 import sqlite3
+import threading
 import unittest
 from datetime import datetime, timedelta, timezone
 
@@ -42,6 +43,7 @@ from src.control_plane.application.services.manual_backup_submissions import (
     ManualBackupSubmissionValidationError,
 )
 from src.control_plane.application.services.manual_backup_targets import (
+    MANUAL_TARGET_LIFECYCLE_LOCK,
     ManualBackupTargetAccessDenied,
     ManualBackupTargetUnavailable,
 )
@@ -172,6 +174,10 @@ class StubTargetAuthService:
             )
         return record
 
+    def drop(self, target_id):
+        """Simulate the guarded delete for the post-deletion miss test."""
+        self._records.pop(target_id, None)
+
 
 class StubManualTargetRepository(ManualBackupTargetRepository):
     """Minimal trusted record store for the coordinator's read gate."""
@@ -188,6 +194,10 @@ class StubManualTargetRepository(ManualBackupTargetRepository):
 
     def list(self):
         return [self._records[key] for key in sorted(self._records)]
+
+    def delete(self, target_id):
+        """Only the guarded service calls this; the test uses ``drop`` directly."""
+        return self._records.pop(target_id, None) is not None
 
     def drop(self, target_id):
         self._records.pop(target_id, None)
@@ -1121,6 +1131,80 @@ class MaintenanceContractTests(unittest.TestCase):
 
     def test_write_command_constant_shape(self):
         self.assertEqual(MANUAL_BACKUP_WRITE_COMMAND, "manual_backup.write")
+
+
+def _probe_held():
+    """True only when another thread currently holds the shared lock.
+
+    The RLock is reentrant for the enqueue thread itself, so the probe tries
+    the acquire from a helper thread and only a failed acquire (a held lock)
+    counts as held.
+    """
+
+    observed = {}
+
+    def probe():
+        acquired = MANUAL_TARGET_LIFECYCLE_LOCK.acquire(blocking=False)
+        observed["free"] = acquired
+        if acquired:
+            MANUAL_TARGET_LIFECYCLE_LOCK.release()
+
+    probe_thread = threading.Thread(target=probe)
+    probe_thread.start()
+    probe_thread.join(5)
+    return not observed.get("free", True)
+
+
+class ManualSubmissionLifecycleLockTests(unittest.TestCase):
+    """The manual submission enqueue runs inside the shared target lifecycle
+    lock: from target revalidation through the durable job write, so a
+    concurrent guarded delete can never split the check and the enqueue."""
+
+    def test_enqueue_holds_the_shared_lifecycle_lock_until_the_durable_write(self):
+        fixture = CoordinatorFixture()
+        observed = {}
+
+        class LockProbeVersions(FlakyVersionRepository):
+            def register(self, record):
+                observed["held_at_register"] = _probe_held()
+                return super().register(record)
+
+            def discard_pending(self, job_id):
+                observed["held_at_rollback"] = _probe_held()
+                return super().discard_pending(job_id)
+
+        class LockProbeJobs(RecordingJobRepository):
+            def save(self, job):
+                observed["held_at_save"] = _probe_held()
+                return super().save(job)
+
+        fixture.versions = LockProbeVersions(fixture.journal)
+        fixture.service.versions = fixture.versions
+        fixture.jobs = LockProbeJobs(fixture.journal)
+        fixture.service.jobs = fixture.jobs
+        job_id = fixture.submit()
+        self.assertIsInstance(job_id, str)
+        self.assertTrue(observed.get("held_at_register"))
+        self.assertTrue(observed.get("held_at_save"))
+
+    def test_the_lock_is_free_again_immediately_after_the_enqueue_returns(self):
+        fixture = CoordinatorFixture()
+        fixture.submit()
+        self.assertTrue(
+            MANUAL_TARGET_LIFECYCLE_LOCK.acquire(blocking=False),
+            "nothing outside the enqueue span holds the shared lock",
+        )
+        MANUAL_TARGET_LIFECYCLE_LOCK.release()
+
+    def test_a_deleted_target_gives_a_uniform_miss_with_no_durable_writes(self):
+        fixture = CoordinatorFixture()
+        fixture.targets.drop(TARGET_ID)
+        fixture.target_repo.drop(TARGET_ID)
+        result = fixture.submit()
+        self.assertIsNone(result)
+        assert_no_durable_writes(self, fixture)
+        self.assertEqual(fixture.jobs.list(), [])
+        self.assertEqual(fixture.versions.list_confirmed(TARGET_ID), [])
 
 
 if __name__ == "__main__":

@@ -59,6 +59,7 @@ from src.control_plane.application.services.manual_backup_download import (
     build_manual_backup_download_service,
 )
 from src.control_plane.application.services.manual_backup_targets import (
+    ManualBackupTargetDeleteBlocked,
     ManualBackupTargetService,
 )
 from src.control_plane.application.services.manual_backup_transfer_runtime import (
@@ -787,6 +788,49 @@ class ManualBackupDownloadServiceTests(ManualBackupDownloadFixture):
         with self.assertRaises(ManualBackupDownloadUnavailable):
             self.download_service.dispatch_retention("admin1", "admin", self.target.id)
         self.assertEqual(self.jobs_for_command(MANUAL_BACKUP_VERSION_RETENTION_COMMAND), [])
+
+    def test_inflight_retention_pins_the_target_against_deletion(self):
+        policy = self.cp.create_retention_policy("keep-one", keep_last=1, prune=False)
+        self.targets.update_target("admin1", "admin", self.target.id, retention_policy_id=policy.id)
+        job_id = self.download_service.dispatch_retention("admin1", "admin", self.target.id)
+        self.assertIsNotNone(self.download_service.jobs.get(job_id))
+        # The deletion guard reads the same bounded projections the dispatch
+        # wrote: an in-flight retention job blocks even with zero confirmed
+        # versions, and the refusal mutates nothing.
+        delete_service = self.delete_capable_targets()
+        for attempt in "first", "second":
+            with self.assertRaises(ManualBackupTargetDeleteBlocked) as blocked:
+                delete_service.delete_target("admin1", "admin", self.target.id)
+            self.assertEqual(
+                blocked.exception.code, "manual_backup_target_has_active_jobs"
+            )
+        self.assertIsNotNone(self.targets.manual_targets.get(self.target.id))
+        self.assertEqual(
+            self.download_service.jobs.get(job_id).command,
+            MANUAL_BACKUP_VERSION_RETENTION_COMMAND,
+        )
+
+    def test_a_deleted_target_fails_retention_dispatch_closed(self):
+        policy = self.cp.create_retention_policy("keep-one", keep_last=1, prune=False)
+        self.targets.update_target("admin1", "admin", self.target.id, retention_policy_id=policy.id)
+        delete_service = self.delete_capable_targets()
+        delete_service.delete_target("admin1", "admin", self.target.id)
+        with self.assertRaises(ManualBackupDownloadMiss):
+            self.download_service.dispatch_retention("admin1", "admin", self.target.id)
+        self.assertEqual(self.jobs_for_command(MANUAL_BACKUP_VERSION_RETENTION_COMMAND), [])
+
+    def delete_capable_targets(self):
+        """The T7 service extended with the deletion guard collaborators."""
+        return ManualBackupTargetService(
+            manual_targets=self.targets.manual_targets,
+            workers=self.cp.worker_repository,
+            storage_profiles=self.cp.storage_profile_repository,
+            retention_policies=self.cp.retention_policy_repository,
+            secrets=self.cp.secret_repository,
+            legacy_targets=self.cp.target_repository,
+            manual_versions=self.versions,
+            manual_jobs=self.download_service.jobs,
+        )
 
     def test_retention_dispatch_builds_policy_forget_payload(self):
         policy = self.cp.create_retention_policy("keep-two", keep_last=2, prune=False)

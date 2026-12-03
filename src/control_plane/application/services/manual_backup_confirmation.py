@@ -42,6 +42,9 @@ from src.control_plane.application.ports.manual_backup_versions import (
     ManualBackupVersionRepository,
 )
 from src.control_plane.application.ports.ports import JobRepository
+from src.control_plane.application.services.manual_backup_targets import (
+    MANUAL_TARGET_LIFECYCLE_LOCK,
+)
 from src.control_plane.domain.models import JobStatus
 from src.manual_backup_limits import MANUAL_BACKUP_WRITE_COMMAND
 
@@ -170,7 +173,17 @@ class ManualBackupConfirmationService:
         snapshot_id = summary.get("snapshot_id")
         if not isinstance(snapshot_id, str) or not _is_full_hex_id(snapshot_id):
             return
-        with self._confirm_lock:
+        # The publish is metadata-only but terminal: it joins the shared
+        # single-deployment lifecycle lock, so it can never cross the guarded
+        # delete's own check-and-remove — while the delete guard reads its
+        # consistent (pending-first, then confirmed) snapshot no version can
+        # be published mid-guard, and while this publication runs no delete
+        # can interleave between its reads and the removal (which is what
+        # keeps a confirmed version always answered by its own 409 code and
+        # the guarded delete's idleness proof intact). The publish happens
+        # immediately inside the lock; the lock is never held across waiting
+        # for worker results.
+        with MANUAL_TARGET_LIFECYCLE_LOCK, self._confirm_lock:
             submission = self.versions.get_submission(job.id)
             if submission is None or not submission.is_pending:
                 # Unknown submissions and already confirmed versions are safe

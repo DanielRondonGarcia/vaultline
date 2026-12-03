@@ -1,0 +1,51 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Vaultline design system</title><style>:root{
+  --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+
+  --tracking-normal: -0.01em;
+
+  --spacing: 4px;
+
+  --radius: 8px;
+
+  --background: #0a0a0a;
+  --foreground: #ededed;
+  --card: #111111;
+  --card-foreground: #ededed;
+  --muted: #1a1a1a;
+  --muted-foreground: #a1a1a1;
+  --border: #262626;
+  --input: #1e1e1e;
+
+  --primary: #ffffff;
+  --primary-foreground: #0a0a0a;
+  --secondary: #262626;
+  --secondary-foreground: #ededed;
+  --accent: #1a1a1a;
+  --accent-foreground: #fafafa;
+  --destructive: #ff5757;
+
+  --sidebar: #0a0a0a;
+  --sidebar-foreground: #a1a1a1;
+  --sidebar-border: #262626;
+  --sidebar-primary: #262626;
+  --sidebar-primary-foreground: #fafafa;
+  --sidebar-accent: #1a1a1a;
+  --sidebar-accent-foreground: #fafafa;
+
+  --ring: #5b5b5b;
+
+  --chart-1: #4f46e5;
+  --chart-2: #6366f1;
+  --chart-3: #ec4899;
+  --chart-4: #f472b6;
+  --chart-5: #e5e7eb;
+
+  --success: #4ade80;
+  --warning: #facc15;
+
+  --shadow-2xs: 0 1px 2px 0 rgb(0 0 0 / 0.2);
+  --shadow-xs: 0 1px 3px 0 rgb(0 0 0 / 0.3);
+  --shadow-sm: 0 2px 4px -1px rgb(0 0 0 / 0.25), 0 1px 2px -1px rgb(0 0 0 / 0.2);
+  --shadow-md: 0 4px 8px -2px rgb(0 0 0 / 0.3), 0 2px 4px -2px rgb(0 0 0 / 0.2);
+}*{box-sizing:border-box}body{max-width:1440px;margin:auto;padding:32px;background:var(--background);color:var(--foreground);font-family:var(--font-sans)}ul{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));padding:0;gap:12px;list-style:none}li,section{padding:16px;border:1px solid var(--border);border-radius:var(--radius);background:var(--card)}span{display:block;height:20px;border:1px solid var(--border);border-radius:var(--radius);margin-bottom:8px}small{display:block;color:var(--muted-foreground)}code{font-family:var(--font-mono);overflow-wrap:anywhere}.primary,.secondary{font:inherit;border:1px solid var(--border);border-radius:var(--radius);padding:8px 16px}.primary{background:var(--primary);color:var(--primary-foreground)}.secondary{background:var(--secondary);color:var(--secondary-foreground)}button:focus-visible{outline:2px solid var(--foreground);outline-offset:3px}</style><main><h1>Vaultline design system</h1><h2>Components</h2><section><h3>Version history</h3><p>Confirmed versions and their original files.</p><button class="primary">New version</button> <button class="secondary">Download</button></section><h2>Colors</h2><ul><li><span style="background:var(--background)"></span><code>--background</code><small>#0a0a0a</small></li><li><span style="background:var(--foreground)"></span><code>--foreground</code><small>#ededed</small></li><li><span style="background:var(--card)"></span><code>--card</code><small>#111111</small></li><li><span style="background:var(--card-foreground)"></span><code>--card-foreground</code><small>#ededed</small></li><li><span style="background:var(--muted)"></span><code>--muted</code><small>#1a1a1a</small></li><li><span style="background:var(--muted-foreground)"></span><code>--muted-foreground</code><small>#a1a1a1</small></li><li><span style="background:var(--border)"></span><code>--border</code><small>#262626</small></li><li><span style="background:var(--input)"></span><code>--input</code><small>#1e1e1e</small></li><li><span style="background:var(--primary)"></span><code>--primary</code><small>#ffffff</small></li><li><span style="background:var(--primary-foreground)"></span><code>--primary-foreground</code><small>#0a0a0a</small></li><li><span style="background:var(--secondary)"></span><code>--secondary</code><small>#262626</small></li><li><span style="background:var(--secondary-foreground)"></span><code>--secondary-foreground</code><small>#ededed</small></li><li><span style="background:var(--accent)"></span><code>--accent</code><small>#1a1a1a</small></li><li><span style="background:var(--accent-foreground)"></span><code>--accent-foreground</code><small>#fafafa</small></li><li><span style="background:var(--destructive)"></span><code>--destructive</code><small>#ff5757</small></li><li><span style="background:var(--sidebar)"></span><code>--sidebar</code><small>#0a0a0a</small></li><li><span style="background:var(--sidebar-foreground)"></span><code>--sidebar-foreground</code><small>#a1a1a1</small></li><li><span style="background:var(--sidebar-border)"></span><code>--sidebar-border</code><small>#262626</small></li><li><span style="background:var(--sidebar-primary)"></span><code>--sidebar-primary</code><small>#262626</small></li><li><span style="background:var(--sidebar-primary-foreground)"></span><code>--sidebar-primary-foreground</code><small>#fafafa</small></li><li><span style="background:var(--sidebar-accent)"></span><code>--sidebar-accent</code><small>#1a1a1a</small></li><li><span style="background:var(--sidebar-accent-foreground)"></span><code>--sidebar-accent-foreground</code><small>#fafafa</small></li><li><span style="background:var(--ring)"></span><code>--ring</code><small>#5b5b5b</small></li><li><span style="background:var(--success)"></span><code>--success</code><small>#4ade80</small></li><li><span style="background:var(--warning)"></span><code>--warning</code><small>#facc15</small></li></ul></main></html>

@@ -1594,7 +1594,8 @@ class ManualTargetLifecycleRaceContract:
         deleter = threading.Thread(target=delete_once)
         deleter.start()
         job_id = submission.submit(
-            "admin-user", ROLE_ADMIN, target.id, b"race-bytes", filename="race.cfg"
+            "admin-user", ROLE_ADMIN, target.id, b"race-bytes",
+            filename="race.cfg", note="Update DNS settings",
         )
         deleter.join(5)
         self.assertFalse(deleter.is_alive())

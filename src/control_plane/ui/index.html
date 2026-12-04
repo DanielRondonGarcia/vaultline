@@ -2017,13 +2017,27 @@ vaultline-worker service status`;
       </div>`;
     }
 
+    function manualDetailTabsMarkup(targetId, settingsActive) {
+      // Navegación visible de pestañas bajo la cabecera del detalle (S1):
+      // enlaces semánticos de ruta con la pestaña activa marcada
+      // aria-current="page"; el estado seleccionado nunca es el foco de
+      // teclado (eso lo resuelven los estilos con tokens).
+      const historyHref = `#/manualbackups/${encodeURIComponent(targetId)}`;
+      const settingsHref = `${historyHref}/configuracion`;
+      return `\n        <nav class="manual-detail-tabs" aria-label="Secciones del destino">\n          <a class="manual-detail-tab" href="${historyHref}"${settingsActive ? "" : ' aria-current="page"'}>Historial</a>\n          <a class="manual-detail-tab manual-detail-tab-settings" href="${settingsHref}"${settingsActive ? ' aria-current="page"' : ""}>Configuración</a>\n        </nav>`;
+    }
+
     function manualTargetConfigMarkup(target) {
-      return `
-        <details class="form-section manual-config-details" id="manualTargetConfigSection"><summary>Configuración del destino</summary><div class="form-body">
-          ${manualTargetConfigMetaMarkup(target)}
-          ${manualEditFormMarkup(target)}
-          ${manualDeleteTargetZoneMarkup(target)}
-        </div></details>`;
+      // Panel de gestión admin (S1): vive en la pestaña Configuración, sin
+      // acordeón, con las mismas etiquetas legibles, los mismos manejadores
+      // y los mismos permisos que antes.
+      return `\n        <section class="form-section manual-config-panel" id="manualTargetConfigSection" aria-labelledby="manualConfigTitle">\n          <h3 id="manualConfigTitle">Configuración del destino</h3>
+          <div class="form-body">
+            ${manualTargetConfigMetaMarkup(target)}
+            ${manualEditFormMarkup(target)}
+            ${manualDeleteTargetZoneMarkup(target)}
+          </div>
+        </section>`;
     }
 
     function manualBackupWorkerId() {
@@ -2086,6 +2100,17 @@ vaultline-worker service status`;
       const segments = hash.slice("manualbackups/".length).split("/");
       if (segments.length < 3 || segments[1] !== "versions" || !segments[2]) return null;
       try { return decodeURIComponent(segments[2]); } catch (_) { return segments[2]; }
+    }
+
+    function currentManualDetailSettingsTab() {
+      // Pestaña admin de configuración (S1): #/manualbackups/:targetId/configuracion
+      // exacta, sin segmentos extra. Un hash profundo malformado falla de forma
+      // conservadora: la vista resultante es el historial normal, nunca los
+      // controles admin, y el resto del ruteo (lista y snapshots) no cambia.
+      const hash = window.location.hash.replace(/^#\/?/, "");
+      if (!hash.startsWith("manualbackups/")) return false;
+      const segments = hash.slice("manualbackups/".length).split("/");
+      return segments.length === 2 && segments[1] === "configuracion";
     }
 
     function manualDeleteTargetZoneMarkup(target) {
@@ -2699,27 +2724,52 @@ vaultline-worker service status`;
         return;
       }
       abortManualPreview();
+      // Pestaña admin de configuración (S1): solo con la ruta exacta y solo
+      // para admin; un operador con el enlace profundo resuelve su historial
+      // normal y un hash malformado cae conservador al historial.
+      const settingsTab = Boolean(isAdmin && currentManualDetailSettingsTab());
+      if (settingsTab) {
+        // Al entrar a Configuración se detiene el estado de la última subida:
+        // sin sondeos ni escrituras tardías que toquen ni compitan con el
+        // panel recién renderizado.
+        stopManualSubmissionWatch();
+      }
       const disabledNotice = target.enabled
         ? ""
         : '<div class="helper" role="status">Target deshabilitado: historial de solo lectura.</div>';
-      // Espacio de trabajo de versiones: una sola cabecera con nombre y estado,
-      // el historial antes de la configuracion y la gestion admin colapsada al
-      // final (S1); el estado de subida vive fuera del formulario (T5).
-      content.innerHTML = `${manualDetailCrumbMarkup()}
+      const headingMarkup = settingsTab => `
         <div class="manual-detail-head">
           <div class="manual-detail-title">
             <div class="manual-detail-heading"><h2>${escapeHtml(target.name)}</h2>${manualTargetStatusPill(target)}</div>
             <p class="manual-detail-subtitle">Respaldos manuales de configuración</p>
           </div>
-          ${target.enabled ? '<button type="button" class="btn primary" id="manualNewVersionButton" aria-expanded="false" aria-controls="manualUploadDetails">+ Nueva versión</button>' : ""}
-        </div>
+          ${!settingsTab && target.enabled ? '<button type="button" class="btn primary" id="manualNewVersionButton" aria-expanded="false" aria-controls="manualUploadDetails">+ Nueva versión</button>' : ""}
+        </div>`;
+      if (settingsTab) {
+        // Pestaña Configuración: solo el panel de gestión (etiquetas legibles,
+        // edición, retención y zona de eliminar con sus permisos existentes).
+        // Sin historial, sin subida, sin región de estado y sin lecturas de
+        // bytes; nada colapsado ni heredado del historial anterior.
+        content.innerHTML = `${manualDetailCrumbMarkup()}
+          ${headingMarkup(true)}
+          ${manualDetailTabsMarkup(target.id, true)}
+          ${manualTargetConfigMarkup(target)}`;
+        bindManualDetail(target);
+        return;
+      }
+      // Espacio de trabajo de versiones: una sola cabecera con nombre y estado
+      // y, justo debajo, la navegación visible de pestañas (S1); la gestión
+      // admin vive en la pestaña Configuración, no colapsada en el historial,
+      // y el estado de subida sigue fuera del formulario (T5).
+      content.innerHTML = `${manualDetailCrumbMarkup()}
+          ${headingMarkup(false)}
+          ${isAdmin ? manualDetailTabsMarkup(target.id, false) : ""}
         ${manualTargetSubmissionStatusMarkup()}
         ${disabledNotice}
         ${target.enabled ? manualUploadFormMarkup() : ""}
         <section class="manual-history-zone">
           <div id="manualTargetDetailHistory" class="helper" role="status">Cargando historial...</div>
-        </section>
-        ${isAdmin ? manualTargetConfigMarkup(target) : ""}`;
+        </section>`;
       bindManualDetail(target);
       // Estado de la última subida al entrar/revisitar (veraz y sin ids de job).
       void startManualSubmissionWatch(target.id, { delayMs: 0 });
@@ -2741,12 +2791,13 @@ vaultline-worker service status`;
     }
 
     function manualSubmissionRouteMatches(target) {
-      // Identidad exacta del detalle activo (ruta del target, sin segmento
-      // de snapshot): solo con ella se toca la región, el watcher o el
-      // formulario tras un await; navegar a otro destino/snapshot nunca
-      // intercepta su estado.
+      // Identidad exacta del detalle activo (ruta del target, sin segmento de
+      // snapshot ni pestaña de configuración): solo con ella se toca la
+      // región, el watcher o el formulario tras un await; navegar a otro
+      // destino, snapshot o pestaña admin nunca intercepta su estado.
       return currentManualDetailTargetId() === String(target.id)
-        && !currentManualDetailVersionId();
+        && !currentManualDetailVersionId()
+        && !currentManualDetailSettingsTab();
     }
 
     async function handleManualUploadSubmit(target) {
@@ -2864,7 +2915,6 @@ vaultline-worker service status`;
 
     async function handleManualEditSubmit(target) {
       const errorBox = document.getElementById("manualEditError");
-      const statusBox = document.getElementById("manualEditStatus");
       const submitBtn = document.getElementById("manualEditSubmit");
       errorBox.textContent = "";
       errorBox.style.display = "none";
@@ -2877,27 +2927,38 @@ vaultline-worker service status`;
         };
         await withBtnLoading(submitBtn, async () => {
           await saveManualTarget(target.id, payload);
+          // La recarga re-renderiza la vista de la ruta vigente: guardar
+          // desde la pestaña Configuración redibuja la propia pestaña y el
+          // resultado se escribe sobre el panel vivo, nunca sobre un nodo
+          // capturado antes del guardado (S1).
           await reloadManualTargets();
-        }, "Guardando...").catch(() => {});
-        if (statusBox) statusBox.innerHTML = '<span class="pill ok">Cambios guardados</span>';
+        }, "Guardando...");
+        const statusBox = document.getElementById("manualEditStatus");
+        const editFormNow = document.getElementById("manualTargetEditForm");
+        const stillThisTarget = Boolean(editFormNow && editFormNow.dataset
+          && editFormNow.dataset.manualTarget === String(target.id));
+        if (statusBox && stillThisTarget) statusBox.innerHTML = '<span class="pill ok">Cambios guardados</span>';
       } catch (error) {
-        errorBox.textContent = error && error.message ? error.message : "No se pudo guardar el target.";
-        errorBox.style.display = "";
-        throw error;
+        // Fallo: aviso inline sobre el panel vivo; la pestaña queda tal cual
+        // y el error jamás aparece como éxito guardado.
+        const liveErrorBox = document.getElementById("manualEditError") || errorBox;
+        liveErrorBox.textContent = error && error.message ? error.message : "No se pudo guardar el target.";
+        liveErrorBox.style.display = "";
       }
     }
 
     async function handleManualRetention(target) {
-      const statusBox = document.getElementById("manualEditStatus");
       const errorBox = document.getElementById("manualEditError");
       errorBox.textContent = "";
       errorBox.style.display = "none";
       try {
         const jobId = await runManualRetention(target.id);
+        const statusBox = document.getElementById("manualEditStatus");
         if (statusBox && jobId) statusBox.innerHTML = manualJobQueuedMessage("Retencion despachada.", jobId);
       } catch (error) {
-        errorBox.textContent = error && error.message ? error.message : "No se pudo despachar la retencion.";
-        errorBox.style.display = "";
+        const liveErrorBox = document.getElementById("manualEditError") || errorBox;
+        liveErrorBox.textContent = error && error.message ? error.message : "No se pudo despachar la retencion.";
+        liveErrorBox.style.display = "";
       }
     }
 

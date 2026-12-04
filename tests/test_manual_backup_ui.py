@@ -21,9 +21,12 @@ running server and asserts the manual backups contract:
   with the target name and state, the upload form (with the required
   "¿Qué cambió?" note) behind a single primary ``Nueva version`` trigger, a
   snapshot-centric history (one entry link per confirmed snapshot, no
-  preview/download controls in the list) before the admin-only collapsed
-  configuration, the external ``manualTargetSubmissionStatus`` region
-  outside the upload form; ``Ver contenido`` and ``Descargar`` live only in
+  preview/download controls in the list), the external
+  ``manualTargetSubmissionStatus`` region outside the upload form, and a
+  visible admin-only route-backed ``Historial``/``Configuración`` tab
+  navigation under the heading; the management panel lives on the dedicated
+  settings route ``#/manualbackups/:targetId/configuracion`` (no accordion);
+  ``Ver contenido`` and ``Descargar`` live only in
   the scoped snapshot route ``#/manualbackups/:targetId/versions/:versionId``
   with a visible labelled indeterminate loader, and the preview always
   renders the per-version authorized download route as inert
@@ -780,11 +783,15 @@ console.log(JSON.stringify(result));
                     "window.location.hash = '#/manualbackups/' + " + json.dumps(self.target.id) + ";",
                     "await renderManualBackups(contentElement);",
                     "const detailMarkup = contentElement.innerHTML;",
+                    "window.location.hash = '#/manualbackups/' + " + json.dumps(self.target.id) + " + '/configuracion';",
+                    "await renderManualBackups(contentElement);",
+                    "const settingsMarkup = contentElement.innerHTML;",
+                    "const settingsHashAfterRender = window.location.hash;",
                     "window.location.hash = '#/manualbackups/absent-id';",
                     "await renderManualBackups(contentElement);",
                     "const adminMiss = contentElement.innerHTML;",
                     "const detailHistory = elementsRegistry['manualTargetDetailHistory'].innerHTML;",
-                    "return { listMarkup, detailMarkup, adminMiss, detailHistory, alerts };",
+                    "return { listMarkup, detailMarkup, settingsMarkup, settingsHashAfterRender, adminMiss, detailHistory, alerts, hash: window.location.hash };",
                 )
             ),
         ).replace("const alert = () => {};", self.ALERT_COLLECTOR, 1)
@@ -814,28 +821,38 @@ console.log(JSON.stringify(result));
         self.assertIn('<section class="manual-upload-details form-section" id="manualUploadDetails" hidden>', detail_markup)
         self.assertNotIn('id="manualUploadDetails" hidden="false"', detail_markup)
         self.assertIn("Subir nueva versión", detail_markup)
-        # A single focusable entry control wired to the hidden panel; the
-        # collapsed admin configuration keeps its own summary.
+        # A single focusable entry control wired to the hidden panel.
         self.assertEqual(detail_markup.count('id="manualNewVersionButton"'), 1)
         self.assertIn('aria-expanded="false"', detail_markup)
         self.assertIn('aria-controls="manualUploadDetails"', detail_markup)
         upload_panel = detail_markup[detail_markup.find('id="manualUploadDetails"'):detail_markup.find('id="manualTargetDetailHistory"')]
         self.assertNotIn("<summary", upload_panel)
         self.assertIn('id="manualUploadForm"', detail_markup)
-        # Workspace order: snapshot history first, the admin-only
-        # configuration collapsed and last (no UUID metadata table above the
-        # history, and no preview surface outside the snapshot route).
-        history_index = detail_markup.find('id="manualTargetDetailHistory"')
-        config_index = detail_markup.find('id="manualTargetConfigSection"')
-        self.assertTrue(0 <= history_index < config_index)
+        # Visible route-backed tab navigation under the heading (S1): the
+        # default detail keeps Historial selected exclusively, and the white
+        # Configuración control targets the settings route unselected.
+        self.assertIn('<nav class="manual-detail-tabs" aria-label="Secciones del destino">', detail_markup)
+        settings_hash = f"#/manualbackups/{self.target.id}/configuracion"
+        self.assertEqual(detail_markup.count('aria-current="page"'), 1)
+        self.assertIn(
+            f'<a class="manual-detail-tab" href="#/manualbackups/{self.target.id}" aria-current="page">Historial</a>',
+            detail_markup,
+        )
+        self.assertIn(
+            f'<a class="manual-detail-tab manual-detail-tab-settings" href="{settings_hash}">Configuración</a>',
+            detail_markup,
+        )
+        # Workspace order: the tabs sit between the heading and the version
+        # workspace; the admin settings live on the dedicated route, not
+        # collapsed in the history (no preview surface outside the snapshot
+        # route either).
+        history_index = detail_markup.find('class="manual-detail-tabs"')
+        self.assertTrue(0 <= history_index)
+        self.assertTrue(history_index < detail_markup.find('id="manualTargetDetailHistory"'))
+        self.assertNotIn('id="manualTargetConfigSection"', detail_markup)
         self.assertNotIn("manual-target-meta-table", detail_markup)
         self.assertNotIn('id="manualPreviewDialog"', detail_markup)
         self.assertNotIn('id="manualSnapshotPreview"', detail_markup)
-        self.assertIn('<details class="form-section manual-config-details" id="manualTargetConfigSection">', detail_markup)
-        self.assertNotIn('id="manualTargetConfigSection" open', detail_markup)
-        self.assertIn("Almacenamiento", detail_markup)
-        self.assertIn("Retención", detail_markup)
-        self.assertIn("manualTargetEditForm", detail_markup)
         self.assertIn('id="manualUploadForm"', detail_markup)
         self.assertIn("manualTargetDetailHistory", detail_markup)
         self.assertIn("Cargando historial...", detail_markup)
@@ -845,6 +862,37 @@ console.log(JSON.stringify(result));
         self.assertNotIn("manualTargetCreateForm", detail_markup)
         self.assertNotIn("Targets manuales", detail_markup)
         self.assertNotIn("Detalle del target manual", detail_markup)
+        # Settings route: only the admin management panel, with the readable
+        # storage/retention labels and the edit form; no accordion, no
+        # history, no upload and no submission region there.
+        settings_markup = result["settingsMarkup"]
+        self.assertEqual(result["settingsHashAfterRender"], settings_hash)
+        self.assertEqual(settings_markup.count("<h2"), 1)
+        self.assertEqual(settings_markup.count('aria-current="page"'), 1)
+        self.assertIn(
+            f'<a class="manual-detail-tab manual-detail-tab-settings" href="{settings_hash}" aria-current="page">Configuración</a>',
+            settings_markup,
+        )
+        self.assertNotIn(f'href="#/manualbackups/{self.target.id}" aria-current="page"', settings_markup)
+        self.assertIn('<section class="form-section manual-config-panel" id="manualTargetConfigSection"', settings_markup)
+        self.assertIn("Configuración del destino", settings_markup)
+        self.assertNotIn("<details", settings_markup)
+        self.assertNotIn("<summary", settings_markup)
+        self.assertIn("Almacenamiento", settings_markup)
+        self.assertIn("Retención", settings_markup)
+        self.assertIn("manualTargetEditForm", settings_markup)
+        for absent in (
+            'id="manualUploadForm"',
+            'id="manualUploadDetails"',
+            'id="manualTargetSubmissionStatus"',
+            'id="manualTargetDetailHistory"',
+            'id="manualNewVersionButton"',
+            "Cargando historial",
+            'id="manualSnapshotShowButton"',
+        ):
+            self.assertNotIn(absent, settings_markup)
+        self.assertNotIn('id="manualPreviewDialog"', settings_markup)
+        self.assertNotIn('id="manualSnapshotPreview"', settings_markup)
         # Admin miss (absent id): scoped empty state with the back link.
         self.assertIn("Sin targets manuales", result["adminMiss"])
         self.assertIn('href="#/manualbackups"', result["adminMiss"])
@@ -1136,8 +1184,9 @@ console.log(JSON.stringify(result));
 
 
 class ManualBackupUIDetailWorkspaceTests(ManualBackupUIFixture):
-    """T3 version workspace: trigger, status region, collapsed config (names)
-    and the same-origin bounded text preview over the authorized route."""
+    """T3 version workspace: trigger, status region, settings-tab config
+    (names) and the same-origin bounded text preview over the authorized
+    route."""
 
     PREVIEW_NOT_TEXT = "El archivo no se puede mostrar como texto legible. Descárgalo para revisarlo."
     PREVIEW_TOO_LARGE = "La vista previa solo cubre archivos de hasta 512 KiB. Usa Descargar para obtener el archivo completo."
@@ -1216,7 +1265,7 @@ elementsRegistry['manualSnapshotDownload'] = fakeElement({
             "};"
         )
 
-    def test_detail_workspace_keeps_one_heading_history_first_and_admin_config_last(self):
+    def test_detail_workspace_keeps_one_heading_history_first_with_visible_tabs(self):
         self.require_node()
         page = self.ui_page("admin1")
         targets_json = json.dumps([
@@ -1252,14 +1301,17 @@ elementsRegistry['manualSnapshotDownload'] = fakeElement({
         self.assertIn('class="manual-detail-title"', markup)
         self.assertIn('class="manual-detail-heading"', markup)
         self.assertEqual(markup.count("<h2"), 1)
+        # The tab navigation sits directly beneath the one heading; the admin
+        # settings panel is no longer part of the default detail.
         order = [markup.index(name) for name in (
             'class="manual-detail-head"',
+            'class="manual-detail-tabs"',
             'id="manualTargetSubmissionStatus"',
             'id="manualUploadDetails"',
             'id="manualTargetDetailHistory"',
-            'id="manualTargetConfigSection"',
         )]
         self.assertEqual(order, sorted(order))
+        self.assertNotIn('id="manualTargetConfigSection"', markup)
         self.assertNotIn('id="manualPreviewDialog"', markup)
         self.assertNotIn('id="manualSnapshotPreview"', markup)
 
@@ -1315,7 +1367,7 @@ elementsRegistry['manualSnapshotDownload'] = fakeElement({
                     "state.workers = JSON.parse(" + json.dumps(json.dumps([worker])) + ");",
                     "state.manualTargets = JSON.parse(" + json.dumps(json.dumps([target])) + ");",
                     "apiRouter = () => ({ items: [] });",
-                    "window.location.hash = '#/manualbackups/' + " + json.dumps(target["id"]) + ";",
+                    "window.location.hash = '#/manualbackups/' + " + json.dumps(target["id"]) + " + '/configuracion';",
                     "await renderManualBackups(contentElement);",
                     "const markup = contentElement.innerHTML;",
                     "const metaStart = markup.indexOf('class=\"manual-config-meta\"');",
@@ -1335,9 +1387,14 @@ elementsRegistry['manualSnapshotDownload'] = fakeElement({
         self.assertIn("operator1", meta)
         for raw in ("prof-aa11", "pol-bb22", "worker-9f2"):
             self.assertNotIn(raw, meta)
-        history_index = markup.find('id="manualTargetDetailHistory"')
-        config_index = markup.find('id="manualTargetConfigSection"')
-        self.assertTrue(0 <= history_index < config_index)
+        # Settings route only: the management panel carries the readable
+        # labels without history, upload or any status region; the heading
+        # stays single.
+        self.assertEqual(markup.count("<h2"), 1)
+        self.assertNotIn('id="manualTargetDetailHistory"', markup)
+        self.assertNotIn('id="manualUploadForm"', markup)
+        self.assertNotIn('id="manualTargetSubmissionStatus"', markup)
+        self.assertIn('id="manualTargetConfigSection"', markup)
         self.assertNotIn("manual-target-meta-table", markup)
 
     def test_nueva_version_trigger_opens_the_same_upload_form(self):
@@ -2532,6 +2589,376 @@ elementsRegistry['manualSubmissionRefresh'] = fakeElement({
         self.assertIn("Historial de snapshots", result["finalMarkup"])
 
 
+class ManualBackupUISettingsTabTests(ManualBackupUIFixture):
+    """T2 (S1): visible admin-only route-backed settings tab.
+
+    The design handoff `design/manual-backup-settings-tab/01-visible-settings.html`
+    is re-expressed with the shipped tokens (primary white surface for
+    Configuración, `--ring` keyboard focus, `--foreground` outline for the
+    selected page): semantic route links, exclusive `aria-current="page"`,
+    a settings route rendering only the management panel with the existing
+    handlers and permissions, member deep links resolving to their plain
+    history, and malformed deep hashes resolving conservatively.
+    """
+
+    def render_settings_script(self, page, body_lines):
+        return run_node_json(self.ui_script(page, "\n".join(body_lines)))
+
+    def test_visible_white_settings_tab_is_route_backed_and_exclusive(self):
+        self.require_node()
+        page = self.ui_page("admin1")
+        targets_json = json.dumps([{"id": self.target.id, "name": "edge-router", "enabled": True}])
+        settings_hash = f"#/manualbackups/{self.target.id}/configuracion"
+        result = self.render_settings_script(
+            page,
+            [
+                "state.currentRole = 'admin';",
+                "state.manualTargets = JSON.parse(" + json.dumps(targets_json) + ");",
+                "apiRouter = () => ({ items: [] });",
+                "window.location.hash = '#/manualbackups/' + " + json.dumps(self.target.id) + ";",
+                "await renderManualBackups(contentElement);",
+                "const historyMarkup = contentElement.innerHTML;",
+                "window.location.hash = " + json.dumps(settings_hash) + ";",
+                "await renderManualBackups(contentElement);",
+                "const settingsMarkup = contentElement.innerHTML;",
+                "return { historyMarkup, settingsMarkup, hash: window.location.hash };",
+            ],
+        )
+        history = result["historyMarkup"]
+        settings = result["settingsMarkup"]
+        # Both panes keep a single heading and the same route-backed tab
+        # navigation directly under it.
+        for markup in (history, settings):
+            self.assertEqual(markup.count("<h2"), 1)
+            self.assertIn('<nav class="manual-detail-tabs" aria-label="Secciones del destino">', markup)
+        # The Configuración control is the conspicuous white affordance in
+        # both panes (token styling is asserted separately against the CSS).
+        for markup in (history, settings):
+            self.assertIn('<a class="manual-detail-tab manual-detail-tab-settings" href="' + settings_hash + '"', markup)
+            self.assertIn('>Configuración</a>', markup)
+        # Exactly one selected page per pane, and they never agree.
+        self.assertEqual(history.count('aria-current="page"'), 1)
+        self.assertEqual(settings.count('aria-current="page"'), 1)
+        self.assertIn(
+            f'<a class="manual-detail-tab" href="#/manualbackups/{self.target.id}" aria-current="page">Historial</a>',
+            history,
+        )
+        self.assertNotIn(
+            f'<a class="manual-detail-tab manual-detail-tab-settings" href="{settings_hash}" aria-current="page">',
+            history,
+        )
+        self.assertIn(
+            f'<a class="manual-detail-tab manual-detail-tab-settings" href="{settings_hash}" aria-current="page">Configuración</a>',
+            settings,
+        )
+        self.assertNotIn(
+            f'<a class="manual-detail-tab" href="#/manualbackups/{self.target.id}" aria-current="page">',
+            settings,
+        )
+        # The history pane keeps only the existing upload/status/history
+        # blocks (no admin settings markup); the save leaves the route alone.
+        self.assertNotIn('id="manualTargetConfigSection"', history)
+        self.assertIn('id="manualNewVersionButton"', history)
+        self.assertIn('id="manualTargetSubmissionStatus"', history)
+        self.assertIn('id="manualTargetDetailHistory"', history)
+        self.assertIn('id="manualUploadForm"', history)
+        self.assertEqual(result["hash"], settings_hash)
+
+    def test_settings_route_renders_only_the_management_panel(self):
+        self.require_node()
+        page = self.ui_page("admin1")
+        targets_json = json.dumps([
+            {
+                "id": self.target.id, "name": "edge-router", "enabled": True,
+                "worker_id": "worker-a", "storage_profile_id": self.profile_id,
+                "retention_policy_id": self.policy_id, "allowed_usernames": ["operator1"],
+            },
+        ])
+        result = self.render_settings_script(
+            page,
+            [
+                "state.currentRole = 'admin';",
+                "state.storageProfiles = " + json.dumps([{"id": self.profile_id, "name": "profile-1"}]) + ";",
+                "state.retentionPolicies = " + json.dumps([{"id": self.policy_id, "name": "policy-1"}]) + ";",
+                "state.manualTargets = JSON.parse(" + json.dumps(targets_json) + ");",
+                "apiRouter = () => ({ items: [] });",
+                "window.location.hash = '#/manualbackups/' + " + json.dumps(self.target.id) + " + '/configuracion';",
+                "await renderManualBackups(contentElement);",
+                "const settings = contentElement.innerHTML;",
+                "return { settings };",
+            ],
+        )
+        settings = result["settings"]
+        self.assertIn('id="manualTargetConfigSection"', settings)
+        self.assertIn("Configuración del destino", settings)
+        # The existing readable labels: profile and policy names, never ids.
+        self.assertIn("Almacenamiento", settings)
+        self.assertIn("Retención", settings)
+        self.assertNotIn(f">{self.profile_id}<", settings)
+        self.assertNotIn(f">{self.policy_id}<", settings)
+        # Same handlers and permissions: edit, retention and admin-only
+        # danger zone stay wired to the previous behavior.
+        self.assertIn('id="manualTargetEditForm"', settings)
+        self.assertIn('id="manualRetentionRun"', settings)
+        self.assertIn('id="manualDangerZone"', settings)
+        self.assertIn('id="manualDeleteTargetButton"', settings)
+        # No accordion and no fetch of history, uploads or bytes.
+        self.assertNotIn("<details", settings)
+        self.assertNotIn("<summary", settings)
+        for absent in (
+            'id="manualUploadForm"',
+            'id="manualUploadDetails"',
+            'id="manualTargetSubmissionStatus"',
+            'id="manualTargetDetailHistory"',
+            'id="manualNewVersionButton"',
+            "Cargando historial",
+            'id="manualSnapshotShowButton"',
+            "/download",
+        ):
+            self.assertNotIn(absent, settings)
+
+    def test_member_deep_settings_link_resolves_to_plain_history(self):
+        self.require_node()
+        page = self.ui_page("operator1")
+        targets_json = json.dumps([{"id": self.target.id, "name": "edge-router", "enabled": True}])
+        result = self.render_settings_script(
+            page,
+            [
+                "state.currentRole = 'operator';",
+                "state.manualTargets = JSON.parse(" + json.dumps(targets_json) + ");",
+                "apiRouter = () => ({ items: [] });",
+                "window.location.hash = '#/manualbackups/' + " + json.dumps(self.target.id) + " + '/configuracion';",
+                "await renderManualBackups(contentElement);",
+                "const memberSettings = contentElement.innerHTML;",
+                "window.location.hash = '#/manualbackups/absent-id/configuracion';",
+                "await renderManualBackups(contentElement);",
+                "const memberMiss = contentElement.innerHTML;",
+                "return { memberSettings, memberMiss };",
+            ],
+        )
+        member = result["memberSettings"]
+        # The authorized target resolves to the normal history view: no admin
+        # navigation, no management controls, no white settings control.
+        self.assertIn('id="manualTargetDetailHistory"', member)
+        self.assertIn('id="manualUploadForm"', member)
+        self.assertNotIn('class="manual-detail-tabs"', member)
+        self.assertNotIn('aria-current="page"', member)
+        self.assertNotIn("manual-detail-tab-settings", member)
+        self.assertNotIn("manualTargetEditForm", member)
+        self.assertNotIn("manualRetentionRun", member)
+        self.assertNotIn("manualDangerZone", member)
+        self.assertNotIn("manualDeleteTargetButton", member)
+        self.assertEqual(result["memberMiss"].count("Sin targets manuales asignados"), 1)
+        for absent in ("manualTargetEditForm", "configuracion"):
+            self.assertNotIn(absent, result["memberMiss"])
+
+    def test_admin_config_route_miss_stays_uniform_for_absent_targets(self):
+        self.require_node()
+        page = self.ui_page("admin1")
+        result = self.render_settings_script(
+            page,
+            [
+                "state.currentRole = 'admin';",
+                "state.manualTargets = [];",
+                "apiRouter = () => ({ items: [] });",
+                "window.location.hash = '#/manualbackups/absent-id/configuracion';",
+                "await renderManualBackups(contentElement);",
+                "const adminMiss = contentElement.innerHTML;",
+                "return { adminMiss };"
+            ],
+        )
+        miss = result["adminMiss"]
+        self.assertIn("Sin targets manuales", miss)
+        self.assertIn('href="#/manualbackups"', miss)
+        for absent in (
+            'id="manualTargetConfigSection"',
+            "manualTargetEditForm",
+            'class="manual-detail-tabs"',
+            'id="manualTargetDetailHistory"',
+            "404",
+            "No se pudo cargar",
+        ):
+            self.assertNotIn(absent, miss)
+
+    def test_malformed_settings_deep_hash_falls_back_to_the_normal_history(self):
+        self.require_node()
+        page = self.ui_page("admin1")
+        targets_json = json.dumps([{"id": self.target.id, "name": "edge-router", "enabled": True}])
+        result = self.render_settings_script(
+            page,
+            [
+                "state.currentRole = 'admin';",
+                "state.manualTargets = JSON.parse(" + json.dumps(targets_json) + ");",
+                "apiRouter = () => ({ items: [] });",
+                "window.location.hash = '#/manualbackups/' + " + json.dumps(self.target.id) + " + '/configuracion/extra';",
+                "await renderManualBackups(contentElement);",
+                "const extraSegment = contentElement.innerHTML;",
+                "window.location.hash = '#/manualbackups/' + " + json.dumps(self.target.id) + " + '/CONFIGURACION';",
+                "await renderManualBackups(contentElement);",
+                "const otherTab = contentElement.innerHTML;",
+                "return { extraSegment, otherTab };",
+            ],
+        )
+        for markup in (result["extraSegment"], result["otherTab"]):
+            # Conservative fallback: the ordinary detail view, never the admin
+            # settings panel, and unrelated routing (versions route, list)
+            # stays untouched.
+            self.assertIn('id="manualTargetDetailHistory"', markup)
+            self.assertIn('id="manualUploadForm"', markup)
+            self.assertNotIn('id="manualTargetConfigSection"', markup)
+
+    def test_admin_edit_save_stays_on_settings_and_reports_in_the_live_pane(self):
+        self.require_node()
+        page = self.ui_page("admin1")
+        target_json = json.dumps(
+            {"id": self.target.id, "name": "edge-router", "enabled": True,
+             "storage_profile_id": self.profile_id, "retention_policy_id": None,
+             "allowed_usernames": []}
+        )
+        result = self.render_settings_script(
+            page,
+            [
+                "state.currentRole = 'admin';",
+                "state.currentView = 'manualbackups';",
+                "state.manualTargets = [" + target_json + "];",
+                "const staleStatus = fakeElement({ innerHTML: '' });",
+                "const freshStatus = fakeElement({ innerHTML: '' });",
+                "elementsRegistry['manualEditStatus'] = staleStatus;",
+                "elementsRegistry['manualTargetEditForm'] = fakeElement({ dataset: { manualTarget: " + json.dumps(self.target.id) + " } });",
+                "elementsRegistry['manualEditName'] = fakeElement({ value: 'edge-router' });",
+                "elementsRegistry['manualEditRetention'] = fakeElement({ value: '' });",
+                "elementsRegistry['manualEditUsers'] = fakeElement({ value: '' });",
+                "elementsRegistry['manualEditEnabled'] = fakeElement({ checked: false });",
+                "elementsRegistry['manualEditSubmit'] = fakeElement();",
+                "elementsRegistry['manualEditError'] = fakeElement({ textContent: '', style: { display: 'none' } });",
+                # One script line per element: the JS stub must keep real newlines.
+                "const patchCalls = [];",
+                "apiRouter = (path, payload) => {",
+                "  if (path === '/api/v1/manual-backup-targets/' + " + json.dumps(self.target.id) + ") {",
+                "    patchCalls.push({ path, payload });",
+                "    return " + target_json + ";",
+                "  }",
+                "  if (path === '/api/v1/manual-backup-targets') {",
+                "    elementsRegistry['manualEditStatus'] = freshStatus;",
+                "    return { items: [" + target_json + "] };",
+                "  }",
+                "  return { items: [] };",
+                "};",
+                "window.location.hash = '#/manualbackups/' + " + json.dumps(self.target.id) + " + '/configuracion';",
+                "await renderManualBackups(contentElement);",
+                "const liveForms = {",
+                "  editForm: elementsRegistry['manualTargetEditForm'],",
+                "  name: elementsRegistry['manualEditName'],",
+                "  retention: elementsRegistry['manualEditRetention'],",
+                "  users: elementsRegistry['manualEditUsers'],",
+                "  enabled: elementsRegistry['manualEditEnabled'],",
+                "  submit: elementsRegistry['manualEditSubmit'],",
+                "  error: elementsRegistry['manualEditError'],",
+                "};",
+                "for (const key of Object.keys(liveForms)) {"
+                "  if (!liveForms[key]) throw new Error('missing live element: ' + key);"
+                "}",
+                "await handleManualEditSubmit(state.manualTargets[0]);",
+                "return {",
+                "  patchCalls,",
+                "  hash: window.location.hash,",
+                "  liveStatus: freshStatus.innerHTML,",
+                "  staleStatus: staleStatus.innerHTML,",
+                "  markup: contentElement.innerHTML,",
+                "};",
+            ],
+        )
+        settings_hash = f"#/manualbackups/{self.target.id}/configuracion"
+        # Exactly one PATCH to the documented route with exactly the
+        # documented payload shape.
+        self.assertEqual(len(result["patchCalls"]), 1)
+        self.assertEqual(result["patchCalls"][0]["path"], f"/api/v1/manual-backup-targets/{self.target.id}")
+        self.assertEqual(
+            result["patchCalls"][0]["payload"],
+            {"name": "edge-router", "retention_policy_id": None, "allowed_usernames": [], "enabled": False},
+        )
+        # The route stays on Configuración and the result lands on the live
+        # pane, never on the node captured before the re-render.
+        self.assertEqual(result["hash"], settings_hash)
+        self.assertIn("Cambios guardados", result["liveStatus"])
+        self.assertEqual(result["staleStatus"], "")
+        self.assertEqual(result["markup"].count('aria-current="page"'), 1)
+        self.assertIn(
+            f'<a class="manual-detail-tab manual-detail-tab-settings" href="{settings_hash}" aria-current="page">Configuración</a>',
+            result["markup"],
+        )
+        self.assertIn('id="manualTargetConfigSection"', result["markup"])
+
+    def test_rendering_settings_stops_the_prior_submission_watcher(self):
+        self.require_node()
+        page = self.ui_page("admin1")
+        result = self.render_settings_script(
+            page,
+            [
+                "state.currentRole = 'admin';",
+                "state.currentView = 'manualbackups';",
+                "state.manualTargets = [" + json.dumps({"id": self.target.id, "name": "edge-router", "enabled": True}) + "];",
+                "apiRouter = () => ({ items: [] });",
+                "elementsRegistry['manualTargetSubmissionStatus'] = fakeElement({ innerHTML: '' });",
+                "const statusFetchCalls = [];",
+                "let statusAborted = false;",
+                "manualSubmissionRequestTimeoutMs = 100000;",
+                "manualSubmissionPollIntervalMs = 20;",
+                "globalThis.fetch = async (path, init) => {",
+                "  if (init && init.signal) init.signal.addEventListener('abort', () => {",
+                "    if (path.indexOf('/submission-status') !== -1) statusAborted = true;",
+                "  });",
+                "  if (path.indexOf('/submission-status') !== -1) {",
+                "    statusFetchCalls.push(path);",
+                "    return { ok: true, status: 200, json: () => new Promise(() => {}) };",
+                "  }",
+                "  throw new Error('unexpected fetch path: ' + path);",
+                "};",
+                "await startManualSubmissionWatch(" + json.dumps(self.target.id) + ", { delayMs: 0 });",
+                "await new Promise(resolve => setTimeout(resolve, 12));",
+                "const callsOnHistory = statusFetchCalls.length;",
+                "window.location.hash = '#/manualbackups/' + " + json.dumps(self.target.id) + " + '/configuracion';",
+                "await renderManualBackups(contentElement);",
+                "const settingsMarkup = contentElement.innerHTML;",
+                "await new Promise(resolve => setTimeout(resolve, 120));",
+                "return {",
+                "  callsOnHistory, callsAfterSettings: statusFetchCalls.length, statusAborted,",
+                "  settingsMarkup, statusRegion: elementsRegistry['manualTargetSubmissionStatus'].innerHTML,",
+                "};",
+            ],
+        )
+        # The watcher polls once on the history route and never again after
+        # the settings pane renders; its in-flight request is aborted.
+        self.assertEqual(result["callsOnHistory"], 1)
+        self.assertEqual(result["callsAfterSettings"], 1)
+        self.assertTrue(result["statusAborted"])
+        self.assertNotIn('id="manualTargetSubmissionStatus"', result["settingsMarkup"])
+
+    def test_served_css_styles_the_visible_settings_tab(self):
+        status, css, _headers = self.request("GET", "/styles/components.css")
+        self.assertEqual(status, 200)
+        self.assertEqual(css.count("{"), css.count("}"))
+        # The visible tab row exists with the token-based white settings
+        # control, a selected page state distinct from keyboard focus, and a
+        # narrow-screen reflow.
+        for rule in (
+            ".manual-detail-tabs {",
+            ".manual-detail-tab {",
+            ".manual-detail-tab:hover",
+            ".manual-detail-tab:focus-visible { outline: 2px solid var(--ring); outline-offset: 3px; }",
+            ".manual-detail-tab[aria-current=\"page\"] { outline: 2px solid var(--foreground); outline-offset: 2px; }",
+            ".manual-detail-tab-settings {",
+            "background: var(--primary);",
+            "color: var(--primary-foreground);",
+        ):
+            self.assertIn(rule, css)
+        settings_block = css.split(".manual-detail-tab-settings {", 1)[1].split("}", 1)[0]
+        self.assertIn("background: var(--primary);", settings_block)
+        self.assertIn("color: var(--primary-foreground);", settings_block)
+        reflow = css.split("@media (max-width: 640px)", 1)[1]
+        self.assertIn(".manual-detail-tab", reflow)
+
+
 class ManualBackupUIUploadTests(ManualBackupUIFixture):
     """Upload form contract: headers, boundaries, queued state and errors."""
 
@@ -3283,6 +3710,7 @@ return {
                     "const operatorMarkup = contentElement.innerHTML;",
                     "const operatorHistory = elementsRegistry['manualTargetDetailHistory'].innerHTML;",
                     "state.currentRole = 'admin';",
+                    "window.location.hash = '#/manualbackups/' + " + json.dumps(self.disabled_target.id) + " + '/configuracion';",
                     "await renderManualBackups(contentElement);",
                     "const adminMarkup = contentElement.innerHTML;",
                     "const adminHistory = elementsRegistry['manualTargetDetailHistory'].innerHTML;",
@@ -3322,19 +3750,22 @@ return {
         self.assertIn(" disabled", admin_markup)
         # The disabled detail is reachable via its hash route and read-only:
         # crumb back to the list, no upload form or version trigger (no submit),
-        # admin configuration collapsed after the history and visible only for
-        # the admin role.
+        # admin settings on the dedicated configuracion route for the admin
+        # role only.
         self.assertIn('class="manual-detail-crumb" href="#/manualbackups"', operator_markup)
         self.assertNotIn('id="manualNewVersionButton"', operator_markup)
         self.assertNotIn('id="manualUploadForm"', operator_markup)
         self.assertNotIn('id="manualUploadDetails"', operator_markup)
         self.assertIn('id="manualTargetSubmissionStatus"', operator_markup)
         self.assertIn('id="manualTargetConfigSection"', admin_markup)
-        self.assertNotIn('id="manualTargetConfigSection" open', admin_markup)
+        self.assertNotIn("<details", admin_markup)
+        self.assertNotIn("<summary", admin_markup)
         self.assertIn("worker-a", admin_markup)
-        history_index = admin_markup.find('id="manualTargetDetailHistory"')
-        config_index = admin_markup.find('id="manualTargetConfigSection"')
-        self.assertTrue(0 <= history_index < config_index)
+        # The settings tab pane carries only the management panel: no history
+        # fetch, no upload and no status region on it.
+        self.assertNotIn('id="manualTargetDetailHistory"', admin_markup)
+        self.assertNotIn('id="manualTargetSubmissionStatus"', admin_markup)
+        self.assertEqual(admin_markup.count("<h2"), 1)
         self.assertNotIn("manual-target-meta-table", admin_markup)
         self.assertNotIn("manual-target-meta-table", operator_markup)
         self.assertNotIn("manualTargetCreateForm", admin_markup)
@@ -3469,9 +3900,9 @@ return { created, patched, calls: calls, jobId };
 
 
 class ManualBackupUIDeleteTests(ManualBackupUIFixture):
-    """T2 (S1/S2): admin-only `Eliminar destino` affordance in the existing
-    detail Configuración area, verified exclusively against stubs (the live
-    app DELETE is never called).
+    """T2 (S1/S2): admin-only `Eliminar destino` affordance in the detail
+    settings tab (destination Configuración route), verified exclusively
+    against stubs (the live app DELETE is never called).
 
     - the danger-zone trigger renders for admins on enabled and disabled
       targets only, and the modal opener is role-gated a second time;
@@ -3559,7 +3990,7 @@ class ManualBackupUIDeleteTests(ManualBackupUIFixture):
     });
     const detailFor = async target => {
       state.manualTargets = [state.manualTargets[0], disabledTarget];
-      window.location.hash = '#/manualbackups/' + target.id;
+      window.location.hash = '#/manualbackups/' + target.id + '/configuracion';
       await renderManualBackups(contentElement);
       return contentElement.innerHTML;
     };

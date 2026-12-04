@@ -1366,6 +1366,46 @@ details.form-section[open] > .form-body { border-top: 1px solid var(--border); p
 .manual-detail-heading { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-width: 0; }
 .manual-detail-heading h2 { margin: 0; overflow-wrap: anywhere; }
 .manual-detail-subtitle { margin: 0; color: var(--muted-foreground); font-size: 12px; line-height: 1.5; }
+/* Pestañas visibles del detalle (S1): navegación semántica de rutas bajo la
+   cabecera; la activa usa aria-current=page con contorno de superficie,
+   distinto del foco de teclado (anillo), y «Configuración» es el control
+   blanco conspicuo (superficie primaria). */
+.manual-detail-tabs {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin: 0 0 16px;
+}
+.manual-detail-tab {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  padding: 0 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--secondary);
+  color: var(--secondary-foreground);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  text-decoration: none;
+}
+.manual-detail-tab:hover { background: var(--accent); color: var(--accent-foreground); }
+.manual-detail-tab:focus-visible { outline: 2px solid var(--ring); outline-offset: 3px; }
+.manual-detail-tab[aria-current="page"] { outline: 2px solid var(--foreground); outline-offset: 2px; }
+.manual-detail-tab-settings {
+  background: var(--primary);
+  color: var(--primary-foreground);
+  border-color: var(--primary);
+  font-weight: 650;
+}
+.manual-detail-tab-settings:hover {
+  background: color-mix(in srgb, var(--primary) 86%, var(--border));
+  color: var(--primary-foreground);
+}
+.manual-detail-tab-settings:focus-visible { outline: 2px solid var(--ring); outline-offset: 3px; }
+.manual-detail-tab-settings[aria-current="page"] { outline: 2px solid var(--foreground); outline-offset: 2px; }
 /* Estado de la última subida: fuera del formulario y oculto cuando vacío. */
 .manual-submission-status {
   display: flex;
@@ -1453,11 +1493,28 @@ a.btn:focus-visible { outline: 0; box-shadow: 0 0 0 2px var(--background), 0 0 0
   .manual-version-open { display: inline-flex; align-items: center; min-height: 40px; }
   .manual-snapshot-actions, .manual-version-actions { flex-direction: row; flex-wrap: wrap; }
   .manual-snapshot-actions .btn { min-height: 44px; flex: 1 1 45%; }
+  .manual-detail-tabs { margin: 0 0 14px; }
+  .manual-detail-tab { min-height: 44px; }
 }
 .manual-section-head { display: flex; flex-direction: column; gap: 2px; margin: 4px 0 10px; min-width: 0; }
 .manual-section-head h3 { margin: 0; font-size: 15px; }
 .manual-section-subtitle { margin: 0; color: var(--muted-foreground); font-size: 12px; line-height: 1.5; }
 .manual-version-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+/* Panel de gestión del destino (S1): tarjeta abierta en la pestaña
+   Configuración, sin acordeón; mismos contenidos y manejadores que la
+   configuración colapsada anterior. */
+.manual-config-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 0 16px 16px;
+  border: 1px solid var(--border);
+  border-radius: calc(var(--radius) + 4px);
+  background: var(--card);
+  box-shadow: var(--shadow-sm);
+}
+.manual-config-panel > h3 { margin: 12px 0 0; font-size: 14px; }
+.manual-config-panel > .form-body { display: flex; flex-direction: column; gap: 12px; }
 .manual-config-meta { display: grid; gap: 8px; margin-bottom: 4px; }
 .manual-config-meta-row {
   display: flex;

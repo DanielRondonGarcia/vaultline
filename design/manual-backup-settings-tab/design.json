@@ -1,0 +1,14 @@
+{
+  "title": "Configuración visible del destino",
+  "brief": "Pestaña de Configuración blanca junto al historial; una sección a la vez y acciones de administración agrupadas.",
+  "feature": "odd/tasks/manual-backup-settings-tab.md",
+  "artboards": [
+    {
+      "file": "01-visible-settings.html",
+      "title": "Historial y Configuración visibles",
+      "tradeoff": "La configuración requiere un clic explícito, pero ya no queda oculta debajo del historial.",
+      "width": 1440,
+      "height": 900
+    }
+  ]
+}

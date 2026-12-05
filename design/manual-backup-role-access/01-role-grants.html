@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Perfiles autorizados · Backups manuales</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      --spacing: 4px;
+      --radius: 8px;
+      --background: #0a0a0a;
+      --foreground: #ededed;
+      --card: #111111;
+      --muted: #1a1a1a;
+      --muted-foreground: #a1a1a1;
+      --border: #262626;
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    body { margin: 0; color: var(--foreground); background: var(--background); font: 1rem/1.5 var(--font-sans); }
+    header, main { max-inline-size: 76rem; margin: auto; padding: calc(var(--spacing) * 5); }
+    header { display: flex; align-items: center; flex-wrap: wrap; gap: calc(var(--spacing) * 3); border-bottom: 1px solid var(--border); }
+    h1, h2, p, dl { margin: 0; }
+    h1 { font-size: 1.5rem; }
+    h2 { font-size: 1.125rem; }
+    .helper { color: var(--muted-foreground); }
+    .panel-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: calc(var(--spacing) * 4); margin-block: calc(var(--spacing) * 4); }
+    .panel { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); min-inline-size: 0; padding: calc(var(--spacing) * 4); }
+    .panel > * + * { margin-block-start: calc(var(--spacing) * 3); }
+    .panel-head { display: flex; align-items: flex-start; flex-wrap: wrap; justify-content: space-between; gap: calc(var(--spacing) * 2); }
+    .pill { background: var(--muted); border-radius: var(--radius); padding: var(--spacing) calc(var(--spacing) * 2); font-size: .875rem; }
+    .form { display: grid; gap: calc(var(--spacing) * 3); }
+    .name-field { display: grid; gap: var(--spacing); }
+    .name-field input { inline-size: 100%; min-block-size: calc(var(--spacing) * 11); border: 1px solid var(--muted-foreground); border-radius: var(--radius); background: var(--muted); color: var(--foreground); padding: calc(var(--spacing) * 2); font: inherit; }
+    fieldset { min-inline-size: 0; margin: 0; padding: 0 calc(var(--spacing) * 3); border: 1px solid var(--border); border-radius: var(--radius); }
+    legend { padding-inline: var(--spacing); font-weight: 600; }
+    .choices { display: flex; flex-wrap: wrap; gap: 0 calc(var(--spacing) * 5); }
+    label.choice { display: flex; align-items: center; gap: calc(var(--spacing) * 2); min-block-size: calc(var(--spacing) * 11); cursor: pointer; }
+    .choice input { inline-size: calc(var(--spacing) * 5); block-size: calc(var(--spacing) * 5); }
+    :focus-visible { outline: 2px solid var(--foreground); outline-offset: var(--spacing); }
+    .reader { display: grid; gap: calc(var(--spacing) * 3); }
+    .version { background: var(--muted); border-radius: var(--radius); padding: calc(var(--spacing) * 3); }
+    dt { color: var(--muted-foreground); }
+    dd { margin: 0; }
+    @media (max-width: 48rem) { .panel-grid { grid-template-columns: minmax(0, 1fr); } }
+  </style>
+</head>
+<body>
+  <header><strong>Vaultline</strong><span class="helper">/ Backups manuales</span></header>
+  <main>
+    <h1>Acceso a respaldos manuales</h1>
+    <p class="helper">Crear, convertir un destino heredado o consultar el historial.</p>
+    <div class="panel-grid">
+      <section class="panel" aria-labelledby="create-title">
+        <div class="panel-head"><h2 id="create-title">Agregar destino</h2><span class="pill">Administrador</span></div>
+        <div class="form">
+          <label class="name-field">Nombre<input type="text" value="Router de planta norte"></label>
+          <fieldset aria-describedby="new-role-scope">
+            <legend>Perfiles autorizados</legend>
+            <p id="new-role-scope" class="helper">Cada miembro actual o futuro de un perfil seleccionado podrá acceder al historial existente. Sin selección, solo los administradores tienen acceso.</p>
+            <div class="choices">
+              <label class="choice"><input type="checkbox" checked>Operador</label>
+              <label class="choice"><input type="checkbox">Lector</label>
+            </div>
+          </fieldset>
+        </div>
+      </section>
+      <section class="panel" aria-labelledby="edit-title">
+        <div class="panel-head"><h2 id="edit-title">Configuración · Router de borde</h2><span class="pill">Administrador</span></div>
+        <dl><dt>Usuarios autorizados</dt><dd>natalia.redes</dd></dl>
+        <div class="form">
+          <label class="choice"><input type="checkbox" role="switch" id="convert" aria-controls="role-replacement" aria-describedby="conversion-impact" checked>Autorizar por rol</label>
+          <p id="conversion-impact" class="helper">Al guardar con este interruptor activo, la selección de perfiles reemplaza los permisos por usuario; no se combinan.</p>
+          <fieldset id="role-replacement" aria-describedby="replacement-role-scope">
+            <legend>Perfiles autorizados</legend>
+            <p id="replacement-role-scope" class="helper">Cada miembro actual o futuro de un perfil seleccionado podrá acceder al historial existente. Sin selección, solo los administradores tienen acceso.</p>
+            <div class="choices">
+              <label class="choice"><input type="checkbox">Operador</label>
+              <label class="choice"><input type="checkbox" checked>Lector</label>
+            </div>
+          </fieldset>
+        </div>
+      </section>
+    </div>
+    <section class="panel reader" aria-labelledby="reader-title">
+      <div class="panel-head"><h2 id="reader-title">Historial · Router de planta norte</h2><span class="pill">Lector · Solo lectura</span></div>
+      <article class="version">
+        <strong>router-planta-norte.cfg</strong>
+        <p class="helper"><time datetime="2026-11-28">28 nov 2026</time> · Natalia · CHG-482</p>
+        <p>Se actualizó la ruta de respaldo del enlace principal.</p>
+      </article>
+    </section>
+  </main>
+  <script>
+    const toggle = document.getElementById("convert");
+    toggle.addEventListener("change", () => {
+      document.getElementById("role-replacement").hidden = !toggle.checked;
+    });
+  </script>
+</body>
+</html>

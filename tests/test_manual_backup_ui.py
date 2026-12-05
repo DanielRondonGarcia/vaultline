@@ -472,7 +472,7 @@ class ManualBackupUIFixture(unittest.TestCase):
 class ManualBackupUIMenuTests(ManualBackupUIFixture):
     """Menu presence, role scoping and served-surface declarations."""
 
-    def test_menu_present_for_admin_and_operator_hidden_for_viewer(self):
+    def test_menu_present_for_admin_operator_and_viewer_with_scoped_destinations(self):
         self.require_node()
         page = self.ui_page("admin1")
         nav = extract(UI_EXTRACTS["nav"], "NAV_ITEMS", page)
@@ -514,6 +514,12 @@ const renderSidebarFor = (role, view) => {
 const sidebarAdmin = renderSidebarFor("admin", "manualbackups");
 const sidebarOperator = renderSidebarFor("operator", "manualbackups");
 const sidebarViewer = renderSidebarFor("viewer", "dashboard");
+state.manualTargets = [{id: "target-1", name: "Router", enabled: false}];
+const sidebarViewerBeforeLoad = renderSidebarFor("viewer", "dashboard");
+state.pageDataLoaded = {manualTargets: true};
+const sidebarViewerScoped = renderSidebarFor("viewer", "dashboard");
+state.manualTargets = [];
+const sidebarViewerEmpty = renderSidebarFor("viewer", "dashboard");
 state.currentRole = "admin";
 state.currentView = "manualbackups";
 setDocument();
@@ -527,7 +533,7 @@ const result = {
   })),
   sidebarAdmin,
   sidebarOperator,
-  sidebarViewer,
+  sidebarViewer, sidebarViewerBeforeLoad, sidebarViewerScoped, sidebarViewerEmpty,
   topbarAdmin: topbarElement.innerHTML,
 };
 console.log(JSON.stringify(result));
@@ -535,7 +541,10 @@ console.log(JSON.stringify(result));
         )
         result = run_node_json(script)
         manual_item = result["manualItem"]
-        self.assertEqual(list(manual_item["roles"]), ["admin", "operator"])
+        self.assertIn('href="#/manualbackups"', result["sidebarViewerScoped"])
+        self.assertNotIn("manualbackups", result["sidebarViewerBeforeLoad"])
+        self.assertNotIn("manualbackups", result["sidebarViewerEmpty"])
+        self.assertEqual(list(manual_item["roles"]), ["admin", "operator", "viewer"])
         # PRESERVE: every pre-existing entry keeps its exact earlier roles.
         roles = {entry["id"]: entry["roles"] for entry in result["preservedEntries"]}
         self.assertEqual(
@@ -602,8 +611,10 @@ let submit;
 let invalidRepository = true;
 for (const [id, value] of Object.entries({
   manualCreateName: "Router", manualCreateStorage: "profile-1",
-  manualCreateRetention: "", manualCreateUsers: "",
+  manualCreateRetention: "",
 })) elementsRegistry[id] = fakeElement({ value });
+elementsRegistry.manualCreateRole_operator = fakeElement({checked: false});
+elementsRegistry.manualCreateRole_viewer = fakeElement({checked: false});
 elementsRegistry.manualTargetCreateForm = fakeElement({addEventListener: (_, handler) => { submit = handler; }});
 elementsRegistry.manualCreateError = fakeElement();
 elementsRegistry.manualCreateSubmit = fakeElement({textContent: "Crear target"});
@@ -623,6 +634,7 @@ const inlineError = elementsRegistry.manualCreateError.textContent;
 const inlineVisible = elementsRegistry.manualCreateError.style.display !== "none";
 const buttonReady = !elementsRegistry.manualCreateSubmit.disabled;
 invalidRepository = false;
+elementsRegistry.manualCreateRole_viewer.checked = true;
 await submit({preventDefault() {}});
 const errorCleared = elementsRegistry.manualCreateError.textContent === "";
 state.workers = [offline];
@@ -645,11 +657,16 @@ return {forms, edit, calls: apiCalls, alerts, inlineError, inlineVisible, button
         self.assertIn('id="manualCreateSubmit" disabled', result["forms"][0])
         for markup in result["forms"][1:]:
             self.assertIn('id="manualCreateSubmit">', markup)
+        for markup in result["forms"]:
+            self.assertIn("<legend>Perfiles autorizados</legend>", markup)
+            self.assertIn('for="manualCreateRole_operator">Operador', markup)
+            self.assertIn('for="manualCreateRole_viewer">Lector', markup)
+            self.assertNotIn("manualCreateUsers", markup)
         self.assertEqual(result["calls"], [{
             "path": "/api/v1/manual-backup-targets",
             "payload": {"name": "Router", "worker_id": "worker-a", "storage_profile_id": "profile-1",
-                        "retention_policy_id": None, "allowed_usernames": [], "enabled": True},
-        }] * 2)
+                        "retention_policy_id": None, "allowed_roles": roles, "enabled": True},
+        } for roles in ([], ["viewer"])])
         self.assertEqual(result["error"], "No hay un ejecutor disponible para crear el destino.")
 
     def test_storage_profile_guidance_uses_existing_storage_and_settings(self):
@@ -716,7 +733,7 @@ class ManualBackupUIDetailRouteTests(ManualBackupUIFixture):
 
     ALERT_COLLECTOR = "const alerts = []; const alert = message => alerts.push(message);"
 
-    def test_detail_hash_route_resolves_for_members_and_blocks_viewers(self):
+    def test_detail_hash_route_resolves_for_members_including_viewers(self):
         self.require_node()
         page = self.ui_page("operator1")
         nav = extract(UI_EXTRACTS["nav"], "NAV_ITEMS", page)
@@ -749,13 +766,66 @@ console.log(JSON.stringify(result));
         result = run_node_json(script)
         self.assertEqual(result["listAdmin"], "manualbackups")
         self.assertEqual(result["listOperator"], "manualbackups")
-        self.assertEqual(result["listViewer"], "dashboard")
+        self.assertEqual(result["listViewer"], "manualbackups")
         self.assertEqual(result["detailAdmin"], "manualbackups")
         self.assertEqual(result["detailOperator"], "manualbackups")
         self.assertEqual(result["deepNested"], "manualbackups")
         self.assertEqual(result["emptyTail"], "manualbackups")
         self.assertEqual(result["otherView"], "jobs")
-        self.assertEqual(result["detailViewer"], "dashboard")
+        self.assertEqual(result["detailViewer"], "manualbackups")
+
+    def test_viewer_reads_only_scoped_history_and_snapshot(self):
+        self.require_node()
+        self.seed_disabled_version()
+        target_id = self.disabled_target.id
+        status, _, _ = self.request("PATCH", f"/api/v1/manual-backup-targets/{target_id}", {"allowed_roles": ["viewer"]})
+        self.assertEqual(status, 200)
+        status, scoped, _ = self.request("GET", "/api/v1/manual-backup-targets", actor="viewer1")
+        self.assertEqual((status, scoped), (200, {"items": [{"id": target_id, "name": "legacy-router", "enabled": False}]}))
+        history = self.history_for(target_id, actor="viewer1")
+        result = run_node_json(self.ui_script(
+            self.ui_page("viewer1"),
+            "const key = " + json.dumps(target_id) + ";\n"
+            "const foreign = " + json.dumps(self.target.id) + ";\n"
+            "state.manualTargets = " + json.dumps(scoped["items"]) + ";\n"
+            + 'const historyPath = "/api/v1/manual-backup-targets/" + key + "/versions";\n'
+            + "apiRouter = path => path === historyPath ? " + json.dumps(history) + " : undefined;\n"
+            + r'''
+state.currentRole = "viewer";
+const touches = [];
+const routeResponse = apiRouter;
+apiRouter = path => { touches.push(path); return routeResponse(path); };
+globalThis.fetch = async path => { touches.push(path); throw new Error("Unexpected fetch"); };
+async function view(tail) {
+  window.location.hash = "#/manualbackups" + tail;
+  await renderManualBackups(contentElement);
+  return contentElement.innerHTML;
+}
+const catalog = await view("");
+const historyView = await view("/" + key + "/configuracion");
+const historyMarkup = elementsRegistry.manualTargetDetailHistory.innerHTML;
+state.manualTargets[0].enabled = true;
+const enabledHistory = await view("/" + key);
+const snapshot = await view("/" + key + "/versions/ui-disabled-job-1");
+const foreignTarget = await view("/" + foreign);
+const missingTarget = await view("/missing/versions/unknown");
+return {catalog, historyView, enabledHistory, historyMarkup, snapshot, foreignTarget, missingTarget, touches};
+'''
+        ))
+        for markup in (result["catalog"], result["historyView"], result["enabledHistory"], result["snapshot"]):
+            for control in ("manualTargetCreateForm", "manualTargetConfigSection", "manualDeleteTargetButton",
+                            "manualRetentionRun", "manualUploadForm", "manualNewVersionButton",
+                            "manualTargetSubmissionStatus", "Perfiles autorizados", "Usuarios autorizados"):
+                self.assertNotIn(control, markup)
+        self.assertIn("legacy.cfg", result["historyMarkup"])
+        self.assertIn("legacy.cfg", result["snapshot"])
+        self.assertIn("Ver contenido", result["snapshot"])
+        self.assertIn("Descargar", result["snapshot"])
+        self.assertIn('href="' + manual_download_route(target_id, "ui-disabled-job-1") + '"', result["snapshot"])
+        self.assertEqual(result["foreignTarget"], result["missingTarget"])
+        self.assertIn("Sin targets manuales asignados", result["foreignTarget"])
+        path = f"/api/v1/manual-backup-targets/{target_id}/versions"
+        self.assertEqual(result["touches"], [path, path, path])
 
     def test_default_view_is_the_targets_list_only_and_rows_route_to_detail(self):
         self.require_node()
@@ -2813,7 +2883,7 @@ class ManualBackupUISettingsTabTests(ManualBackupUIFixture):
         target_json = json.dumps(
             {"id": self.target.id, "name": "edge-router", "enabled": True,
              "storage_profile_id": self.profile_id, "retention_policy_id": None,
-             "allowed_usernames": []}
+             "allowed_usernames": ["operator1"]}
         )
         result = self.render_settings_script(
             page,
@@ -2827,7 +2897,7 @@ class ManualBackupUISettingsTabTests(ManualBackupUIFixture):
                 "elementsRegistry['manualTargetEditForm'] = fakeElement({ dataset: { manualTarget: " + json.dumps(self.target.id) + " } });",
                 "elementsRegistry['manualEditName'] = fakeElement({ value: 'edge-router' });",
                 "elementsRegistry['manualEditRetention'] = fakeElement({ value: '' });",
-                "elementsRegistry['manualEditUsers'] = fakeElement({ value: '' });",
+                "elementsRegistry['manualEditUsers'] = fakeElement({ value: 'operator1' });",
                 "elementsRegistry['manualEditEnabled'] = fakeElement({ checked: false });",
                 "elementsRegistry['manualEditSubmit'] = fakeElement();",
                 "elementsRegistry['manualEditError'] = fakeElement({ textContent: '', style: { display: 'none' } });",
@@ -2875,7 +2945,7 @@ class ManualBackupUISettingsTabTests(ManualBackupUIFixture):
         self.assertEqual(result["patchCalls"][0]["path"], f"/api/v1/manual-backup-targets/{self.target.id}")
         self.assertEqual(
             result["patchCalls"][0]["payload"],
-            {"name": "edge-router", "retention_policy_id": None, "allowed_usernames": [], "enabled": False},
+            {"name": "edge-router", "retention_policy_id": None, "enabled": False},
         )
         # The route stays on Configuración and the result lands on the live
         # pane, never on the node captured before the re-render.
@@ -2888,6 +2958,72 @@ class ManualBackupUISettingsTabTests(ManualBackupUIFixture):
             result["markup"],
         )
         self.assertIn('id="manualTargetConfigSection"', result["markup"])
+
+    def test_legacy_conversion_and_role_mode_send_only_role_grants(self):
+        self.require_node()
+        result = run_node_json(self.ui_script(self.ui_page("admin1"), r'''
+const legacy = {id: "target-a", name: "Router", enabled: true, allowed_usernames: ["alice"]};
+const managed = {...legacy, allowed_usernames: [], allowed_roles: ["operator", "viewer"]};
+let submit, change;
+elementsRegistry.manualTargetEditForm = fakeElement({addEventListener: (_, fn) => {submit = fn;}});
+elementsRegistry.manualEditConvert = fakeElement({checked: false, addEventListener: (_, fn) => {change = fn;}});
+elementsRegistry.manualEditRoles = fakeElement({hidden: true});
+elementsRegistry.manualEditUsers = fakeElement({value: "alice"});
+elementsRegistry.manualEditRole_operator = fakeElement({checked: true});
+elementsRegistry.manualEditRole_viewer = fakeElement({checked: true});
+elementsRegistry.manualEditName = fakeElement({value: "Router"});
+elementsRegistry.manualEditRetention = fakeElement({value: ""});
+elementsRegistry.manualEditEnabled = fakeElement({checked: true});
+elementsRegistry.manualEditError = fakeElement();
+elementsRegistry.manualEditSubmit = fakeElement();
+const patches = [];
+apiRouter = (path, payload) => {
+  if (payload) patches.push({path, payload});
+  return {items: []};
+};
+const legacyMarkup = manualTargetConfigMarkup(legacy);
+const roleMarkup = manualTargetConfigMarkup(managed);
+const roleRow = manualTargetRowMarkup(managed);
+const adminOnlyRow = manualTargetRowMarkup({...managed, allowed_roles: []});
+state.currentRole = "viewer";
+const memberRow = manualTargetRowMarkup(managed);
+state.currentRole = "admin";
+bindManualDetail(legacy);
+if (change) {
+  elementsRegistry.manualEditConvert.checked = true;
+  change();
+}
+const rolesRevealed = elementsRegistry.manualEditRoles.hidden === false;
+await handleManualEditSubmit(legacy);
+elementsRegistry.manualEditConvert.checked = false;
+elementsRegistry.manualEditRole_operator.checked = false;
+elementsRegistry.manualEditRole_viewer.checked = false;
+await handleManualEditSubmit(managed);
+elementsRegistry.manualEditUsers.value = " alice, bob ";
+await handleManualEditSubmit(legacy);
+return {legacyMarkup, roleMarkup, roleRow, memberRow, adminOnlyRow, rolesRevealed, patches,
+        bound: Boolean(submit), error: elementsRegistry.manualEditError.textContent};
+'''))
+        self.assertIn("alice", result["legacyMarkup"])
+        self.assertIn("Autorizar por rol", result["legacyMarkup"])
+        self.assertIn("reemplaza", result["legacyMarkup"])
+        self.assertIn("historial existente", result["legacyMarkup"])
+        self.assertTrue(result["rolesRevealed"])
+        self.assertTrue(result["bound"])
+        self.assertNotIn("manualEditConvert", result["roleMarkup"])
+        for markup in (result["roleMarkup"], result["roleRow"]):
+            self.assertIn("Perfiles autorizados", markup)
+            self.assertIn("Operador, Lector", markup)
+        self.assertNotIn("Perfiles autorizados", result["memberRow"])
+        self.assertIn("Solo administradores", result["adminOnlyRow"])
+        self.assertEqual(result["error"], "")
+        self.assertEqual(result["patches"], [
+            {"path": "/api/v1/manual-backup-targets/target-a",
+             "payload": {"name": "Router", "retention_policy_id": None, "enabled": True, "allowed_roles": roles}}
+            for roles in (["operator", "viewer"], [])
+        ] + [{"path": "/api/v1/manual-backup-targets/target-a",
+              "payload": {"name": "Router", "retention_policy_id": None, "enabled": True,
+                          "allowed_usernames": ["alice", "bob"]}}])
 
     def test_rendering_settings_stops_the_prior_submission_watcher(self):
         self.require_node()

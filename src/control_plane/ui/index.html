@@ -217,7 +217,7 @@
       { id: "dashboard", label: "Dashboard", icon: "dashboard", roles: ["admin", "operator", "viewer"] },
       { id: "workers", label: "Workers", icon: "workers", roles: ["admin", "operator", "viewer"] },
       { id: "targets", label: "Targets", icon: "targets", roles: ["admin", "operator", "viewer"] },
-      { id: "manualbackups", label: "Backups manuales", icon: "targets", roles: ["admin", "operator"] },
+      { id: "manualbackups", label: "Backups manuales", icon: "targets", roles: ["admin", "operator", "viewer"] },
       { id: "jobs", label: "Jobs", icon: "jobs", roles: ["admin", "operator", "viewer"] },
       { id: "reports", label: "Informes", icon: "reports", roles: ["admin", "operator", "viewer"] },
       { id: "storage", label: "Storage", icon: "storage", roles: ["admin", "operator"] },
@@ -630,7 +630,13 @@
       const sidebar = document.getElementById("sidebar");
       const settingsItem = NAV_ITEMS.find(item => item.id === "settings");
       const showSettings = settingsItem && (!state.currentRole || settingsItem.roles.includes(state.currentRole));
-      const items = NAV_ITEMS.filter(item => item.id !== "settings" && (!state.currentRole || item.roles.includes(state.currentRole)));
+      const items = NAV_ITEMS.filter(item => {
+        if (item.id === "settings" || (state.currentRole && !item.roles.includes(state.currentRole))) return false;
+        if (item.id === "manualbackups" && state.currentRole === "viewer") {
+          return state.pageDataLoaded?.manualTargets && state.manualTargets?.length > 0;
+        }
+        return true;
+      });
       sidebar.innerHTML = `
         <div class="workspace"><img src="/favicon.ico" class="sidebar-logo" alt="logo" /><span>Vaultline</span></div>
         <div class="section-label">Operacion</div>
@@ -790,6 +796,11 @@
     function setView(view) {
       const navItem = NAV_ITEMS.find(item => item.id === view);
       if (!navItem || !navItem.roles.includes(state.currentRole)) view = "dashboard";
+      if (state.currentRole === "viewer" && (view === "manualbackups" || state.currentView === "manualbackups")) {
+        // Invalida lecturas previas antes de volver a consultar el alcance.
+        manualSnapshotDetailRequestSeq += 1;
+        manualDetailHistoryRequestSeq += 1;
+      }
       const preservedTargetDropdown = view === "targets" && state.currentView === "targets"
         ? captureTargetDropdownState()
         : null;
@@ -826,13 +837,18 @@
         renderer(content);
         if (preservedTargetDropdown) restoreTargetDropdownState(preservedTargetDropdown);
       };
-      const pageData = loadPageData(view);
+      const viewerManual = view === "manualbackups" && state.currentRole === "viewer";
+      const pageData = viewerManual ? loadPageData(view, true) : loadPageData(view);
       if (!pageData) {
         renderCurrentView();
         return;
       }
       content.innerHTML = '<div class="helper" role="status">Cargando información...</div>';
-      pageData.then(renderCurrentView).catch(error => {
+      pageData.then(() => {
+        if (viewerManual) renderSidebar();
+        renderCurrentView();
+      }).catch(error => {
+        if (viewerManual) renderSidebar();
         if (generation !== viewRenderGeneration || state.currentView !== view) return;
         content.innerHTML = '<div class="helper" role="alert">No se pudo cargar la información de esta página.</div>';
         if (error.message !== "auth") console.error(error);
@@ -843,7 +859,8 @@
       const hash = window.location.hash.replace(/^#\/?/, "") || "dashboard";
       if (hash.startsWith("manualbackups/")) {
         // Ruta de detalle acotada: #/manualbackups/:targetId pertenece al view
-        // de backups manuales, con el mismo pin de roles del menu.
+        // de backups manuales. La visibilidad del enlace no impide resolver
+        // una ruta directa contra el catálogo acotado por el servidor.
         const manualItem = NAV_ITEMS.find(item => item.id === "manualbackups");
         return manualItem && manualItem.roles.includes(state.currentRole) ? "manualbackups" : "dashboard";
       }
@@ -1976,6 +1993,32 @@ vaultline-worker service status`;
         </section>`;
     }
 
+    const MANUAL_GRANT_ROLES = [["operator", "Operador"], ["viewer", "Lector"]];
+
+    function manualRoleSelectionMarkup(prefix, roles = [], hidden = false) {
+      return `<fieldset id="${prefix}Roles" class="manual-role-grants" aria-describedby="${prefix}RolesHint"${hidden ? " hidden" : ""}>
+        <legend>Perfiles autorizados</legend>
+        <p class="helper" id="${prefix}RolesHint">Cada miembro actual o futuro de un perfil seleccionado podrá acceder al historial existente. Sin selección, solo los administradores tienen acceso.</p>
+        <div class="manual-role-options">${MANUAL_GRANT_ROLES.map(([role, label]) => `
+          <label class="switch-row" for="${prefix}Role_${role}">${label}
+            <input type="checkbox" id="${prefix}Role_${role}"${roles.includes(role) ? " checked" : ""} />
+          </label>`).join("")}</div>
+      </fieldset>`;
+    }
+
+    function selectedManualRoles(prefix) {
+      return MANUAL_GRANT_ROLES.filter(([role]) => document.getElementById(`${prefix}Role_${role}`)?.checked)
+        .map(([role]) => role);
+    }
+
+    function manualGrantSummary(target) {
+      if (Array.isArray(target.allowed_roles)) {
+        const labels = MANUAL_GRANT_ROLES.filter(([role]) => target.allowed_roles.includes(role)).map(([, label]) => label);
+        return ["Perfiles autorizados", labels.join(", ") || "Solo administradores"];
+      }
+      return ["Usuarios autorizados", (target.allowed_usernames || []).join(", ") || "—"];
+    }
+
     function manualEditFormMarkup(target) {
       const retentionOptions = ['<option value="">Sin politica</option>']
         .concat((state.retentionPolicies || []).map(policy => `<option value="${escapeHtml(policy.id)}"${String(policy.id) === String(target.retention_policy_id) ? " selected" : ""}>${escapeHtml(policy.name)}</option>`))
@@ -1987,9 +2030,18 @@ vaultline-worker service status`;
               <div class="field"><label for="manualEditName">Nombre</label><input id="manualEditName" value="${escapeHtml(target.name)}" required /></div>
               <div class="field"><label>Storage profile</label><input value="${escapeHtml(target.storage_profile_id)}" disabled /></div>
               <div class="field"><label for="manualEditRetention">Retencion</label><select id="manualEditRetention">${retentionOptions}</select></div>
-              <div class="field"><label for="manualEditUsers">Usuarios autorizados (separados por coma)</label><input id="manualEditUsers" value="${escapeHtml(users)}" /></div>
+              ${Array.isArray(target.allowed_roles) ? "" : `
+                <div class="field" id="manualEditLegacyUsers"><label for="manualEditUsers">Usuarios autorizados (separados por coma)</label><input id="manualEditUsers" value="${escapeHtml(users)}" /></div>`}
               <div class="field"><label for="manualEditEnabled">Habilitado</label><input id="manualEditEnabled" type="checkbox"${target.enabled ? " checked" : ""} /></div>
             </div>
+            ${Array.isArray(target.allowed_roles) ? manualRoleSelectionMarkup("manualEdit", target.allowed_roles) : `
+              <div class="manual-role-conversion">
+                <label class="switch-row" for="manualEditConvert">Autorizar por rol
+                  <input id="manualEditConvert" type="checkbox" role="switch" aria-describedby="manualEditConvertHint" aria-controls="manualEditRoles" />
+                </label>
+                <p class="helper" id="manualEditConvertHint">Al guardar con este interruptor activo, la selección de perfiles reemplaza los permisos por usuario; no se combinan.</p>
+                ${manualRoleSelectionMarkup("manualEdit", [], true)}
+              </div>`}
             <div class="helper">El perfil de almacenamiento no se puede cambiar después de crear el destino.</div>
             <div class="btn-row">
               <button type="submit" class="btn primary sm" id="manualEditSubmit">Guardar cambios</button>
@@ -2010,7 +2062,7 @@ vaultline-worker service status`;
         ["Ejecutor", nameOf(worker, target.worker_id || "—")],
         ["Almacenamiento", nameOf(profile, target.storage_profile_id || "—")],
         ["Retención", nameOf(policy, target.retention_policy_id || null)],
-        ["Usuarios autorizados", (target.allowed_usernames || []).join(", ") || "—"],
+        manualGrantSummary(target),
       ];
       return `<div class="manual-config-meta" aria-label="Configuración del destino manual">${rows.map(([label, value]) => `
         <div class="manual-config-meta-row"><span class="manual-config-label">${escapeHtml(label)}</span><span class="manual-config-value">${escapeHtml(value == null ? "—" : value)}</span></div>`).join("")}
@@ -2073,9 +2125,9 @@ vaultline-worker service status`;
               <div class="field"><label for="manualCreateName">Nombre</label><input id="manualCreateName" required /></div>
               <div class="field"><label for="manualCreateStorage">Storage profile</label><select id="manualCreateStorage" ${(state.storageProfiles || []).length ? "" : "disabled"}>${storageOptions}</select></div>
               <div class="field"><label for="manualCreateRetention">Retencion (opcional)</label><select id="manualCreateRetention">${retentionOptions}</select></div>
-              <div class="field"><label for="manualCreateUsers">Usuarios autorizados (separados por coma, opcional)</label><input id="manualCreateUsers" /></div>
               <div class="field"><label for="manualCreateEnabled">Habilitado</label><input id="manualCreateEnabled" type="checkbox" checked /></div>
             </div>
+            ${manualRoleSelectionMarkup("manualCreate")}
             <div class="helper">Usa cualquier perfil rclone de Storage. Vaultline reserva un repositorio exclusivo para este destino aunque el perfil lo compartan otros backups.</div>
             ${workerId ? "" : `<div class="helper" role="status">${MANUAL_BACKUP_EXECUTOR_UNAVAILABLE}</div>`}
             <div class="btn-row"><button type="submit" class="btn primary sm" id="manualCreateSubmit"${workerId ? "" : " disabled"}>Crear target</button></div>
@@ -2655,11 +2707,16 @@ vaultline-worker service status`;
 
     function manualTargetRowMarkup(target) {
       const isAdmin = state.currentRole === "admin";
+      let grantSummary;
+      if (isAdmin) {
+        const [label, value] = manualGrantSummary(target);
+        grantSummary = Array.isArray(target.allowed_roles) ? `${label}: ${value}` : value;
+      }
       return `
         <tr class="manual-target-row${target.enabled ? "" : " manual-target-disabled"}" data-manual-target-id="${escapeHtml(target.id)}">
           <td><a href="#/manualbackups/${encodeURIComponent(target.id)}">${escapeHtml(target.name)}</a></td>
           <td>${manualTargetStatusPill(target)}</td>
-          ${isAdmin ? `<td class="mono">${escapeHtml(target.worker_id)}</td><td class="mono">${escapeHtml(target.storage_profile_id)}</td><td class="mono">${escapeHtml(target.retention_policy_id || "—")}</td><td class="mono">${escapeHtml((target.allowed_usernames || []).join(", ") || "—")}</td>` : ""}
+          ${isAdmin ? `<td class="mono">${escapeHtml(target.worker_id)}</td><td class="mono">${escapeHtml(target.storage_profile_id)}</td><td class="mono">${escapeHtml(target.retention_policy_id || "—")}</td><td class="mono">${escapeHtml(grantSummary)}</td>` : ""}
           <td><button type="button" class="btn sm" data-manual-history="${escapeHtml(target.id)}">Historial</button></td>
         </tr>`;
     }
@@ -2671,13 +2728,17 @@ vaultline-worker service status`;
       if (content && state.currentView === "manualbackups") renderManualBackups(content);
     }
 
+    function manualTargetUnavailableMarkup(isAdmin) {
+      return `${manualDetailCrumbMarkup()}
+          <div class="helper" role="status">${isAdmin ? "Sin targets manuales" : "Sin targets manuales asignados"}</div>`;
+    }
+
     async function renderManualSnapshotDetail(content, targetId, versionId, isAdmin) {
       const target = (state.manualTargets || []).find(item => String(item.id) === String(targetId));
       if (!target) {
         // Miss uniforme (target ausente o fuera de alcance): el mismo estado
         // vacío acotado del detalle, sin volcar ningún dato del snapshot.
-        content.innerHTML = `${manualDetailCrumbMarkup()}
-          <div class="helper" role="status">${isAdmin ? "Sin targets manuales" : "Sin targets manuales asignados"}</div>`;
+        content.innerHTML = manualTargetUnavailableMarkup(isAdmin);
         return;
       }
       // Resolución acotada contra la lista confirmada existente (misma ruta
@@ -2719,11 +2780,12 @@ vaultline-worker service status`;
         // acotado con vuelta a la lista, nunca un volcado de error.
         abortManualPreview();
         stopManualSubmissionWatch();
-        content.innerHTML = `${manualDetailCrumbMarkup()}
-          <div class="helper" role="status">${isAdmin ? "Sin targets manuales" : "Sin targets manuales asignados"}</div>`;
+        content.innerHTML = manualTargetUnavailableMarkup(isAdmin);
         return;
       }
       abortManualPreview();
+      const isViewer = state.currentRole === "viewer";
+      const canUpload = !isViewer && target.enabled;
       // Pestaña admin de configuración (S1): solo con la ruta exacta y solo
       // para admin; un operador con el enlace profundo resuelve su historial
       // normal y un hash malformado cae conservador al historial.
@@ -2743,7 +2805,7 @@ vaultline-worker service status`;
             <div class="manual-detail-heading"><h2>${escapeHtml(target.name)}</h2>${manualTargetStatusPill(target)}</div>
             <p class="manual-detail-subtitle">Respaldos manuales de configuración</p>
           </div>
-          ${!settingsTab && target.enabled ? '<button type="button" class="btn primary" id="manualNewVersionButton" aria-expanded="false" aria-controls="manualUploadDetails">+ Nueva versión</button>' : ""}
+          ${!settingsTab && canUpload ? '<button type="button" class="btn primary" id="manualNewVersionButton" aria-expanded="false" aria-controls="manualUploadDetails">+ Nueva versión</button>' : ""}
         </div>`;
       if (settingsTab) {
         // Pestaña Configuración: solo el panel de gestión (etiquetas legibles,
@@ -2764,21 +2826,29 @@ vaultline-worker service status`;
       content.innerHTML = `${manualDetailCrumbMarkup()}
           ${headingMarkup(false)}
           ${isAdmin ? manualDetailTabsMarkup(target.id, false) : ""}
-        ${manualTargetSubmissionStatusMarkup()}
+        ${isViewer ? "" : manualTargetSubmissionStatusMarkup()}
         ${disabledNotice}
-        ${target.enabled ? manualUploadFormMarkup() : ""}
+        ${canUpload ? manualUploadFormMarkup() : ""}
         <section class="manual-history-zone">
           <div id="manualTargetDetailHistory" class="helper" role="status">Cargando historial...</div>
         </section>`;
       bindManualDetail(target);
       // Estado de la última subida al entrar/revisitar (veraz y sin ids de job).
-      void startManualSubmissionWatch(target.id, { delayMs: 0 });
+      if (!isViewer) void startManualSubmissionWatch(target.id, { delayMs: 0 });
+      const seq = ++manualDetailHistoryRequestSeq;
       try {
-        const seq = ++manualDetailHistoryRequestSeq;
         const response = await apiGet(`/api/v1/manual-backup-targets/${encodeURIComponent(target.id)}/versions`);
         writeManualDetailHistory(target.id, seq, response.items || []);
       } catch (error) {
         if (error.message === "auth") return;
+        if (isViewer) {
+          if (seq !== manualDetailHistoryRequestSeq || currentManualDetailTargetId() !== String(target.id)
+              || currentManualDetailVersionId()) return;
+          if (error.status === 404) {
+            content.innerHTML = manualTargetUnavailableMarkup(isAdmin);
+            return;
+          }
+        }
         const historyContainer = document.getElementById("manualTargetDetailHistory");
         if (historyContainer) historyContainer.innerHTML = `<div class="helper" role="alert">No se pudo cargar el historial: ${escapeHtml(error.message)}</div>`;
       }
@@ -2922,9 +2992,16 @@ vaultline-worker service status`;
         const payload = {
           name: document.getElementById("manualEditName").value.trim(),
           retention_policy_id: emptyToNull(document.getElementById("manualEditRetention").value),
-          allowed_usernames: document.getElementById("manualEditUsers").value.split(",").map(value => value.trim()).filter(Boolean),
           enabled: document.getElementById("manualEditEnabled").checked,
         };
+        if (Array.isArray(target.allowed_roles) || document.getElementById("manualEditConvert")?.checked) {
+          payload.allowed_roles = selectedManualRoles("manualEdit");
+        } else {
+          const users = document.getElementById("manualEditUsers");
+          if (users && users.value !== (target.allowed_usernames || []).join(", ")) {
+            payload.allowed_usernames = users.value.split(",").map(value => value.trim()).filter(Boolean);
+          }
+        }
         await withBtnLoading(submitBtn, async () => {
           await saveManualTarget(target.id, payload);
           // La recarga re-renderiza la vista de la ruta vigente: guardar
@@ -3159,6 +3236,16 @@ vaultline-worker service status`;
       }
       const editForm = document.getElementById("manualTargetEditForm");
       if (editForm) {
+        const convert = document.getElementById("manualEditConvert");
+        if (convert) {
+          const updateGrantMode = () => {
+            document.getElementById("manualEditRoles").hidden = !convert.checked;
+            const legacyUsers = document.getElementById("manualEditLegacyUsers");
+            if (legacyUsers) legacyUsers.hidden = convert.checked;
+          };
+          convert.addEventListener("change", updateGrantMode);
+          updateGrantMode();
+        }
         editForm.addEventListener("submit", event => {
           event.preventDefault();
           void handleManualEditSubmit(target);
@@ -3204,7 +3291,7 @@ vaultline-worker service status`;
         ${isAdmin ? manualCreateFormMarkup() : ""}
         <div class="page-header"><div><h2>Targets manuales</h2><div class="subtitle">Los targets deshabilitados conservan su historial en modo solo lectura; el detalle abre en su propia ruta</div></div></div>
         <div class="table-wrap"><div class="sheet"><table class="table manual-targets-table" aria-label="Targets manuales">
-          <thead><tr><th>Nombre</th><th>Estado</th>${isAdmin ? "<th>Worker</th><th>Storage</th><th>Retencion</th><th>Usuarios</th>" : ""}<th>Versiones</th></tr></thead>
+          <thead><tr><th>Nombre</th><th>Estado</th>${isAdmin ? "<th>Worker</th><th>Storage</th><th>Retencion</th><th>Acceso</th>" : ""}<th>Versiones</th></tr></thead>
           <tbody>${rows}</tbody>
         </table></div></div>`;
       const createForm = document.getElementById("manualTargetCreateForm");
@@ -3227,7 +3314,7 @@ vaultline-worker service status`;
               worker_id: workerId,
               storage_profile_id: document.getElementById("manualCreateStorage").value,
               retention_policy_id: emptyToNull(document.getElementById("manualCreateRetention").value),
-              allowed_usernames: document.getElementById("manualCreateUsers").value.split(",").map(value => value.trim()).filter(Boolean),
+              allowed_roles: selectedManualRoles("manualCreate"),
               enabled: document.getElementById("manualCreateEnabled").checked,
             };
             const created = await withBtnLoading(createSubmit, async () => {
@@ -11323,7 +11410,16 @@ docker compose up -d
         // se vuelve a aplicar el objeto consolidado si traía datos.
         const dashboardJobs = await dashboardJobsRequest.catch(() => null);
         if (dashboardJobs && (dashboardJobs.jobs || dashboardJobs.stats)) applyDashboardJobs(dashboardJobs);
-        const pageData = loadPageData(routeView, true);
+        if (state.currentRole === "viewer") {
+          // Una visita directa carga desde setView (estado de carga y error).
+          // En otras vistas la consulta solo habilita el enlace, sin bloquearlas.
+          if (routeView !== "manualbackups") {
+            const catalog = loadPageData("manualbackups", true);
+            if (catalog) void catalog.then(renderSidebar, renderSidebar);
+          }
+        }
+        const pageData = state.currentRole === "viewer" && routeView === "manualbackups"
+          ? null : loadPageData(routeView, true);
         if (pageData) await pageData;
         renderVersionBanner();
         route();

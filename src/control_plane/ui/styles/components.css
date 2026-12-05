@@ -115,6 +115,28 @@
 .table tbody tr.target-execution-blocked:hover > td { background: color-mix(in srgb, var(--accent) 18%, var(--card)); }
 .table td.mono, .table td .mono { font-family: var(--font-mono); font-size: 12px; }
 
+.manual-role-grants {
+  min-inline-size: 0;
+  margin: calc(var(--spacing) * 3) 0;
+  padding: 0 calc(var(--spacing) * 3) var(--spacing);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+.manual-role-grants legend { padding-inline: var(--spacing); font-weight: 600; }
+.manual-role-grants .helper, .manual-role-conversion .helper { max-inline-size: 60ch; }
+.manual-role-options { display: flex; flex-wrap: wrap; column-gap: calc(var(--spacing) * 5); }
+.manual-role-grants .switch-row, .manual-role-conversion .switch-row {
+  min-block-size: calc(var(--spacing) * 11);
+  inline-size: fit-content;
+  flex-direction: row-reverse;
+  justify-content: flex-end;
+}
+.manual-role-grants input:focus-visible, .manual-role-conversion input:focus-visible {
+  outline: 2px solid var(--foreground);
+  outline-offset: var(--spacing);
+}
+#manualEditLegacyUsers[hidden] { display: none; }
+
 /* Keep the audit report readable without changing shared table layouts. */
 .report-filter-card { padding: 18px 20px; gap: 16px; }
 .report-filter-card .form-grid { column-gap: 20px; row-gap: 16px; }

@@ -27,7 +27,10 @@ from typing import List, Optional
 from src.control_plane.application.ports.manual_backup_targets import (
     ManualBackupTargetRepository,
 )
-from src.control_plane.domain.manual_backup_targets import ManualBackupTargetRecord
+from src.control_plane.domain.manual_backup_targets import (
+    MANUAL_BACKUP_GRANTABLE_ROLES,
+    ManualBackupTargetRecord,
+)
 from src.control_plane.infrastructure.sqlite_runtime import SQLiteConnection
 
 _MANUAL_TARGETS_DDL = """
@@ -38,7 +41,8 @@ CREATE TABLE IF NOT EXISTS manual_backup_targets (
     storage_profile_id TEXT NOT NULL,
     retention_policy_id TEXT,
     allowed_usernames_json TEXT NOT NULL DEFAULT '[]',
-    enabled INTEGER NOT NULL DEFAULT 1
+    enabled INTEGER NOT NULL DEFAULT 1,
+    allowed_roles_json TEXT
 )
 """
 
@@ -92,9 +96,19 @@ class SQLiteManualBackupTargetRepository(ManualBackupTargetRepository):
         return SQLiteConnection(self.database_path)
 
     def _initialize(self):
-        """Create the dedicated table if it does not exist yet (idempotent)."""
+        """Create or additively upgrade the dedicated table without rewriting rows."""
         with self._connect() as connection:
+            # Serialize the schema check and ALTER even across processes.
+            connection.execute("BEGIN IMMEDIATE")
             connection.execute(_MANUAL_TARGETS_DDL)
+            columns = {
+                row["name"]
+                for row in connection.execute("PRAGMA table_info(manual_backup_targets)")
+            }
+            if "allowed_roles_json" not in columns:
+                connection.execute(
+                    "ALTER TABLE manual_backup_targets ADD COLUMN allowed_roles_json TEXT"
+                )
 
     def save(self, target: ManualBackupTargetRecord) -> ManualBackupTargetRecord:
         # The upsert updates the existing row in place on identifier
@@ -105,15 +119,16 @@ class SQLiteManualBackupTargetRepository(ManualBackupTargetRepository):
                 """
                 INSERT INTO manual_backup_targets (
                     id, name, worker_id, storage_profile_id,
-                    retention_policy_id, allowed_usernames_json, enabled
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    retention_policy_id, allowed_usernames_json, enabled, allowed_roles_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (id) DO UPDATE SET
                     name = excluded.name,
                     worker_id = excluded.worker_id,
                     storage_profile_id = excluded.storage_profile_id,
                     retention_policy_id = excluded.retention_policy_id,
                     allowed_usernames_json = excluded.allowed_usernames_json,
-                    enabled = excluded.enabled
+                    enabled = excluded.enabled,
+                    allowed_roles_json = excluded.allowed_roles_json
                 """,
                 (
                     target.id,
@@ -123,6 +138,7 @@ class SQLiteManualBackupTargetRepository(ManualBackupTargetRepository):
                     target.retention_policy_id,
                     json.dumps(list(target.allowed_usernames)),
                     1 if target.enabled else 0,
+                    None if target.allowed_roles is None else json.dumps(target.allowed_roles),
                 ),
             )
         return target
@@ -150,6 +166,20 @@ class SQLiteManualBackupTargetRepository(ManualBackupTargetRepository):
         return cursor.rowcount == 1
 
     @staticmethod
+    def _decode_allowed_roles(raw: Optional[str]) -> Optional[tuple[str, ...]]:
+        if raw is None:
+            return None
+        # Only SQL NULL means legacy mode. Invalid stored roles must not
+        # re-enable username grants or turn object keys into role grants.
+        try:
+            roles = json.loads(raw)
+        except (TypeError, ValueError):
+            return ()
+        if not isinstance(roles, list) or any(role not in MANUAL_BACKUP_GRANTABLE_ROLES for role in roles):
+            return ()
+        return tuple(roles)
+
+    @staticmethod
     def _row_to_record(row: sqlite3.Row) -> ManualBackupTargetRecord:
         return ManualBackupTargetRecord(
             id=row["id"],
@@ -159,4 +189,5 @@ class SQLiteManualBackupTargetRepository(ManualBackupTargetRepository):
             retention_policy_id=row["retention_policy_id"],
             allowed_usernames=tuple(json.loads(row["allowed_usernames_json"])),
             enabled=bool(row["enabled"]),
+            allowed_roles=SQLiteManualBackupTargetRepository._decode_allowed_roles(row["allowed_roles_json"]),
         )

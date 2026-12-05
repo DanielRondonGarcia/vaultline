@@ -11,8 +11,10 @@ explicit ``dataclasses.replace`` saved by identifier.
 
 import dataclasses
 import shutil
+import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from datetime import datetime, timezone
 
 from src.control_plane.application.ports.manual_backup_targets import (
@@ -47,6 +49,7 @@ MODEL_FIELD_NAMES = {
     "storage_profile_id",
     "retention_policy_id",
     "allowed_usernames",
+    "allowed_roles",
     "enabled",
 }
 
@@ -73,6 +76,7 @@ class ManualBackupTargetRepositoryContract:
         for field in ("id", "name", "worker_id", "storage_profile_id"):
             self.assertTrue(getattr(saved, field), field)
         self.assertEqual(saved.allowed_usernames, ())
+        self.assertIsNone(saved.allowed_roles)
         self.assertTrue(saved.enabled)
 
     def test_model_carries_identifiers_and_metadata_only(self):
@@ -202,6 +206,17 @@ class ManualBackupTargetRepositoryContract:
             repository.get(saved.id).allowed_usernames, ("carol",)
         )
 
+    def test_role_modes_round_trip_on_replacement_without_changing_usernames(self):
+        repository = self.make_repository()
+        legacy = repository.save(make_manual_target(allowed_usernames=["legacy-user"]))
+        for roles, expected in ((["viewer", "operator"], ("viewer", "operator")), ([], ()), (None, None)):
+            with self.subTest(roles=roles):
+                saved = repository.save(dataclasses.replace(legacy, allowed_roles=roles))
+                self.assertEqual(saved.allowed_roles, expected)
+                self.assertEqual(saved.allowed_usernames, ("legacy-user",))
+                self.assertEqual(repository.get(legacy.id), saved)
+                self.assertEqual(repository.list(), [saved])
+
     def test_legacy_records_stay_visible_to_legacy_repository_only(self):
         manual_repository = self.make_repository()
         legacy_repository = self.make_legacy_repository()
@@ -266,6 +281,61 @@ class SQLiteManualBackupTargetRepositoryTests(
         )
         self.assertEqual(reopened.save(target).id, target.id)
         self.assertEqual(reopened.get(target.id), expected)
+
+    def test_open_upgrades_old_schema_without_rewriting_the_legacy_grant(self):
+        with closing(sqlite3.connect(self.database_path)) as connection, connection:
+            # Deliberately independent of the current repository DDL.
+            connection.executescript("""
+                CREATE TABLE manual_backup_targets (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    worker_id TEXT NOT NULL,
+                    storage_profile_id TEXT NOT NULL,
+                    retention_policy_id TEXT,
+                    allowed_usernames_json TEXT NOT NULL DEFAULT '[]',
+                    enabled INTEGER NOT NULL DEFAULT 1
+                );
+                INSERT INTO manual_backup_targets VALUES (
+                    'old-id', 'legacy-target', 'old-worker', 'old-profile',
+                    'old-retention', '["legacy-user"]', 0
+                );
+                CREATE TRIGGER no_legacy_update BEFORE UPDATE ON manual_backup_targets
+                WHEN OLD.id = 'old-id' BEGIN
+                    SELECT RAISE(ABORT, 'legacy row must not be rewritten');
+                END;
+            """)
+
+        expected = ManualBackupTargetRecord(
+            "legacy-target", "old-worker", "old-profile", "old-retention",
+            ("legacy-user",), False, "old-id",
+        )
+        for repository in (self.make_repository(), self.make_repository()):
+            self.assertEqual(repository.get("old-id"), expected)
+            self.assertIsNone(repository.get("old-id").allowed_roles)
+            self.assertEqual(repository.list(), [expected])
+
+        # The upgraded table must also accept both role-managed modes.
+        repository = self.make_repository()
+        managed = [
+            repository.save(make_manual_target(id="role-id", allowed_roles=("operator", "viewer"))),
+            repository.save(make_manual_target(id="empty-id", allowed_roles=())),
+        ]
+        reopened = self.make_repository()
+        self.assertEqual([reopened.get(record.id) for record in managed], managed)
+        self.assertEqual(reopened.list(), [managed[1], managed[0], expected])
+
+    def test_invalid_stored_role_values_cannot_enable_legacy_or_role_grants(self):
+        repository = self.make_repository()
+        target = repository.save(make_manual_target(allowed_usernames=("legacy-user",), allowed_roles=()))
+        for invalid in ('{"operator":false}', '"viewer"', 'null', '["viewer", "unknown"]', '["operator", 1]', '{'):
+            with self.subTest(invalid=invalid):
+                with closing(sqlite3.connect(self.database_path)) as connection, connection:
+                    connection.execute(
+                        "UPDATE manual_backup_targets SET allowed_roles_json = ? WHERE id = ?",
+                        (invalid, target.id),
+                    )
+                self.assertEqual(repository.get(target.id), target)
+                self.assertEqual(repository.list(), [target])
 
     def test_deleted_targets_stay_deleted_after_reopening_the_database(self):
         first = self.make_repository()

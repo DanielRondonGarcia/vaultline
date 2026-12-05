@@ -225,8 +225,8 @@ class ManualBackupTargetsRouteTestCase(unittest.TestCase):
             for target in self.application.manual_backup_target_service.manual_targets.list()
         ]
 
-    def request(self, method, path, body="unset", actor="admin1", content_type=None):
-        headers = {}
+    def request(self, method, path, body="unset", actor="admin1", content_type=None, headers=None):
+        headers = dict(headers or {})
         if actor:
             headers["Cookie"] = self.cookies[actor]
         data = None
@@ -695,6 +695,215 @@ class ManualBackupTargetsRouteTestCase(unittest.TestCase):
         self.assertEqual(self.service.manual_targets.get(target.id), before)
 
     # --- closed routes, scoped version routes and isolation ------------------
+
+    # --- role-scoped manual destinations (S2) ---------------------------------
+
+    def assert_role_response(self, method, path, status, payload, **kwargs):
+        result = self.request(method, path, **kwargs)
+        self.assertEqual(result[:2], (status, payload), (method, path, kwargs.get("actor")))
+        # Shared authentication denials retain their existing headers.
+        self.assertEqual(result[2].get("Cache-Control"), None if status == 403 else "no-store")
+
+    def create_role_target(self, roles):
+        collection = "/api/v1/manual-backup-targets"
+        body = self.create_body(allowed_roles=roles)
+        del body["allowed_usernames"]
+        status, payload, headers = self.request("POST", collection, body)
+        self.assertEqual(status, 201, payload)
+        self.assertEqual(headers.get("Cache-Control"), "no-store")
+        self.assertEqual(
+            payload, {"id": payload["id"], **body, "allowed_usernames": []}
+        )
+        return collection, f'{collection}/{payload["id"]}', payload
+
+    def test_roles_create_select_exact_members_and_empty_roles_grant_nothing(self):
+        collection, path, admin_view = self.create_role_target(["viewer"])
+        member = {key: admin_view[key] for key in ("id", "name", "enabled")}
+        miss = {"error": "manual backup target not found"}
+        for actor, visible in (
+            ("viewer1", member), ("operator1", None), ("admin2", admin_view)
+        ):
+            self.assert_role_response(
+                "GET", collection, 200, {"items": [visible] if visible else []}, actor=actor
+            )
+            self.assert_role_response(
+                "GET", path, 200 if visible else 404, visible or miss, actor=actor
+            )
+        revoked = {**admin_view, "allowed_roles": []}
+        self.assert_role_response("PATCH", path, 200, revoked, body={"allowed_roles": []})
+        for actor in ("viewer1", "operator1"):
+            self.assert_role_response("GET", collection, 200, {"items": []}, actor=actor)
+            self.assert_role_response("GET", path, 404, miss, actor=actor)
+        self.assert_role_response("GET", path, 200, revoked, actor="admin2")
+
+    def test_roles_create_empty_does_not_infer_any_grants(self):
+        collection, path, admin_view = self.create_role_target([])
+        for actor in ("viewer1", "operator1"):
+            self.assert_role_response("GET", collection, 200, {"items": []}, actor=actor)
+            self.assert_role_response(
+                "GET", path, 404, {"error": "manual backup target not found"}, actor=actor
+            )
+        self.assert_role_response("GET", collection, 200, {"items": [admin_view]}, actor="admin2")
+
+    def test_roles_patch_only_converts_explicitly_and_replaces_membership(self):
+        target = self.seed_manual_target()
+        collection = "/api/v1/manual-backup-targets"
+        path = f"{collection}/{target.id}"
+        legacy = self.admin_payload(target)
+        member = {key: legacy[key] for key in ("id", "name", "enabled")}
+        miss = {"error": "manual backup target not found"}
+        renamed = {**legacy, "name": "renamed"}
+        member["name"] = "renamed"
+        self.assert_role_response("PATCH", path, 200, renamed, body={"name": "renamed"})
+        self.assert_role_response("GET", path, 200, member, actor="operator1")
+        self.assert_role_response("GET", path, 404, miss, actor="viewer1")
+        legacy_reassigned = {**renamed, "allowed_usernames": ["viewer1"]}
+        self.assert_role_response(
+            "PATCH", path, 200, legacy_reassigned, body={"allowed_usernames": ["viewer1"]}
+        )
+        self.assert_role_response("GET", path, 404, miss, actor="operator1")
+        self.assert_role_response("GET", path, 200, member, actor="viewer1")
+        converted = {**renamed, "allowed_usernames": [], "allowed_roles": ["operator"]}
+        self.assert_role_response(
+            "PATCH", path, 200, converted, body={"allowed_roles": ["operator"]}
+        )
+        self.assert_role_response("GET", path, 404, miss, actor="viewer1")
+        self.assert_role_response("GET", path, 200, member, actor="operator1")
+        self.assert_role_response(
+            "PATCH", path, 400,
+            {"error": "allowed_usernames cannot update a role-managed target"},
+            body={"allowed_usernames": None, "name": "must not change"},
+        )
+        self.assert_role_response("GET", collection, 200, {"items": [converted]})
+        self.assert_role_response("GET", path, 200, member, actor="operator1")
+        both = {**converted, "allowed_roles": ["viewer", "operator"]}
+        self.assert_role_response("PATCH", path, 200, both, body={"allowed_roles": both["allowed_roles"]})
+        for actor in ("operator1", "viewer1"):
+            self.assert_role_response("GET", path, 200, member, actor=actor)
+        self.assert_role_response("PATCH", path, 200, {**both, "enabled": False}, body={"enabled": False})
+        for actor in ("operator1", "viewer1"):
+            self.assert_role_response("GET", path, 200, {**member, "enabled": False}, actor=actor)
+
+    def test_roles_invalid_create_and_patch_are_bounded_and_do_not_mutate(self):
+        collection = "/api/v1/manual-backup-targets"
+        target = self.seed_manual_target()
+        path = f"{collection}/{target.id}"
+        legacy = self.admin_payload(target)
+        valid_create = self.create_body(storage_profile_id=self.seed_second_profile())
+        del valid_create["allowed_usernames"]
+        list_error = "allowed_roles must be a list of roles"
+        role_error = "allowed_roles must contain only operator or viewer"
+        cases = [
+            ({"allowed_roles": invalid}, list_error)
+            for invalid in (None, "viewer", {"viewer": True}, False, 0)
+        ] + [
+            ({"allowed_roles": invalid}, role_error)
+            for invalid in (["admin"], ["Operator"], ["viewer "], [False], [{}], ["x" * 4096])
+        ] + [
+            ({"allowed_roles": [], "allowed_usernames": None},
+             "allowed_usernames and allowed_roles cannot be combined")
+        ]
+        for grants, error in cases:
+            with self.subTest(error=error, value=str(grants)[:80]):
+                self.assert_role_response(
+                    "POST", collection, 400, {"error": error}, body={**valid_create, **grants}
+                )
+                self.assert_role_response("GET", collection, 200, {"items": [legacy]})
+                self.assert_role_response(
+                    "PATCH", path, 400, {"error": error}, body={"name": "must not change", **grants}
+                )
+                self.assert_role_response("GET", path, 200, legacy)
+        self.assert_role_response(
+            "PATCH", path, 400, {"error": "unsupported field: storage_profile_id"},
+            body={"storage_profile_id": valid_create["storage_profile_id"], "allowed_roles": []},
+        )
+        self.assert_role_response("GET", path, 200, legacy)
+
+    def test_roles_scope_manual_operations_without_expanding_actions_or_attempt_visibility(self):
+        # Use the same memory-mode target registry as the transfer/history services.
+        self.application.manual_backup_target_service = self.built_target_service
+        collection, path, admin_view = self.create_role_target(["viewer"])
+        submit_path = f"{path}/submissions"
+        status_path = f"{path}/submission-status"
+        history_path = f"{path}/versions"
+        download_path = f"{history_path}/confirmed-version/download"
+        version_miss = {"error": "manual backup version not found"}
+        upload = {
+            "body": b"synthetic device settings",
+            "content_type": "application/octet-stream",
+            "headers": {"X-Manual-Backup-Metadata": base64.urlsafe_b64encode(
+                json.dumps({"filename": "fixture.cfg", "note": "Test fixture"}).encode()
+            ).rstrip(b"=").decode()},
+        }
+        jobs_before = self.request("GET", "/api/v1/jobs")[:2]
+        self.assertEqual(jobs_before[0], 200)
+        for method, route, fields in (
+            ("POST", submit_path, upload),
+            ("POST", collection, {"body": self.create_body()}),
+            ("PATCH", path, {"body": {"allowed_roles": []}}),
+            ("POST", f"{path}/retention-run", {}),
+            ("DELETE", path, {}),
+        ):
+            self.assert_role_response(method, route, 403, {"error": "forbidden"}, actor="viewer1", **fields)
+        self.assert_role_response(
+            "POST", submit_path, 404, {"error": "manual backup target not found"}, actor="operator1", **upload
+        )
+        self.assert_role_response("GET", path, 200, admin_view)
+        self.assertEqual(self.request("GET", "/api/v1/jobs")[:2], jobs_before)
+        self.assert_role_response("GET", status_path, 200, {"status": None})
+        self.assert_role_response("GET", status_path, 200, {"status": None}, actor="viewer1")
+        self.assert_role_response("GET", history_path, 200, {"items": []}, actor="viewer1")
+
+        target = SimpleNamespace(id=admin_view["id"])
+        self.seed_confirmed_version(target, self.built_target_service.manual_versions, job_id="confirmed-version")
+        self.assert_role_response("GET", status_path, 200, {"status": "confirmed"}, actor="admin2")
+        self.assert_role_response("GET", status_path, 200, {"status": None}, actor="viewer1")
+        item = {
+            "job_id": "confirmed-version", "filename": "edge-router.cfg", "uploader": "operator1",
+            "submitted_at": f"{FIXED_NOW.isoformat()}Z", "confirmed_at": f"{FIXED_NOW.isoformat()}Z",
+            "change_ticket": None, "note": None,
+        }
+        for route, output in (
+            (history_path, (200, {"items": [item]})),
+            (download_path, (409, {"error": "manual backup repository configuration changed"})),
+        ):
+            # The synthetic version deliberately cannot pass the storage fingerprint check.
+            self.assert_role_response("GET", route, *output, actor="viewer1")
+            self.assert_role_response("GET", route, 404, version_miss, actor="operator1")
+
+        both = {**admin_view, "allowed_roles": ["operator", "viewer"]}
+        self.assert_role_response("PATCH", path, 200, both, body={"allowed_roles": both["allowed_roles"]})
+        self.assert_role_response("GET", status_path, 200, {"status": "confirmed"}, actor="operator1")
+        self.assert_role_response(
+            "POST", submit_path, 503, {"error": "manual backup submissions require an eligible worker"},
+            actor="operator1", **upload,
+        )
+        self.assertEqual(self.request("GET", "/api/v1/jobs")[:2], jobs_before)
+        self.assert_role_response("GET", status_path, 200, {"status": "confirmed"}, actor="operator1")
+        self.application.control_plane_service.heartbeat("worker-a")
+        status, body, headers = self.request("POST", submit_path, actor="operator1", **upload)
+        self.assertEqual(status, 202, body)
+        self.assertEqual(set(body), {"job_id"})
+        self.assertTrue(body["job_id"])
+        self.assertEqual(headers.get("Cache-Control"), "no-store")
+        self.assert_role_response("GET", status_path, 200, {"status": "pending"}, actor="operator1")
+        self.assert_role_response("GET", status_path, 200, {"status": None}, actor="viewer1")
+
+        jobs_after = self.request("GET", "/api/v1/jobs")[:2]
+        disabled = {**both, "enabled": False}
+        self.assert_role_response("PATCH", path, 200, disabled, body={"enabled": False})
+        for actor in ("operator1", "admin2"):
+            self.assert_role_response(
+                "POST", submit_path, 400, {"error": "manual backup submissions are disabled for this target"},
+                actor=actor, **upload,
+            )
+        self.assertEqual(self.request("GET", "/api/v1/jobs")[:2], jobs_after)
+        self.assert_role_response("GET", status_path, 200, {"status": "pending"}, actor="operator1")
+        self.assert_role_response(
+            "PATCH", path, 200, {**disabled, "allowed_roles": ["viewer"]}, body={"allowed_roles": ["viewer"]}
+        )
+        self.assert_role_response("GET", status_path, 404, version_miss, actor="operator1")
+        self.assert_role_response("GET", history_path, 200, {"items": [item]}, actor="viewer1")
 
     # --- guarded admin DELETE (T1, S1/S2) ------------------------------------
 

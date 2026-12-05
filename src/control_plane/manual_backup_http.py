@@ -7,8 +7,9 @@ Semantics of the routes this boundary serves:
   roles only the targets they are an explicit member of. Member items carry
   only ``id``, ``name`` and ``enabled``; administrator items additionally
   carry ``worker_id``, ``storage_profile_id``, ``retention_policy_id`` and
-  ``allowed_usernames``. No response ever contains a repository value,
-  secret reference or credential material.
+  ``allowed_usernames``, plus ``allowed_roles`` only for role-managed targets.
+  No response ever contains a repository value, secret reference or
+  credential material.
 - ``GET|HEAD /api/v1/manual-backup-targets/{id}`` — same serialization; a
   nonmember and an absent target are the same miss.
 - ``POST /api/v1/manual-backup-targets`` — administrators only. Reads and
@@ -66,12 +67,12 @@ MANUAL_TARGET_ADMIN_FIELDS = (
 #: Accepted request fields; anything else is rejected, including actor
 #: identity fields (username/role always come from the authenticated session).
 MANUAL_TARGET_CREATE_FIELDS = frozenset(
-    {"name", "worker_id", "storage_profile_id", "retention_policy_id", "enabled", "allowed_usernames"}
+    {"name", "worker_id", "storage_profile_id", "retention_policy_id", "enabled", "allowed_usernames", "allowed_roles"}
 )
 #: ``storage_profile_id`` is immutable after creation; a PATCH carrying it is
 #: rejected at the boundary instead of forwarding an unusable edit.
 MANUAL_TARGET_PATCH_FIELDS = frozenset(
-    {"name", "worker_id", "retention_policy_id", "enabled", "allowed_usernames"}
+    {"name", "worker_id", "retention_policy_id", "enabled", "allowed_usernames", "allowed_roles"}
 )
 
 #: Metadata write bound: the same 2 MiB the shared JSON body reader enforces.
@@ -96,6 +97,8 @@ class ManualBackupTargetsHTTPMixin:
         for field in MANUAL_TARGET_ADMIN_FIELDS if admin_view else MANUAL_TARGET_MEMBER_FIELDS:
             value = getattr(target, field, None)
             payload[field] = list(value) if field == "allowed_usernames" else value
+        if admin_view and target.allowed_roles is not None:
+            payload["allowed_roles"] = list(target.allowed_roles)
         return payload
 
     # --- reads ---------------------------------------------------------------
@@ -215,10 +218,9 @@ class ManualBackupTargetsHTTPMixin:
                 worker_id=payload["worker_id"],
                 storage_profile_id=payload["storage_profile_id"],
                 retention_policy_id=payload.get("retention_policy_id"),
-                # Typed falsy values must reach the service validation,
-                # which alone may decide what "absent" (None) means.
-                allowed_usernames=payload.get("allowed_usernames"),
                 enabled=payload.get("enabled", True),
+                # The service distinguishes an omitted grant field from null.
+                **{field: payload[field] for field in ("allowed_usernames", "allowed_roles") if field in payload},
             )
         except (ManualBackupTargetConflict, ManualBackupTargetUnavailable) as error:
             return self._write_json(400, {"error": str(error)}, extra_headers=_NO_STORE)

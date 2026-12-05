@@ -101,7 +101,10 @@ from src.control_plane.application.ports.ports import (
     WorkerRepository,
 )
 from src.control_plane.auth import ROLE_ADMIN, ROLE_OPERATOR, ROLE_ORDER, ROLE_VIEWER
-from src.control_plane.domain.manual_backup_targets import ManualBackupTargetRecord
+from src.control_plane.domain.manual_backup_targets import (
+    MANUAL_BACKUP_GRANTABLE_ROLES,
+    ManualBackupTargetRecord,
+)
 from src.control_plane.domain.models import JobStatus
 from src.manual_backup_limits import (
     MANUAL_BACKUP_DERIVED_NAMESPACE,
@@ -283,7 +286,8 @@ class ManualBackupTargetService:
         worker_id: str,
         storage_profile_id: str,
         retention_policy_id: Optional[str] = None,
-        allowed_usernames: Union[tuple, list] = (),
+        allowed_usernames=UNSPECIFIED,
+        allowed_roles=UNSPECIFIED,
         enabled: bool = True,
     ) -> ManualBackupTargetRecord:
         """Create one manual target; admin-only, no deletion counterpart."""
@@ -294,7 +298,7 @@ class ManualBackupTargetService:
         # guarded delete's check-and-remove.
         with MANUAL_TARGET_LIFECYCLE_LOCK, self._write_lock:
             normalized_name = self._normalise_name(name)
-            usernames = self._normalise_usernames(allowed_usernames)
+            usernames, roles = self._resolve_grants(allowed_usernames, allowed_roles)
             if not isinstance(enabled, bool):
                 raise ManualBackupTargetConflict("enabled must be a boolean")
             worker_id = self._normalise_identifier(worker_id, "worker_id")
@@ -315,6 +319,7 @@ class ManualBackupTargetService:
                 storage_profile_id=storage_profile_id,
                 retention_policy_id=retention_policy_id,
                 allowed_usernames=usernames,
+                allowed_roles=roles,
                 enabled=enabled,
             )
             identity = self._validated_profile(storage_profile_id, target_id=record.id)
@@ -332,6 +337,7 @@ class ManualBackupTargetService:
         storage_profile_id=UNSPECIFIED,
         retention_policy_id=UNSPECIFIED,
         allowed_usernames=UNSPECIFIED,
+        allowed_roles=UNSPECIFIED,
         enabled=UNSPECIFIED,
     ) -> ManualBackupTargetRecord:
         """Replace only the explicitly passed metadata fields; admin-only."""
@@ -363,11 +369,11 @@ class ManualBackupTargetService:
                 )
                 if retention_policy_id is not UNSPECIFIED
                 else existing.retention_policy_id,
-                "allowed_usernames": self._normalise_usernames(allowed_usernames)
-                if allowed_usernames is not UNSPECIFIED
-                else existing.allowed_usernames,
                 "enabled": enabled if enabled is not UNSPECIFIED else existing.enabled,
             }
+            changes["allowed_usernames"], changes["allowed_roles"] = self._resolve_grants(
+                allowed_usernames, allowed_roles, existing
+            )
             if not isinstance(changes["enabled"], bool):
                 raise ManualBackupTargetConflict("enabled must be a boolean")
             self._require_worker(changes["worker_id"])
@@ -393,8 +399,11 @@ class ManualBackupTargetService:
         username, role = self._identity(username, role)
         if role == ROLE_ADMIN:
             return list(self.manual_targets.list())
-        scope = [target for target in self.manual_targets.list() if username in target.allowed_usernames]
-        return [self._member_view(target) for target in scope]
+        return [
+            self._member_view(target)
+            for target in self.manual_targets.list()
+            if self._is_member(target, username, role)
+        ]
 
     def view_target(
         self, username: str, role: str, target_id: str
@@ -410,9 +419,16 @@ class ManualBackupTargetService:
             return None
         if role == ROLE_ADMIN:
             return target
-        if username in target.allowed_usernames:
+        if self._is_member(target, username, role):
             return self._member_view(target)
         return None
+
+    @staticmethod
+    def _is_member(target: ManualBackupTargetRecord, username: str, role: str) -> bool:
+        # An empty role list still selects role mode; never fall back to usernames.
+        if target.allowed_roles is not None:
+            return role in target.allowed_roles
+        return username in target.allowed_usernames
 
     # ---- submissions -----------------------------------------------------------
 
@@ -431,11 +447,9 @@ class ManualBackupTargetService:
         target = self.manual_targets.get(self._normalise_identifier(target_id, "target_id"))
         if target is None:
             return None
-        if role == ROLE_ADMIN:
-            pass
-        elif role == ROLE_OPERATOR and username in target.allowed_usernames:
-            pass
-        else:
+        if role != ROLE_ADMIN and not (
+            role == ROLE_OPERATOR and self._is_member(target, username, role)
+        ):
             return None
         if not target.enabled:
             raise ManualBackupTargetUnavailable(
@@ -635,6 +649,27 @@ class ManualBackupTargetService:
         if value is None:
             return None
         return cls._normalise_identifier(value, field)
+
+    @classmethod
+    def _resolve_grants(
+        cls, allowed_usernames, allowed_roles, existing: Optional[ManualBackupTargetRecord] = None
+    ) -> Tuple[Tuple[str, ...], Optional[Tuple[str, ...]]]:
+        """Validate explicit grant fields and preserve the current mode when omitted."""
+        usernames = existing.allowed_usernames if existing is not None else ()
+        roles = existing.allowed_roles if existing is not None else None
+        if allowed_roles is not UNSPECIFIED:
+            if allowed_usernames is not UNSPECIFIED:
+                raise ManualBackupTargetConflict("allowed_usernames and allowed_roles cannot be combined")
+            if not isinstance(allowed_roles, (list, tuple)):
+                raise ManualBackupTargetConflict("allowed_roles must be a list of roles")
+            if any(role not in MANUAL_BACKUP_GRANTABLE_ROLES for role in allowed_roles):
+                raise ManualBackupTargetConflict("allowed_roles must contain only operator or viewer")
+            return (() if roles is None else usernames), tuple(dict.fromkeys(allowed_roles))
+        if allowed_usernames is not UNSPECIFIED:
+            if roles is not None:
+                raise ManualBackupTargetConflict("allowed_usernames cannot update a role-managed target")
+            usernames = cls._normalise_usernames(allowed_usernames)
+        return usernames, roles
 
     @staticmethod
     def _normalise_usernames(raw) -> Tuple[str, ...]:

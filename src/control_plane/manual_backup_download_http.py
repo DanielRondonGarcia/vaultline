@@ -162,6 +162,22 @@ class ManualBackupDownloadHTTPMixin:
             return self._write_json(404, _VERSION_MISS, head_only=head_only, extra_headers=_NO_STORE)
         return self._write_json(200, {"items": history}, head_only=head_only, extra_headers=_NO_STORE)
 
+    def _handle_manual_backup_version_detail(self, target_id: str, job_id: str, head_only: bool):
+        session = self._require_auth(ROLE_VIEWER, head_only=head_only, api_mode=True)
+        if session is None:
+            return
+        service = self._manual_backup_download_service()
+        if service is None:
+            return self._write_json(404, _NOT_FOUND, head_only=head_only, extra_headers=_NO_STORE)
+        try:
+            version = service.get_version(session["username"], session["role"], target_id, job_id)
+        except Exception:
+            logger.error("manual backup version detail request failed")
+            return self._write_json(500, _MANUAL_UNAVAILABLE, head_only=head_only, extra_headers=_NO_STORE)
+        if version is None:
+            return self._write_json(404, _VERSION_MISS, head_only=head_only, extra_headers=_NO_STORE)
+        return self._write_json(200, version, head_only=head_only, extra_headers=_NO_STORE)
+
     # ---- session: submission status (T4, S3) -------------------------------------
 
     def _handle_manual_backup_submission_status(self, target_id: str, head_only: bool):

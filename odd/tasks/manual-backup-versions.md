@@ -34,6 +34,7 @@ S7. Bulk import of historical exports, visual diffs, and restoring configuration
 
 ## Delivery
 Forecast was recorded before T1, then updated at each slice; total from work-unit commits `372a6ce`..`a08bd57`: 14,142 authored changed lines across 12 functional commits plus one tracker commit, several intentionally far past the ~400-line advisory because behavior and its behavior-level tests were kept together. Publishing (push/PR/chain shape) remains a user decision; no publishing was requested.
+- L21: user feedback (local Docker stack): with a single registered worker the create form must not expose the worker selector. `4b93405` hides the field when exactly one worker exists and auto-assigns its id; the selector returns with two or more; the server-side mandatory binding never changed. Pinned suite: 2103 tests, 33 skipped; 40 focused UI tests green on both platforms. Local stack was rebuilt for the user to verify.
 
 ## Log
 

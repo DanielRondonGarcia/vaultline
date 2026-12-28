@@ -430,6 +430,14 @@ class ManualBackupUIFixture(unittest.TestCase):
         self.assertEqual(headers.get("Cache-Control"), "no-store")
         return history
 
+    def snapshot_metadata_routes(self, target_id, history, job_id, *, actor):
+        history_path = f"/api/v1/manual-backup-targets/{target_id}/versions"
+        detail_path = f"{history_path}/{job_id}"
+        status, detail, headers = self.request("GET", detail_path, actor=actor)
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("Cache-Control"), "no-store")
+        return "apiRouter = path => (" + json.dumps({history_path: history, detail_path: detail}) + ")[path];"
+
     # --- served-UI (Node) helpers ----------------------------------------------
 
     def require_node(self):
@@ -788,8 +796,7 @@ console.log(JSON.stringify(result));
             "const key = " + json.dumps(target_id) + ";\n"
             "const foreign = " + json.dumps(self.target.id) + ";\n"
             "state.manualTargets = " + json.dumps(scoped["items"]) + ";\n"
-            + 'const historyPath = "/api/v1/manual-backup-targets/" + key + "/versions";\n'
-            + "apiRouter = path => path === historyPath ? " + json.dumps(history) + " : undefined;\n"
+            + self.snapshot_metadata_routes(target_id, history, "ui-disabled-job-1", actor="viewer1")
             + r'''
 state.currentRole = "viewer";
 const touches = [];
@@ -813,21 +820,19 @@ return {catalog, historyView, enabledHistory, historyMarkup, snapshot, foreignTa
 '''
         ))
         for markup in (result["catalog"], result["historyView"], result["enabledHistory"], result["snapshot"]):
-            for control in ("manualTargetCreateForm", "manualTargetConfigSection", "manualDeleteTargetButton",
+            for control in ("manualCatalogAdd", "manualTargetConfigSection", "manualDeleteTargetButton",
                             "manualRetentionRun", "manualUploadForm", "manualNewVersionButton",
                             "manualTargetSubmissionStatus", "Perfiles autorizados", "Usuarios autorizados"):
                 self.assertNotIn(control, markup)
         self.assertIn("legacy.cfg", result["historyMarkup"])
-        self.assertIn("legacy.cfg", result["snapshot"])
-        self.assertIn("Ver contenido", result["snapshot"])
+        self.assertIn(SNAPSHOT_C, result["snapshot"])
         self.assertIn("Descargar", result["snapshot"])
-        self.assertIn('href="' + manual_download_route(target_id, "ui-disabled-job-1") + '"', result["snapshot"])
         self.assertEqual(result["foreignTarget"], result["missingTarget"])
         self.assertIn("Sin targets manuales asignados", result["foreignTarget"])
         path = f"/api/v1/manual-backup-targets/{target_id}/versions"
-        self.assertEqual(result["touches"], [path, path, path])
+        self.assertEqual(result["touches"], [path, path, path + "/ui-disabled-job-1"])
 
-    def test_default_view_is_the_targets_list_only_and_rows_route_to_detail(self):
+    def test_default_view_is_the_destination_catalog_and_cards_link_to_detail(self):
         self.require_node()
         page = self.ui_page("admin1")
         targets_json = json.dumps([
@@ -850,7 +855,9 @@ return {catalog, historyView, enabledHistory, historyMarkup, snapshot, foreignTa
                     "state.manualTargets = JSON.parse(" + json.dumps(targets_json) + ");",
                     "await renderManualBackups(contentElement);",
                     "const listMarkup = contentElement.innerHTML;",
-                    "window.location.hash = '#/manualbackups/' + " + json.dumps(self.target.id) + ";",
+                    "const cardRoute = listMarkup.match(/<a class=\"card manual-target-card\" href=\"([^\"]+)\"/);",
+                    "window.location.hash = cardRoute ? cardRoute[1] : '';",
+                    "const cardHash = window.location.hash;",
                     "await renderManualBackups(contentElement);",
                     "const detailMarkup = contentElement.innerHTML;",
                     "window.location.hash = '#/manualbackups/' + " + json.dumps(self.target.id) + " + '/configuracion';",
@@ -861,19 +868,19 @@ return {catalog, historyView, enabledHistory, historyMarkup, snapshot, foreignTa
                     "await renderManualBackups(contentElement);",
                     "const adminMiss = contentElement.innerHTML;",
                     "const detailHistory = elementsRegistry['manualTargetDetailHistory'].innerHTML;",
-                    "return { listMarkup, detailMarkup, settingsMarkup, settingsHashAfterRender, adminMiss, detailHistory, alerts, hash: window.location.hash };",
+                    "return { listMarkup, detailMarkup, settingsMarkup, settingsHashAfterRender, adminMiss, detailHistory, cardHash, alerts, hash: window.location.hash };",
                 )
             ),
         ).replace("const alert = () => {};", self.ALERT_COLLECTOR, 1)
         result = run_node_json(script)
         self.assertEqual(result["alerts"], [])
-        # Default view: the targets list only (plus the collapsed create
-        # accordion) with every row routed to the detail hash.
         list_markup = result["listMarkup"]
-        self.assertIn("Targets manuales", list_markup)
-        self.assertIn("Crear target manual", list_markup)
-        self.assertIn(f'href="#/manualbackups/{self.target.id}"', list_markup)
-        self.assertIn("data-manual-history=", list_markup)
+        self.assertEqual(re.findall(r"<h2\b[^>]*>([^<]*)</h2>", list_markup), ["Targets manuales"])
+        self.assertNotIn("<table", list_markup)
+        self.assertIn(f'<a class="card manual-target-card" href="#/manualbackups/{self.target.id}">', list_markup)
+        self.assertEqual(result["cardHash"], f"#/manualbackups/{self.target.id}")
+        self.assertNotIn("data-manual-history=", list_markup)
+        self.assertNotIn("<th>Versiones</th>", list_markup)
         self.assertNotIn('id="manualUploadForm"', list_markup)
         self.assertNotIn("manualTargetDetailHistory", list_markup)
         # Detail route: only that one target, header + admin meta + upload +
@@ -932,7 +939,7 @@ return {catalog, historyView, enabledHistory, historyMarkup, snapshot, foreignTa
         self.assertIn("Cargando historial...", detail_markup)
         self.assertNotIn('id="manualSnapshotShowButton"', detail_markup)
         self.assertIn("Sin versiones confirmadas todavia", result["detailHistory"])
-        self.assertNotIn("Crear target manual", detail_markup)
+        self.assertNotIn("+ Agregar destino", detail_markup)
         self.assertNotIn("manualTargetCreateForm", detail_markup)
         self.assertNotIn("Targets manuales", detail_markup)
         self.assertNotIn("Detalle del target manual", detail_markup)
@@ -948,6 +955,8 @@ return {catalog, historyView, enabledHistory, historyMarkup, snapshot, foreignTa
             settings_markup,
         )
         self.assertNotIn(f'href="#/manualbackups/{self.target.id}" aria-current="page"', settings_markup)
+        self.assertTrue(settings_markup.startswith('<div class="manual-settings-workspace">'))
+        self.assertNotIn("manual-settings-workspace", detail_markup)
         self.assertIn('<section class="form-section manual-config-panel" id="manualTargetConfigSection"', settings_markup)
         self.assertIn("Configuración del destino", settings_markup)
         self.assertNotIn("<details", settings_markup)
@@ -955,6 +964,35 @@ return {catalog, historyView, enabledHistory, historyMarkup, snapshot, foreignTa
         self.assertIn("Almacenamiento", settings_markup)
         self.assertIn("Retención", settings_markup)
         self.assertIn("manualTargetEditForm", settings_markup)
+        with self.subTest("accessible enable switch"):
+            self.assertRegex(settings_markup, r'<label class="manual-config-enabled" for="manualEditEnabled">\s*Habilitado\s*<input id="manualEditEnabled" type="checkbox" role="switch"[^>]*>')
+        with self.subTest("enable switch explains new submissions and saving"):
+            availability = re.search(r'<div class="manual-config-availability">(.*?)</div>', settings_markup, re.S)
+            self.assertIsNotNone(availability)
+            self.assertRegex(availability.group(1), r'<input id="manualEditEnabled"[^>]*aria-describedby="manualEditEnabledHint"')
+            self.assertIn(
+                '<p class="helper" id="manualEditEnabledHint">Permite subir archivos o pegar configuraciones para crear nuevas versiones. El cambio se aplica al guardar.</p>',
+                availability.group(1),
+            )
+        with self.subTest("settings saves from its header without changing history actions"):
+            heading = settings_markup.split('<div class="manual-detail-head">', 1)[1].split('<nav class="manual-detail-tabs"', 1)[0]
+            self.assertIn(
+                '<button type="submit" class="btn primary" id="manualEditSubmit" form="manualTargetEditForm">Guardar cambios</button>',
+                heading,
+            )
+            self.assertEqual(settings_markup.count('id="manualEditSubmit"'), 1)
+            self.assertNotIn('id="manualEditSubmit"', detail_markup)
+            self.assertIn('id="manualNewVersionButton"', detail_markup)
+        with self.subTest("help and actions stay with their controls"):
+            self.assertRegex(settings_markup, r'id="manualEditStorage"[^>]*aria-describedby="manualEditStorageHint"[^>]*>\s*<[^>]+id="manualEditStorageHint"[^>]*>El perfil de almacenamiento')
+            form = re.search(r'<form id="manualTargetEditForm"[^>]*>(.*?)</form>', settings_markup, re.S)
+            self.assertIsNotNone(form)
+            self.assertIn('id="manualEditStatus"', form.group(1))
+            self.assertNotIn('id="manualEditSubmit"', form.group(1))
+            retention = re.search(r'<section class="manual-config-retention"[^>]*>(.*?)</section>', settings_markup, re.S)
+            self.assertIsNotNone(retention)
+            self.assertIn('id="manualRetentionHelp"', retention.group(1))
+            self.assertRegex(retention.group(1), r'id="manualRetentionRun" aria-describedby="manualRetentionHelp"')
         for absent in (
             'id="manualUploadForm"',
             'id="manualUploadDetails"',
@@ -1116,9 +1154,7 @@ return {catalog, historyView, enabledHistory, historyMarkup, snapshot, foreignTa
         body_script = (
             "state.currentRole = 'operator';",
             "state.manualTargets = JSON.parse(" + json.dumps(targets_json) + ");",
-            "const historyRouter = path => {};"
-            "apiRouter = path => (" + json.dumps(history) + ");",
-            "const versionFetchCalls = [];"
+            self.snapshot_metadata_routes(self.target.id, history, "ui-deeplink-job-2", actor="operator1"),
             "globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => ({ status: null }) });",
             "window.location.hash = '#/manualbackups/' + " + json.dumps(self.target.id) + ";",
             "await renderManualBackups(contentElement);",
@@ -1150,8 +1186,8 @@ return {catalog, historyView, enabledHistory, historyMarkup, snapshot, foreignTa
         self.assertNotIn("/download", history_markup)
         self.assertNotIn("button", history_markup)
         snapshot_markup = result["snapshotMarkup"]
-        # The snapshot route resolves only the selected version from the
-        # scoped confirmed list: one heading, no sibling names, no list, no
+        # The snapshot route requests only the selected confirmed version:
+        # one heading, no sibling names, no list, no
         # upload form and no byte fetch without an explicit click.
         self.assertIn("deep-b.cfg", snapshot_markup)
         self.assertNotIn("deep-a.cfg", snapshot_markup)
@@ -1159,6 +1195,9 @@ return {catalog, historyView, enabledHistory, historyMarkup, snapshot, foreignTa
         self.assertNotIn('id="manualUploadForm"', snapshot_markup)
         self.assertIn("cambio ui-deeplink-job-2", snapshot_markup)
         self.assertIn("CHG-702", snapshot_markup)
+        self.assertIn('<dt>ID del snapshot de Restic</dt>', snapshot_markup)
+        self.assertIn(f'<dd class="mono">{SNAPSHOT_A}</dd>', snapshot_markup)
+        self.assertNotIn(SNAPSHOT_A, history_markup)
         self.assertIn("Ver contenido", snapshot_markup)
         self.assertIn(
             f'href="/api/v1/manual-backup-targets/{self.target.id}/versions/ui-deeplink-job-2/download"',
@@ -1171,9 +1210,8 @@ return {catalog, historyView, enabledHistory, historyMarkup, snapshot, foreignTa
         self.assertIn("Historial de snapshots", snapshot_markup)
 
     def test_snapshot_deep_link_with_missing_version_misses_without_fetching_bytes(self):
-        """A version id outside the scoped confirmed list resolves to the
-        uniform scoped miss: no byte fetch, no leakage, crumb back to the
-        target history."""
+        """An absent version resolves to the uniform scoped miss: no byte
+        fetch, no leakage, and a crumb back to the target history."""
         self.seed_confirmed_version()
         history = self.history_for(self.target.id, actor="operator1")
         self.assertEqual(len(history["items"]), 1)
@@ -1185,17 +1223,18 @@ return {catalog, historyView, enabledHistory, historyMarkup, snapshot, foreignTa
                 (
                     "state.currentRole = 'operator';",
                     "state.manualTargets = [{ id: " + json.dumps(self.target.id) + ", name: 'edge-router', enabled: true }];",
-                    "apiRouter = () => (" + json.dumps(history) + ");",
+                    "const detailCalls = [];",
+                    "apiRouter = path => { detailCalls.push(path); throw Object.assign(new Error('manual backup version not found'), { status: 404 }); };",
                     "const byteFetchCalls = [];",
                     "globalThis.fetch = async path => { byteFetchCalls.push(path); throw new Error('byte fetch'); };",
                     "window.location.hash = '#/manualbackups/' + " + json.dumps(self.target.id) + " + '/versions/absent-version';",
                     "await renderManualBackups(contentElement);",
                     "const missMarkup = contentElement.innerHTML;",
-                    "// A foreign target's version id also misses (scoped list only).",
+                    "// A foreign target misses before any detail request.",
                     "window.location.hash = '#/manualbackups/other-target/versions/x-1';",
                     "await renderManualBackups(contentElement);",
                     "const foreignMarkup = contentElement.innerHTML;",
-                    "return { missMarkup, foreignMarkup, byteFetchCalls, alerts };",
+                    "return { missMarkup, foreignMarkup, byteFetchCalls, detailCalls, alerts };",
                 )
             ),
         ).replace("const alert = () => {};", self.ALERT_COLLECTOR, 1)
@@ -1208,6 +1247,7 @@ return {catalog, historyView, enabledHistory, historyMarkup, snapshot, foreignTa
         )
         # No byte fetch and no version data leaks through the miss.
         self.assertEqual(result["byteFetchCalls"], [])
+        self.assertEqual(result["detailCalls"], [f"/api/v1/manual-backup-targets/{self.target.id}/versions/absent-version"])
         self.assertNotIn("ui-preview-job-1", result["missMarkup"])
         self.assertNotIn("/download", result["missMarkup"])
         # A target outside the scoped list shares the uniform member miss.
@@ -1245,18 +1285,124 @@ return {catalog, historyView, enabledHistory, historyMarkup, snapshot, foreignTa
         self.assertIn("edge-router", result["detailMarkup"])
         self.assertIn('href="#/manualbackups"', result["detailMarkup"])
         self.assertNotIn("Targets manuales", result["detailMarkup"])
-        # Back restores the list-first default: both scoped targets, routed
-        # rows, and no leftover detail panels or create accordion.
+        # Back restores both scoped destinations without detail or create controls.
         list_markup = result["listMarkup"]
         self.assertIn("Targets manuales", list_markup)
         self.assertIn(f'href="#/manualbackups/{self.target.id}"', list_markup)
         self.assertIn(f'href="#/manualbackups/{self.disabled_target.id}"', list_markup)
-        self.assertIn("data-manual-history=", list_markup)
+        self.assertNotIn("data-manual-history=", list_markup)
+        self.assertNotIn("<th>Versiones</th>", list_markup)
         self.assertNotIn('id="manualUploadForm"', list_markup)
         self.assertNotIn("manualTargetDetailHistory", list_markup)
         self.assertNotIn('href="#/manualbackups"\u2190', list_markup)
         self.assertNotIn("manualTargetEditForm", list_markup)
         self.assertNotIn("manualTargetCreateForm", list_markup)
+        self.assertNotIn("+ Agregar destino", list_markup)
+
+    def test_catalog_combines_name_search_and_status_without_replacing_controls(self):
+        self.require_node()
+        result = run_node_json(self.ui_script(self.ui_page("operator1"), r'''
+state.currentRole = 'operator';
+state.manualTargets = [
+  { id: 'edge/active', name: 'Edge activo', enabled: true },
+  { id: 'edge-legacy', name: 'Edge legado', enabled: false },
+  { id: 'finance', name: 'Finanzas', enabled: true },
+];
+window.location.hash = '#/manualbackups';
+const handlers = {};
+let focused = 'manualCatalogSearch';
+for (const id of ['manualCatalogSearch', 'manualCatalogFilter', 'manualCatalogReset', 'manualCatalogCards', 'manualCatalogStatus']) {
+  elementsRegistry[id] = fakeElement({
+    value: id === 'manualCatalogFilter' ? 'all' : '',
+    addEventListener(type, handler) { handlers[id + ':' + type] = handler; },
+    focus() { focused = id; },
+  });
+}
+const { manualCatalogSearch: search, manualCatalogFilter: filter, manualCatalogCards: cards, manualCatalogStatus: status } = elementsRegistry;
+const targetsBefore = JSON.stringify(state.manualTargets);
+let requests = 0;
+apiRouter = () => { requests++; return { items: [] }; };
+await renderManualBackups(contentElement);
+const markup = contentElement.innerHTML;
+const emit = (id, type) => handlers[id + ':' + type]?.();
+const readResults = () => [Array.from(cards.innerHTML.matchAll(/href="#\/manualbackups\/([^"]+)"/g), match => match[1]), status.textContent];
+search.value = '  eDgE ';
+emit('manualCatalogSearch', 'input');
+const searchOnly = readResults();
+const focusAfterSearch = focused;
+filter.value = 'disabled';
+focused = 'manualCatalogFilter';
+emit('manualCatalogFilter', 'change');
+const disabled = readResults();
+const focusAfterFilter = focused;
+filter.value = 'enabled';
+emit('manualCatalogFilter', 'change');
+const enabled = readResults();
+search.value = 'Habilitado';
+emit('manualCatalogSearch', 'input');
+const noResults = readResults();
+const criteria = [search.value, filter.value];
+emit('manualCatalogReset', 'click');
+return {
+  markup, searchOnly, disabled, enabled, noResults, criteria, reset: readResults(),
+  resetCriteria: [search.value, filter.value], focus: [focusAfterSearch, focusAfterFilter, focused],
+  sameShell: contentElement.innerHTML === markup, unchanged: JSON.stringify(state.manualTargets) === targetsBefore,
+  hash: window.location.hash, requests,
+};
+'''))
+        for marker in ('type="search"', 'Buscar por nombre', '>Todos</option>', '>Habilitados</option>',
+                       '>Deshabilitados</option>', '>Limpiar filtros</button>', 'role="status"'):
+            self.assertIn(marker, result["markup"])
+        self.assertEqual(result["searchOnly"], [["edge%2Factive", "edge-legacy"], "2 destinos"])
+        self.assertEqual(result["disabled"], [["edge-legacy"], "1 destino"])
+        self.assertEqual(result["enabled"], [["edge%2Factive"], "1 destino"])
+        self.assertEqual(result["noResults"], [[], "No hay destinos que coincidan con la búsqueda y el filtro."])
+        self.assertEqual(result["criteria"], ["Habilitado", "enabled"])
+        self.assertEqual(result["reset"], [["edge%2Factive", "edge-legacy", "finance"], "3 destinos"])
+        self.assertEqual(result["resetCriteria"], ["", "all"])
+        self.assertEqual(result["focus"], ["manualCatalogSearch", "manualCatalogFilter", "manualCatalogSearch"])
+        self.assertTrue(result["sameShell"])
+        self.assertTrue(result["unchanged"])
+        self.assertEqual(result["requests"], 0)
+        self.assertEqual(result["hash"], "#/manualbackups")
+
+    def test_add_destination_discloses_existing_form_from_admin_header(self):
+        self.require_node()
+        result = run_node_json(self.ui_script(self.ui_page("admin1"), r'''
+let toggle;
+let expanded;
+let focusCount = 0;
+const panel = elementsRegistry.manualCatalogCreate = fakeElement({ hidden: true });
+elementsRegistry.manualCatalogAdd = fakeElement({
+  addEventListener(type, handler) { if (type === 'click') toggle = handler; },
+  setAttribute(name, value) { if (name === 'aria-expanded') expanded = value; },
+});
+elementsRegistry.manualCreateName = fakeElement({ focus() { focusCount++; } });
+await renderManualBackups(contentElement);
+const admin = contentElement.innerHTML;
+toggle?.();
+const open = [panel.hidden, expanded, focusCount];
+toggle?.();
+const closed = [panel.hidden, expanded, focusCount];
+state.currentRole = 'operator';
+await renderManualBackups(contentElement);
+return { admin, member: contentElement.innerHTML, open, closed };
+'''))
+        admin = result["admin"]
+        button = re.search(r'<button type="button" class="btn primary" id="manualCatalogAdd"[^>]*>\+ Agregar destino</button>', admin)
+        self.assertIsNotNone(button)
+        self.assertLess(admin.index('<h2 id="manualCatalogTitle">Targets manuales</h2>'), button.start())
+        self.assertLess(button.end(), admin.index('<section id="manualCatalogCreate"'))
+        self.assertIn('aria-expanded="false" aria-controls="manualCatalogCreate"', button.group())
+        self.assertRegex(admin, r'<section id="manualCatalogCreate"[^>]* hidden>')
+        self.assertIn('id="manualTargetCreateForm"', admin)
+        self.assertIn("Sin targets manuales", admin)
+        self.assertIn("Sin targets manuales asignados", result["member"])
+        self.assertNotIn("No hay destinos que coincidan", admin + result["member"])
+        self.assertNotIn("manualCatalogAdd", result["member"])
+        self.assertNotIn("manualTargetCreateForm", result["member"])
+        self.assertEqual(result["open"], [False, "true", 1])
+        self.assertEqual(result["closed"], [True, "false", 1])
 
 
 class ManualBackupUIDetailWorkspaceTests(ManualBackupUIFixture):
@@ -1422,7 +1568,7 @@ elementsRegistry['manualSnapshotDownload'] = fakeElement({
                 self.assertFalse(form_start < region_index < form_end)
         self.assertIn('class="manual-submission-status"', result["enabledMarkup"])
 
-    def test_admin_config_prefers_names_over_raw_ids_when_names_are_available(self):
+    def test_admin_config_shows_storage_name_without_the_worker(self):
         self.require_node()
         page = self.ui_page("admin1")
         profile = {"id": "prof-aa11", "name": "Rclone Sede Norte"}
@@ -1457,21 +1603,87 @@ elementsRegistry['manualSnapshotDownload'] = fakeElement({
         meta = result["meta"]
         self.assertIn("Rclone Sede Norte", meta)
         self.assertIn("Mensual", meta)
-        self.assertIn("sede-norte-worker", meta)
-        self.assertIn("Ejecutor", meta)
+        self.assertIn('value="Rclone Sede Norte" disabled', markup)
         self.assertIn("Usuarios autorizados", meta)
         self.assertIn("operator1", meta)
-        for raw in ("prof-aa11", "pol-bb22", "worker-9f2"):
-            self.assertNotIn(raw, meta)
+        for raw in ("sede-norte-worker", "Ejecutor", "prof-aa11", "worker-9f2"):
+            self.assertNotIn(raw, markup)
+        self.assertNotIn("pol-bb22", meta)
         # Settings route only: the management panel carries the readable
         # labels without history, upload or any status region; the heading
-        # stays single.
+        # stays single and the worker identity never leaks.
         self.assertEqual(markup.count("<h2"), 1)
         self.assertNotIn('id="manualTargetDetailHistory"', markup)
         self.assertNotIn('id="manualUploadForm"', markup)
         self.assertNotIn('id="manualTargetSubmissionStatus"', markup)
         self.assertIn('id="manualTargetConfigSection"', markup)
         self.assertNotIn("manual-target-meta-table", markup)
+
+    def test_manual_destination_list_shows_storage_name_without_worker_or_raw_ids(self):
+        self.require_node()
+        result = run_node_json(self.ui_script(self.ui_page("admin1"), r'''
+state.currentRole = 'admin';
+state.storageProfiles = [{ id: 'profile-oci', name: 'OCI <principal>' }];
+state.manualTargets = [
+  { id: 'target-a', name: 'edge-router', enabled: true, worker_id: 'internal-worker-id', storage_profile_id: 'profile-oci' },
+  { id: 'target-b', name: 'legacy-router', enabled: false, worker_id: 'internal-worker-id', storage_profile_id: 'missing-profile-id' },
+];
+window.location.hash = '#/manualbackups';
+const cardsOnly = () => contentElement.innerHTML.split('<ul id="manualCatalogCards"')[1] ?? '';
+await renderManualBackups(contentElement);
+const admin = cardsOnly();
+state.currentRole = 'operator';
+await renderManualBackups(contentElement);
+const member = cardsOnly();
+state.currentRole = 'admin';
+state.manualTargets = [];
+await renderManualBackups(contentElement);
+return { admin, member, empty: contentElement.innerHTML };
+'''))
+        for marker in ("<dt>Almacenamiento</dt>", "OCI &lt;principal&gt;", "Perfil no disponible", "<dt>Usuarios</dt>"):
+            self.assertIn(marker, result["admin"])
+            self.assertNotIn(marker, result["member"])
+        for raw in ("Worker", "internal-worker-id", "profile-oci", "missing-profile-id"):
+            self.assertNotIn(raw, result["admin"])
+            self.assertNotIn(raw, result["member"])
+        self.assertIn("Sin targets manuales", result["empty"])
+        self.assertNotIn('class="card manual-target-card"', result["empty"])
+
+    def test_manual_destination_retention_displays_policy_names_without_ids(self):
+        self.require_node()
+        result = run_node_json(self.ui_script(self.ui_page("admin1"), r'''
+state.currentRole = 'admin';
+state.retentionPolicies = [{ id: 'retention-uuid', name: 'Mensual <equipo>' }];
+state.manualTargets = [
+  { id: 'target-a', name: 'edge-router', enabled: true, retention_policy_id: 'retention-uuid' },
+  { id: 'target-b', name: 'legacy-router', enabled: false, retention_policy_id: 'missing-retention-uuid' },
+  { id: 'target-c', name: 'lab-router', enabled: true, retention_policy_id: null },
+];
+window.location.hash = '#/manualbackups';
+await renderManualBackups(contentElement);
+return {
+  cards: contentElement.innerHTML.split('<ul id="manualCatalogCards"')[1] ?? '',
+  details: state.manualTargets.map(manualTargetConfigMetaMarkup),
+};
+'''))
+        self.assertIn("<dt>Retención</dt>", result["cards"])
+        for label, detail in zip(
+            ("Mensual &lt;equipo&gt;", "Política no disponible", "Sin política"),
+            result["details"],
+            strict=True,
+        ):
+            self.assertIn(f"<dd>{label}</dd>", result["cards"])
+            self.assertIn(f'class="manual-config-value">{label}</span>', detail)
+        for policy_id in ("retention-uuid", "missing-retention-uuid"):
+            self.assertNotIn(policy_id, result["cards"])
+            self.assertNotIn(policy_id, "".join(result["details"]))
+
+    def test_manual_target_card_has_focus_and_respects_motion_preferences(self):
+        status, css, _headers = self.request("GET", "/styles/components.css")
+        self.assertEqual(status, 200)
+        self.assertIn(".manual-target-card:hover", css)
+        self.assertRegex(css, r"\.manual-target-card:focus-visible\s*\{\s*outline:")
+        self.assertRegex(css, r"@media \(prefers-reduced-motion: no-preference\)\s*\{\s*\.manual-target-card\s*\{\s*transition:")
 
     def test_nueva_version_trigger_opens_the_same_upload_form(self):
         self.require_node()
@@ -1551,8 +1763,7 @@ elementsRegistry['manualSnapshotDownload'] = fakeElement({
                 (
                     "state.currentRole = 'operator';",
                     "state.manualTargets = [{ id: " + json.dumps(self.target.id) + ", name: 'edge-router', enabled: true }];",
-                    "const historyRouter = path => {};"
-                    "apiRouter = path => (" + json.dumps(history) + ");",
+                    self.snapshot_metadata_routes(self.target.id, history, version["job_id"], actor="operator1"),
                     self.PREVIEW_ENV_JS,
                     "let showClickHandler = null;",
                     "elementsRegistry['manualSnapshotShowButton'] = fakeElement({",
@@ -1737,7 +1948,7 @@ elementsRegistry['manualSnapshotDownload'] = fakeElement({
                 (
                     "state.currentRole = 'operator';",
                     "state.manualTargets = [{ id: " + json.dumps(self.target.id) + ", name: 'edge-router', enabled: true }];",
-                    "apiRouter = () => (" + json.dumps(history) + ");",
+                    self.snapshot_metadata_routes(self.target.id, history, version["job_id"], actor="operator1"),
                     self.PREVIEW_ENV_JS,
                     "let showClickHandler = null;",
                     "elementsRegistry['manualSnapshotShowButton'] = fakeElement({",
@@ -1802,7 +2013,7 @@ elementsRegistry['manualSnapshotDownload'] = fakeElement({
                 (
                     "state.currentRole = 'operator';",
                     "state.manualTargets = [{ id: " + json.dumps(self.target.id) + ", name: 'edge-router', enabled: true }];",
-                    "apiRouter = () => (" + json.dumps(history) + ");",
+                    self.snapshot_metadata_routes(self.target.id, history, version["job_id"], actor="operator1"),
                     self.PREVIEW_ENV_JS,
                     "let showClickHandler = null;",
                     "elementsRegistry['manualSnapshotShowButton'] = fakeElement({",
@@ -2990,11 +3201,9 @@ apiRouter = (path, payload) => {
 };
 const legacyMarkup = manualTargetConfigMarkup(legacy);
 const roleMarkup = manualTargetConfigMarkup(managed);
-const roleRow = manualTargetRowMarkup(managed);
-const adminOnlyRow = manualTargetRowMarkup({...managed, allowed_roles: []});
-state.currentRole = "viewer";
-const memberRow = manualTargetRowMarkup(managed);
-state.currentRole = "admin";
+const roleCard = manualTargetCardMarkup(managed, true);
+const memberCard = manualTargetCardMarkup(managed, false);
+const adminOnlyCard = manualTargetCardMarkup({...managed, allowed_roles: []}, true);
 bindManualDetail(legacy);
 if (change) {
   elementsRegistry.manualEditConvert.checked = true;
@@ -3008,7 +3217,7 @@ elementsRegistry.manualEditRole_viewer.checked = false;
 await handleManualEditSubmit(managed);
 elementsRegistry.manualEditUsers.value = " alice, bob ";
 await handleManualEditSubmit(legacy);
-return {legacyMarkup, roleMarkup, roleRow, memberRow, adminOnlyRow, rolesRevealed, patches,
+return {legacyMarkup, roleMarkup, roleCard, memberCard, adminOnlyCard, rolesRevealed, patches,
         bound: Boolean(submit), error: elementsRegistry.manualEditError.textContent};
 '''))
         self.assertIn("alice", result["legacyMarkup"])
@@ -3018,11 +3227,11 @@ return {legacyMarkup, roleMarkup, roleRow, memberRow, adminOnlyRow, rolesReveale
         self.assertTrue(result["rolesRevealed"])
         self.assertTrue(result["bound"])
         self.assertNotIn("manualEditConvert", result["roleMarkup"])
-        for markup in (result["roleMarkup"], result["roleRow"]):
+        for markup in (result["roleMarkup"], result["roleCard"]):
             self.assertIn("Perfiles autorizados", markup)
             self.assertIn("Operador, Lector", markup)
-        self.assertNotIn("Perfiles autorizados", result["memberRow"])
-        self.assertIn("Solo administradores", result["adminOnlyRow"])
+        self.assertNotIn("Perfiles autorizados", result["memberCard"])
+        self.assertIn("Solo administradores", result["adminOnlyCard"])
         self.assertEqual(result["error"], "")
         self.assertEqual(result["patches"], [
             {"path": "/api/v1/manual-backup-targets/target-a",
@@ -3100,6 +3309,27 @@ return {legacyMarkup, roleMarkup, roleRow, memberRow, adminOnlyRow, rolesReveale
         self.assertIn("color: var(--primary-foreground);", settings_block)
         reflow = css.split("@media (max-width: 640px)", 1)[1]
         self.assertIn(".manual-detail-tab", reflow)
+
+    def test_settings_layout_keeps_metadata_and_form_aligned(self):
+        status, css, _headers = self.request("GET", "/styles/components.css")
+        self.assertEqual(status, 200)
+        for selector, declarations in (
+            (".manual-settings-workspace", ("width: 100%", "min-width: 0")),
+            (".manual-config-meta-row", ("display: grid", "grid-template-columns:")),
+            (".manual-config-value", ("text-align: start", "overflow-wrap: anywhere")),
+            ("#manualTargetEditForm .form-grid", ("repeat(2, minmax(0, 1fr))",)),
+            (".manual-config-enabled", ("min-height:",)),
+            (".manual-config-enabled input:checked + .manual-config-switch-track", ("background: var(--primary)",)),
+            (".manual-config-enabled input:focus-visible + .manual-config-switch-track", ("outline:",)),
+            (".manual-config-retention", ("display: flex", "flex-wrap: wrap")),
+        ):
+            rule = re.search(re.escape(selector) + r"\s*\{([^}]+)\}", css)
+            self.assertIsNotNone(rule, selector)
+            for declaration in declarations:
+                self.assertIn(declaration, rule.group(1))
+            if selector == ".manual-settings-workspace":
+                self.assertNotIn("max-width", rule.group(1))
+        self.assertRegex(css, r"@media \(max-width: 640px\)\s*\{\s*\.manual-config-meta-row,\s*#manualTargetEditForm \.form-grid\s*\{\s*grid-template-columns: minmax\(0, 1fr\)")
 
 
 class ManualBackupUIUploadTests(ManualBackupUIFixture):
@@ -3854,6 +4084,7 @@ return {
                     "{ id: %s, name: 'legacy-router', enabled: false, worker_id: 'worker-a'," % json.dumps(self.disabled_target.id),
                     "  storage_profile_id: %s, retention_policy_id: null, allowed_usernames: ['operator1'] }" % json.dumps(self.alt_profile_id),
                     "];",
+                    "state.storageProfiles = " + json.dumps([{"id": self.alt_profile_id, "name": "Rclone secundario"}]) + ";",
                     "state.currentRole = 'operator';",
                     "await renderManualBackups(contentElement);",
                     "const operatorMarkup = contentElement.innerHTML;",
@@ -3863,9 +4094,11 @@ return {
                     "await renderManualBackups(contentElement);",
                     "const adminMarkup = contentElement.innerHTML;",
                     "const adminHistory = elementsRegistry['manualTargetDetailHistory'].innerHTML;",
-                    "// The history stays reachable for disabled targets.",
-                    "const disabledRow = manualTargetRowMarkup({ id: %s, name: 'legacy-router', enabled: false });" % json.dumps(self.disabled_target.id),
-                    "return { operatorMarkup, adminMarkup, operatorHistory, adminHistory, disabledRow };",
+                    "// The public catalog still links to disabled destinations.",
+                    "window.location.hash = '#/manualbackups';",
+                    "await renderManualBackups(contentElement);",
+                    "const catalogMarkup = contentElement.innerHTML;",
+                    "return { operatorMarkup, adminMarkup, operatorHistory, adminHistory, catalogMarkup };",
                 )
             ),
         )
@@ -3909,7 +4142,9 @@ return {
         self.assertIn('id="manualTargetConfigSection"', admin_markup)
         self.assertNotIn("<details", admin_markup)
         self.assertNotIn("<summary", admin_markup)
-        self.assertIn("worker-a", admin_markup)
+        self.assertIn("Rclone secundario", admin_markup)
+        self.assertNotIn(self.alt_profile_id, admin_markup)
+        self.assertNotIn("worker-a", admin_markup)
         # The settings tab pane carries only the management panel: no history
         # fetch, no upload and no status region on it.
         self.assertNotIn('id="manualTargetDetailHistory"', admin_markup)
@@ -3920,12 +4155,15 @@ return {
         self.assertNotIn("manualTargetCreateForm", admin_markup)
         self.assertNotIn('id="manualUploadForm"', operator_markup)
         self.assertNotIn('id="manualUploadForm"', admin_markup)
-        # The history stays reachable for a disabled target: the row keeps its
-        # Historial action enabled.
-        self.assertIn("data-manual-history=", result["disabledRow"])
-        self.assertNotIn(" disabled>Historial", result["disabledRow"])
-        self.assertIn("Deshabilitado", result["disabledRow"])
-        self.assertIn("manual-target-disabled", result["disabledRow"])
+        # A disabled destination still opens its read-only detail from its card.
+        card = re.search(
+            rf'<a class="card manual-target-card" href="#/manualbackups/{re.escape(self.disabled_target.id)}">(.*?)</a>',
+            result["catalogMarkup"],
+            re.S,
+        )
+        self.assertIsNotNone(card)
+        self.assertNotIn("data-manual-history=", card.group(1))
+        self.assertIn('<span class="pill muted">Deshabilitado</span>', card.group(1))
 
 
 class ManualBackupUIAdminTests(ManualBackupUIFixture):

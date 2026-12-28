@@ -252,6 +252,16 @@ class ManualBackupDownloadService:
         records = self.versions.list_confirmed(view.id)
         return [self._version_view(record) for record in records]
 
+    def get_version(self, username: str, role: str, target_id: str, job_id: str) -> Optional[Dict[str, Any]]:
+        """Return one confirmed version's metadata, scoped to a readable target."""
+        view = self._view(username, role, target_id)
+        if view is None:
+            return None
+        record = self.versions.get_confirmed(view.id, job_id)
+        if record is None:
+            return None
+        return {**self._version_view(record), "snapshot_id": record.snapshot_id}
+
     @staticmethod
     def _version_view(record: ManualBackupVersionRecord) -> Dict[str, Any]:
         """Expose only the eight-character Restic prefix in shared version metadata."""

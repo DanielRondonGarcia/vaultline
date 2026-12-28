@@ -978,9 +978,10 @@ class ManualBackupVersionDownloadHTTPTests(ManualBackupDownloadFixture):
         self.assertEqual(headers.get("Cache-Control"), "no-store")
         items = json.loads(raw)["items"]
         self.assertEqual([item["job_id"] for item in items], ["job-b", "job-a"])
-        self.assertEqual([item["snapshot_short_id"] for item in items], [SNAPSHOT_B[:8], SNAPSHOT_A[:8]])
         self.assertEqual(items[0]["uploader"], "operator1")
         self.assertEqual(items[0]["change_ticket"], "CHG-9")
+        self.assertTrue(all("snapshot_id" not in item for item in items))
+        self.assertEqual([item["snapshot_short_id"] for item in items], [SNAPSHOT_B[:8], SNAPSHOT_A[:8]])
         self.confirm_version(self.target, "job-pending", "pending.cfg", SNAPSHOT_A, confirmed=False)
         _, raw, _ = self.request("GET", VERSIONS_PATH_FMT.format(target=self.target.id), actor="operator1")
         self.assertNotIn("job-pending", [item["job_id"] for item in json.loads(raw)["items"]])
@@ -997,6 +998,48 @@ class ManualBackupVersionDownloadHTTPTests(ManualBackupDownloadFixture):
             )
             self.assertEqual(status, 404, (actor, raw))
             self.assertEqual(headers.get("Cache-Control"), "no-store")
+
+    def test_snapshot_detail_exposes_exact_restic_id_only_for_the_selected_version(self):
+        self.seed_two()
+        list_path = VERSIONS_PATH_FMT.format(target=self.target.id)
+        status, raw, _ = self.request("GET", list_path, actor="operator1")
+        self.assertEqual(status, 200)
+        versions = {item["job_id"]: item for item in json.loads(raw)["items"]}
+        for actor, job_id, snapshot_id in (
+            ("admin1", "job-a", SNAPSHOT_A),
+            ("operator1", "job-b", SNAPSHOT_B),
+            ("viewer1", "job-a", SNAPSHOT_A),
+        ):
+            with self.subTest(actor=actor, job_id=job_id):
+                path = f"{list_path}/{job_id}"
+                status, raw, headers = self.request("GET", path, actor=actor)
+                self.assertEqual(status, 200, raw)
+                self.assertEqual(headers.get("Cache-Control"), "no-store")
+                self.assertEqual(json.loads(raw), {**versions[job_id], "snapshot_id": snapshot_id})
+                status, raw, headers = self.request("HEAD", path, actor=actor)
+                self.assertEqual((status, raw, headers.get("Cache-Control")), (200, b"", "no-store"))
+
+    def test_snapshot_detail_returns_uniform_miss_outside_the_confirmed_target_scope(self):
+        self.seed_two()
+        self.confirm_version(self.target, "job-pending", "pending.cfg", SNAPSHOT_A, confirmed=False)
+        self.confirm_version(self.other_target, "job-other", "other.cfg", SNAPSHOT_B)
+        for actor, target_id, job_id in (
+            ("operator2", self.target.id, "job-a"),
+            ("operator1", "missing-target", "job-a"),
+            ("operator1", self.target.id, "missing-job"),
+            ("operator1", self.target.id, "job-pending"),
+            ("admin1", self.target.id, "job-other"),
+        ):
+            with self.subTest(actor=actor, target_id=target_id, job_id=job_id):
+                path = f"{VERSIONS_PATH_FMT.format(target=target_id)}/{job_id}"
+                status, raw, headers = self.request("GET", path, actor=actor)
+                self.assertEqual(status, 404)
+                self.assertEqual(headers.get("Cache-Control"), "no-store")
+                self.assertEqual(json.loads(raw), {"error": "manual backup version not found"})
+        path = f"{VERSIONS_PATH_FMT.format(target=self.target.id)}/job-a"
+        status, raw, _ = self.request("GET", path)
+        self.assertEqual(status, 401)
+        self.assertNotIn(SNAPSHOT_A.encode("ascii"), raw)
 
     def test_download_route_exact_bytes_from_older_version(self):
         self.seed_two()

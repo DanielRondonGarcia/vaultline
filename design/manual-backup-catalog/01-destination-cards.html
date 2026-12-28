@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Backups manuales · Vaultline</title>
+<style>
+:root {
+  --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  --spacing: 4px; --radius: 8px; --tracking-normal: -0.01em;
+  --background: #0a0a0a; --foreground: #ededed;
+  --card: #111111; --muted: #1a1a1a; --muted-foreground: #a1a1a1; --border: #262626;
+  --primary: #ffffff; --primary-foreground: #0a0a0a;
+  --secondary: #262626; --secondary-foreground: #ededed; --success: #4ade80; --ring: #5b5b5b;
+  --shadow-sm: 0 2px 4px -1px rgb(0 0 0 / 0.25), 0 1px 2px -1px rgb(0 0 0 / 0.2);
+}
+* { box-sizing: border-box; }
+body { margin: 0; color-scheme: dark; background: var(--background); color: var(--foreground); font: 14px/1.5 var(--font-sans); }
+h1, h2, h3, p { margin: 0; }
+h1, h2 { font-size: 18px; }
+h3 { font-size: 14px; }
+.subtle { color: var(--muted-foreground); font-size: 13px; }
+[hidden] { display: none !important; }
+:focus-visible { outline: 2px solid var(--foreground); outline-offset: 2px; }
+.app { display: grid; grid-template-columns: 220px minmax(0, 1fr); min-height: 100vh; }
+.rail { border-inline-end: 1px solid var(--border); color: var(--muted-foreground); padding: calc(var(--spacing) * 2); }
+.rail strong, .rail span, .rail a { display: block; padding: calc(var(--spacing) * 2) calc(var(--spacing) * 3); }
+.rail strong { color: var(--foreground); margin-bottom: calc(var(--spacing) * 3); }
+.rail a { background: var(--secondary); color: var(--foreground); border-radius: var(--radius); text-decoration: none; }
+main { padding: calc(var(--spacing) * 6); min-width: 0; }
+.stack { display: grid; gap: calc(var(--spacing) * 3); }
+.header, .toolbar { display: flex; flex-wrap: wrap; gap: calc(var(--spacing) * 3); }
+.header { align-items: center; justify-content: space-between; margin-bottom: calc(var(--spacing) * 4); }
+.header .btn { margin-inline-start: auto; }
+.toolbar { align-items: end; }
+.search { flex: 1 1 240px; max-width: 440px; }
+label { display: grid; gap: calc(var(--spacing) * 1.5); min-width: 0; color: var(--muted-foreground); font-size: 12px; font-weight: 600; }
+label.check { display: flex; align-items: center; }
+input:not([type=checkbox]), select { width: 100%; min-height: 36px; padding: 8px 10px; background: var(--background); color: var(--foreground); border: 1px solid var(--ring); border-radius: var(--radius); font: 13px var(--font-sans); }
+.btn { min-height: 36px; padding: 0 calc(var(--spacing) * 4); border-radius: var(--radius); border: 1px solid var(--border); background: var(--secondary); color: var(--secondary-foreground); font: 600 13px var(--font-sans); letter-spacing: var(--tracking-normal); cursor: pointer; }
+.primary { background: var(--primary); color: var(--primary-foreground); }
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 1fr)); gap: calc(var(--spacing) * 3); margin: 0; padding: 0; list-style: none; }
+.grid:empty { display: none; }
+.card, .panel { padding: calc(var(--spacing) * 4); background: var(--card); border: 1px solid var(--border); border-radius: calc(var(--radius) + 4px); box-shadow: var(--shadow-sm); }
+.card { display: grid; align-content: start; gap: calc(var(--spacing) * 2.5); height: 100%; color: var(--foreground); text-decoration: none; overflow-wrap: anywhere; }
+.card:hover { background: var(--muted); border-color: var(--ring); }
+.card-title { display: flex; justify-content: space-between; gap: calc(var(--spacing) * 2); }
+.pill { display: inline-flex; padding: 2px calc(var(--spacing) * 2); border-radius: 999px; background: var(--muted); color: var(--muted-foreground); font-size: 10px; font-weight: 600; }
+.pill.enabled { background: color-mix(in srgb, var(--success) 14%, var(--background)); color: var(--success); }
+dl { margin: 0; padding-top: calc(var(--spacing) * 3); border-top: 1px solid var(--border); font-size: 13px; }
+dl div { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr); gap: calc(var(--spacing) * 2); }
+dt, .arrow, #back { color: var(--muted-foreground); }
+dd { margin: 0; }
+.panel { margin-bottom: calc(var(--spacing) * 4); }
+.form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: calc(var(--spacing) * 3); }
+form .btn { justify-self: start; }
+@media (prefers-reduced-motion: no-preference) { .card { transition: background-color .16s ease, border-color .16s ease; } }
+@media (max-width: 760px) {
+  .app { grid-template-columns: minmax(0, 1fr); }
+  .rail { display: flex; align-items: center; flex-wrap: wrap; border-inline-end: 0; border-bottom: 1px solid var(--border); }
+  .rail strong { margin: 0; }
+  .rail span { display: none; }
+  main { padding: calc(var(--spacing) * 4); }
+}
+</style>
+</head>
+<body>
+<div class="app">
+  <aside class="rail" aria-label="Secciones de Vaultline">
+    <strong>Vaultline</strong>
+    <span>Dashboard</span><span>Targets</span>
+    <a href="#/manualbackups" aria-current="page">Backups manuales</a>
+    <span>Storage</span><span>Retención</span>
+  </aside>
+  <main>
+    <div id="catalog">
+      <header class="header">
+        <div><h1 id="title">Targets manuales</h1><p class="subtle">Abre un destino para ver su historial. Si está deshabilitado, el historial sigue disponible en solo lectura.</p></div>
+        <button id="add" class="btn primary" type="button" aria-controls="create" aria-expanded="false">+ Agregar destino</button>
+      </header>
+      <section id="create" class="panel stack" aria-labelledby="create-title" hidden>
+        <h3 id="create-title">Agregar destino</h3>
+        <form id="demo-form" class="stack">
+          <div class="form-grid">
+            <label>Nombre<input id="name" required></label>
+            <label>Storage profile<select><option>Rclone · Operaciones</option><option>Rclone · Archivo</option></select></label>
+            <label>Retención (opcional)<select><option>Sin política</option><option>Operativa 30 días</option></select></label>
+            <label>Usuarios autorizados (separados por coma, opcional)<input></label>
+            <label class="check"><input type="checkbox" checked>Habilitado</label>
+          </div>
+          <button class="btn primary" type="submit">Crear target</button>
+          <p class="subtle" role="status" id="demo-message"></p>
+        </form>
+      </section>
+      <section class="stack" aria-labelledby="title">
+        <div class="toolbar">
+          <label class="search">Buscar por nombre<input id="search" type="search" placeholder="Nombre del destino"></label>
+          <label>Estado<select id="filter"><option value="all">Todos</option><option value="enabled">Habilitados</option><option value="disabled">Deshabilitados</option></select></label>
+          <button type="button" class="btn" id="reset">Limpiar filtros</button>
+        </div>
+        <p class="subtle" id="status" role="status"></p>
+        <ul class="grid" role="list" id="cards" aria-labelledby="title"></ul>
+      </section>
+    </div>
+    <section class="stack" id="detail" aria-labelledby="detail-title" hidden>
+      <a id="back" href="#/manualbackups">← Todos los destinos manuales</a>
+      <h2 id="detail-title" tabindex="-1"></h2>
+      <div class="panel"><h3>Historial de snapshots</h3><p class="subtle">Vista de ejemplo de un destino. El historial no forma parte de este diseño.</p></div>
+    </section>
+  </main>
+</div>
+<script>
+const byId = id => document.getElementById(id);
+const targets = [
+  { id: 'router-sede-norte', enabled: true, storage: 'Rclone · Operaciones', retention: 'Operativa 30 días', users: 'redes, guardia' },
+  { id: 'firewall-datacenter', enabled: true, storage: 'Rclone · Operaciones', retention: 'Infraestructura 90 días', users: 'seguridad' },
+  { id: 'configuracion-switches', enabled: true, storage: 'Rclone · Operaciones', retention: 'Operativa 30 días', users: 'redes' },
+  { id: 'vpn-legada', enabled: false, storage: 'Rclone · Archivo', retention: 'Sin política', users: 'seguridad' },
+];
+const route = target => '#/manualbackups/' + encodeURIComponent(target.id);
+const search = byId('search');
+const filter = byId('filter');
+function showCards() {
+  const query = search.value.trim().toLowerCase();
+  const matches = targets.filter(target => target.id.includes(query) && (filter.value === 'all' || filter.value === (target.enabled ? 'enabled' : 'disabled')));
+  byId('cards').innerHTML = matches.map(target => `
+    <li><a class="card" href="${route(target)}">
+      <div class="card-title"><strong>${target.id}</strong><span class="arrow" aria-hidden="true">→</span></div>
+      <div><span class="pill${target.enabled ? ' enabled' : ''}">${target.enabled ? 'Habilitado' : 'Deshabilitado'}</span></div>
+      <dl class="stack"><div><dt>Almacenamiento</dt><dd>${target.storage}</dd></div><div><dt>Retención</dt><dd>${target.retention}</dd></div><div><dt>Usuarios</dt><dd>${target.users}</dd></div></dl>
+    </a></li>`).join('');
+  const status = byId('status');
+  const text = !matches.length ? 'No hay destinos que coincidan con la búsqueda y el filtro.' : matches.length === 1 ? '1 destino' : matches.length + ' destinos';
+  if (status.textContent !== text) status.textContent = text;
+}
+function showRoute() {
+  const target = targets.find(item => route(item) === location.hash);
+  byId('catalog').hidden = !!target;
+  byId('detail').hidden = !target;
+  if (target) {
+    byId('detail-title').textContent = target.id;
+    byId('detail-title').focus();
+  } else if (location.hash) {
+    const card = Array.from(byId('cards').querySelectorAll('a')).find(link => link.hash === showRoute.previous);
+    (card || search).focus();
+  }
+  showRoute.previous = location.hash;
+}
+search.addEventListener('input', showCards);
+filter.addEventListener('change', showCards);
+byId('reset').addEventListener('click', () => {
+  search.value = '';
+  filter.value = 'all';
+  showCards();
+  search.focus();
+});
+byId('add').addEventListener('click', () => {
+  const panel = byId('create');
+  panel.hidden = !panel.hidden;
+  byId('add').setAttribute('aria-expanded', String(!panel.hidden));
+  if (!panel.hidden) byId('name').focus();
+});
+byId('demo-form').addEventListener('submit', event => {
+  event.preventDefault();
+  byId('demo-message').textContent = 'Esta vista es una maqueta: no se guardó ningún destino.';
+});
+window.addEventListener('hashchange', showRoute);
+showCards();
+showRoute();
+</script>
+</body>
+</html>

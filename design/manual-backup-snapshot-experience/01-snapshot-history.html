@@ -73,6 +73,7 @@ a{color:var(--foreground)}
 .list{list-style:none;margin:12px 0;padding:0;display:grid;gap:8px}
 .snapshot{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:12px;text-decoration:none}.snapshot:hover{background:var(--muted)}.snapshot p,.snapshot strong{overflow-wrap:anywhere}
 .tag{color:var(--success)}.meta{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:12px;margin:12px 0}.meta dt{color:var(--muted-foreground)}.meta dd{margin:4px 0;overflow-wrap:anywhere}
+.meta .snapshot-id{grid-column:1 / -1;min-width:0}.meta .snapshot-id dd{font-family:var(--font-mono)}
 label{display:grid;gap:4px;margin:12px 0}input,textarea{font:inherit;padding:8px;border:1px solid var(--border);border-radius:var(--radius);background:var(--input);color:var(--foreground)}
 pre{font:14px/1.6 var(--font-mono);white-space:pre-wrap;overflow-wrap:anywhere;padding:16px;background:var(--background);border-radius:var(--radius)}
 @media(max-width:520px){.head .actions{width:100%}.btn{min-height:44px}.snapshot{padding:12px}}
@@ -101,7 +102,7 @@ pre{font:14px/1.6 var(--font-mono);white-space:pre-wrap;overflow-wrap:anywhere;p
 <main id="snapshot" hidden>
 <a class="crumb" href="#history">← Historial de snapshots</a>
 <header class="head"><div><p class="tag">Snapshot confirmado</p><h1>router-sede-norte.cfg</h1></div><div class="actions"><button class="btn primary" id="show" type="button">Ver contenido</button><a class="btn" id="download" href="data:text/plain,hostname%20router-sede-norte%0A%23%20DNS" download="router-sede-norte.cfg">Descargar</a></div></header>
-<section class="panel" aria-labelledby="snapshot-note"><h2 id="snapshot-note">Notas de cambios</h2><p id="note">Actualización de DNS en la sede.</p><dl class="meta"><div><dt>Fecha</dt><dd id="date">2 dic 2026 · 16:42</dd></div><div><dt>Subido por</dt><dd>admin</dd></div><div><dt>Ticket</dt><dd id="ticket">CHG-702</dd></div></dl></section>
+<section class="panel" aria-labelledby="snapshot-note"><h2 id="snapshot-note">Notas de cambios</h2><p id="note">Actualización de DNS en la sede.</p><dl class="meta"><div><dt>Fecha</dt><dd id="date">2 dic 2026 · 16:42</dd></div><div><dt>Subido por</dt><dd>admin</dd></div><div><dt>Ticket</dt><dd id="ticket">CHG-702</dd></div><div class="snapshot-id"><dt>ID del snapshot de Restic</dt><dd>a3e0fa511d4aad12b6abded5badcca94761c14ddc1145c94e15d79283a2f01bc</dd></div></dl></section>
 <section class="panel" aria-labelledby="file-title">
 <h2 id="file-title">Contenido del respaldo</h2>
 <p id="preview-hint" class="muted">La vista previa muestra texto. Descargar conserva el archivo original.</p>

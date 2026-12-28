@@ -2319,6 +2319,39 @@ if (fmtDate(instant) !== expectedBrowser) throw new Error("event timestamp fell 
         self.assertIsNotNone(trigger_renderer)
         self.assertIn("escapeHtml", trigger_renderer.group(0))
 
+    def test_jobs_label_manual_backup_origin_in_badge_and_filter(self):
+        if not shutil.which("node"):
+            self.skipTest("Node.js is not installed")
+        snippets = []
+        for pattern in (
+            r"function escapeHtml\(str\) \{.*?\n    \}",
+            r"function (?:jobTriggerInfo|jobTriggerLabel|fmtJobTrigger)\(trigger\) \{.*?\n    \}",
+            r"const JOB_TRIGGER_OPTIONS = [^\n]+;",
+            r"const renderJobFilterOptions = [^\n]+;",
+        ):
+            matches = re.findall(pattern, self.source, re.S)
+            self.assertTrue(matches, pattern)
+            snippets.extend(matches)
+        result = subprocess.run(
+            ["node", "-"],
+            input="\n".join(snippets) + """
+console.log(JSON.stringify({
+  badge: fmtJobTrigger('manual_backups'),
+  options: renderJobFilterOptions(JOB_TRIGGER_OPTIONS, jobTriggerLabel),
+}));
+""",
+            capture_output=True, text=True, encoding="utf-8", timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, "")
+        rendered = json.loads(result.stdout)
+        self.assertEqual(
+            rendered["badge"],
+            '<span class="job-badge job-pending" title="Origen: Backups manuales">'
+            '<span class="job-badge-icon">M</span>Backups manuales</span>',
+        )
+        self.assertIn('<option value="manual_backups">Backups manuales</option>', rendered["options"])
+
     def test_jobs_show_target_name_above_muted_worker_name(self):
         self.assertIn('class="job-identity"', self.source)
         self.assertIn('class="job-identity-target"', self.source)

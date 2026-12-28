@@ -481,6 +481,7 @@
       const raw = String(trigger || "").trim();
       const known = {
         manual: { cls: "job-pending", icon: "M", label: "Manual" },
+        manual_backups: { cls: "job-pending", icon: "M", label: "Backups manuales" },
         schedule: { cls: "job-running", icon: "C", label: "Cron automatico" },
         automatic: { cls: "job-success", icon: "S", label: "Sistema automatico" },
         interactive: { cls: "job-canceled", icon: "I", label: "Interactivo" },
@@ -2006,6 +2007,17 @@ vaultline-worker service status`;
         </section>`;
     }
 
+    function manualStorageProfileName(profileId) {
+      const profile = profileId && (state.storageProfiles || []).find(item => String(item.id) === String(profileId));
+      return typeof profile?.name === "string" && profile.name.trim() ? profile.name : "Perfil no disponible";
+    }
+
+    function manualRetentionPolicyName(policyId) {
+      if (!policyId) return "Sin política";
+      const policy = (state.retentionPolicies || []).find(item => String(item.id) === String(policyId));
+      return typeof policy?.name === "string" && policy.name.trim() ? policy.name : "Política no disponible";
+    }
+
     const MANUAL_GRANT_ROLES = [["operator", "Operador"], ["viewer", "Lector"]];
 
     function manualRoleSelectionMarkup(prefix, roles = [], hidden = false) {
@@ -2024,12 +2036,12 @@ vaultline-worker service status`;
         .map(([role]) => role);
     }
 
-    function manualGrantSummary(target) {
+    function manualGrantSummary(target, short = false) {
       if (Array.isArray(target.allowed_roles)) {
         const labels = MANUAL_GRANT_ROLES.filter(([role]) => target.allowed_roles.includes(role)).map(([, label]) => label);
         return ["Perfiles autorizados", labels.join(", ") || "Solo administradores"];
       }
-      return ["Usuarios autorizados", (target.allowed_usernames || []).join(", ") || "—"];
+      return [short ? "Usuarios" : "Usuarios autorizados", (target.allowed_usernames || []).join(", ") || "—"];
     }
 
     function manualEditFormMarkup(target) {
@@ -2041,11 +2053,14 @@ vaultline-worker service status`;
           <form id="manualTargetEditForm" data-manual-target="${escapeHtml(target.id)}">
             <div class="form-grid">
               <div class="field"><label for="manualEditName">Nombre</label><input id="manualEditName" value="${escapeHtml(target.name)}" required /></div>
-              <div class="field"><label>Storage profile</label><input value="${escapeHtml(target.storage_profile_id)}" disabled /></div>
+              <div class="field">
+                <label for="manualEditStorage">Almacenamiento</label>
+                <input id="manualEditStorage" value="${escapeHtml(manualStorageProfileName(target.storage_profile_id))}" disabled aria-describedby="manualEditStorageHint" />
+                <small class="helper" id="manualEditStorageHint">El perfil de almacenamiento no se puede cambiar después de crear el destino.</small>
+              </div>
               <div class="field"><label for="manualEditRetention">Retencion</label><select id="manualEditRetention">${retentionOptions}</select></div>
               ${Array.isArray(target.allowed_roles) ? "" : `
                 <div class="field" id="manualEditLegacyUsers"><label for="manualEditUsers">Usuarios autorizados (separados por coma)</label><input id="manualEditUsers" value="${escapeHtml(users)}" /></div>`}
-              <div class="field"><label for="manualEditEnabled">Habilitado</label><input id="manualEditEnabled" type="checkbox"${target.enabled ? " checked" : ""} /></div>
             </div>
             ${Array.isArray(target.allowed_roles) ? manualRoleSelectionMarkup("manualEdit", target.allowed_roles) : `
               <div class="manual-role-conversion">
@@ -2055,26 +2070,30 @@ vaultline-worker service status`;
                 <p class="helper" id="manualEditConvertHint">Al guardar con este interruptor activo, la selección de perfiles reemplaza los permisos por usuario; no se combinan.</p>
                 ${manualRoleSelectionMarkup("manualEdit", [], true)}
               </div>`}
-            <div class="helper">El perfil de almacenamiento no se puede cambiar después de crear el destino.</div>
-            <div class="btn-row">
-              <button type="submit" class="btn primary sm" id="manualEditSubmit">Guardar cambios</button>
-              <button type="button" class="btn sm" id="manualRetentionRun"${target.retention_policy_id ? "" : " disabled"}>Ejecutar retencion</button>
+            <div class="manual-config-availability">
+              <label class="manual-config-enabled" for="manualEditEnabled">
+                Habilitado
+                <input id="manualEditEnabled" type="checkbox" role="switch" aria-describedby="manualEditEnabledHint"${target.enabled ? " checked" : ""} />
+                <span class="manual-config-switch-track" aria-hidden="true"></span>
+              </label>
+              <p class="helper" id="manualEditEnabledHint">Permite subir archivos o pegar configuraciones para crear nuevas versiones. El cambio se aplica al guardar.</p>
             </div>
-            <div class="helper">${target.retention_policy_id ? "La retencion usa la politica configurada; nunca se aplica automaticamente." : "Ejecutar retencion requiere una politica configurada."}</div>
             <div id="manualEditStatus" class="helper" role="status" aria-live="polite"></div>
             <div id="manualEditError" class="form-error" role="alert" style="display:none;"></div>
+            <section class="manual-config-retention" aria-labelledby="manualRetentionTitle">
+              <div>
+                <h4 id="manualRetentionTitle">Retención manual</h4>
+                <p class="helper" id="manualRetentionHelp">${target.retention_policy_id ? "Usa la política configurada. No se aplica automáticamente." : "Selecciona y guarda una política para ejecutar la retención."}</p>
+              </div>
+              <button type="button" class="btn sm" id="manualRetentionRun" aria-describedby="manualRetentionHelp"${target.retention_policy_id ? "" : " disabled"}>Ejecutar retención</button>
+            </section>
           </form>`;
     }
 
     function manualTargetConfigMetaMarkup(target) {
-      const nameOf = (found, fallback) => found ? (found.name || found.hostname || fallback) : fallback;
-      const worker = (state.workers || []).find(item => String(item.id) === String(target.worker_id));
-      const profile = (state.storageProfiles || []).find(item => String(item.id) === String(target.storage_profile_id));
-      const policy = (state.retentionPolicies || []).find(item => String(item.id) === String(target.retention_policy_id));
       const rows = [
-        ["Ejecutor", nameOf(worker, target.worker_id || "—")],
-        ["Almacenamiento", nameOf(profile, target.storage_profile_id || "—")],
-        ["Retención", nameOf(policy, target.retention_policy_id || null)],
+        ["Almacenamiento", manualStorageProfileName(target.storage_profile_id)],
+        ["Retención", manualRetentionPolicyName(target.retention_policy_id)],
         manualGrantSummary(target),
       ];
       return `<div class="manual-config-meta" aria-label="Configuración del destino manual">${rows.map(([label, value]) => `
@@ -2132,7 +2151,8 @@ vaultline-worker service status`;
         .concat((state.retentionPolicies || []).map(policy => `<option value="${escapeHtml(policy.id)}">${escapeHtml(policy.name)}</option>`))
         .join("");
       return `
-        <details class="form-section"><summary>Crear target manual</summary><div class="form-body">
+        <section id="manualCatalogCreate" class="manual-catalog-create" aria-labelledby="manualCatalogCreateTitle" hidden>
+          <h3 id="manualCatalogCreateTitle">Agregar destino</h3>
           <form id="manualTargetCreateForm">
             <div class="form-grid">
               <div class="field"><label for="manualCreateName">Nombre</label><input id="manualCreateName" required /></div>
@@ -2146,7 +2166,7 @@ vaultline-worker service status`;
             <div class="btn-row"><button type="submit" class="btn primary sm" id="manualCreateSubmit"${workerId ? "" : " disabled"}>Crear target</button></div>
             <div id="manualCreateError" class="form-error" role="alert" style="display:none;"></div>
           </form>
-        </div></details>`;
+        </section>`;
     }
 
     function currentManualDetailTargetId() {
@@ -2230,6 +2250,7 @@ vaultline-worker service status`;
             <div><dt>Subido por</dt><dd>${escapeHtml(version.uploader || "—")}</dd></div>
             <div><dt>Ticket</dt><dd>${escapeHtml(ticket || "—")}</dd></div>
             <div><dt>Archivo</dt><dd class="mono">${escapeHtml(version.filename)}</dd></div>
+            <div class="manual-snapshot-id"><dt>ID del snapshot de Restic</dt><dd class="mono">${escapeHtml(version.snapshot_id || "—")}</dd></div>
           </dl>
         </section>
         <section class="manual-snapshot-preview form-section"><h3>Contenido del respaldo</h3>
@@ -2718,20 +2739,27 @@ vaultline-worker service status`;
       return `<span class="pill ok">En cola</span> ${escapeHtml(label)} Job <span class="mono" data-manual-job-id="${escapeHtml(String(jobId))}">${escapeHtml(String(jobId))}</span>`;
     }
 
-    function manualTargetRowMarkup(target) {
-      const isAdmin = state.currentRole === "admin";
-      let grantSummary;
-      if (isAdmin) {
-        const [label, value] = manualGrantSummary(target);
-        grantSummary = Array.isArray(target.allowed_roles) ? `${label}: ${value}` : value;
-      }
+    function manualTargetCardMarkup(target, isAdmin) {
+      const [grantLabel, grantValue] = isAdmin ? manualGrantSummary(target, true) : [];
       return `
-        <tr class="manual-target-row${target.enabled ? "" : " manual-target-disabled"}" data-manual-target-id="${escapeHtml(target.id)}">
-          <td><a href="#/manualbackups/${encodeURIComponent(target.id)}">${escapeHtml(target.name)}</a></td>
-          <td>${manualTargetStatusPill(target)}</td>
-          ${isAdmin ? `<td class="mono">${escapeHtml(target.worker_id)}</td><td class="mono">${escapeHtml(target.storage_profile_id)}</td><td class="mono">${escapeHtml(target.retention_policy_id || "—")}</td><td class="mono">${escapeHtml(grantSummary)}</td>` : ""}
-          <td><button type="button" class="btn sm" data-manual-history="${escapeHtml(target.id)}">Historial</button></td>
-        </tr>`;
+        <li><a class="card manual-target-card" href="#/manualbackups/${encodeURIComponent(target.id)}">
+          <div class="manual-target-card-head">
+            <span class="title">${escapeHtml(target.name)}</span>
+            <span class="manual-target-arrow" aria-hidden="true">→</span>
+          </div>
+          <div>${manualTargetStatusPill(target)}</div>
+          ${isAdmin ? `<dl class="manual-target-card-meta">
+            <div><dt>Almacenamiento</dt><dd>${escapeHtml(manualStorageProfileName(target.storage_profile_id))}</dd></div>
+            <div><dt>Retención</dt><dd>${escapeHtml(manualRetentionPolicyName(target.retention_policy_id))}</dd></div>
+            <div><dt>${escapeHtml(grantLabel)}</dt><dd>${escapeHtml(grantValue)}</dd></div>
+          </dl>` : ""}
+        </a></li>`;
+    }
+
+    function manualCatalogStatus(count, total, isAdmin) {
+      if (!total) return isAdmin ? "Sin targets manuales" : "Sin targets manuales asignados";
+      if (!count) return "No hay destinos que coincidan con la búsqueda y el filtro.";
+      return count === 1 ? "1 destino" : `${count} destinos`;
     }
 
     async function reloadManualTargets() {
@@ -2743,7 +2771,7 @@ vaultline-worker service status`;
 
     function manualTargetUnavailableMarkup(isAdmin) {
       return `${manualDetailCrumbMarkup()}
-          <div class="helper" role="status">${isAdmin ? "Sin targets manuales" : "Sin targets manuales asignados"}</div>`;
+          <div class="helper" role="status">${manualCatalogStatus(0, 0, isAdmin)}</div>`;
     }
 
     async function renderManualSnapshotDetail(content, targetId, versionId, isAdmin) {
@@ -2754,28 +2782,26 @@ vaultline-worker service status`;
         content.innerHTML = manualTargetUnavailableMarkup(isAdmin);
         return;
       }
-      // Resolución acotada contra la lista confirmada existente (misma ruta
-      // GET de versiones, sin rutas nuevas); solo la solicitud actual escribe.
+      // Solo se solicita el snapshot confirmado seleccionado; no sus bytes.
       const seq = ++manualSnapshotDetailRequestSeq;
+      const isCurrent = () => seq === manualSnapshotDetailRequestSeq
+        && currentManualDetailTargetId() === String(targetId)
+        && currentManualDetailVersionId() === String(versionId);
       content.innerHTML = `${manualSnapshotDetailCrumbMarkup(target)}
         <div class="helper" role="status">Cargando snapshot…</div>`;
-      let response = null;
+      let version = null;
       try {
-        response = await apiGet(`/api/v1/manual-backup-targets/${encodeURIComponent(targetId)}/versions`);
+        version = await apiGet(`/api/v1/manual-backup-targets/${encodeURIComponent(targetId)}/versions/${encodeURIComponent(versionId)}`);
       } catch (error) {
-        if (error.message === "auth") return;
-        if (seq !== manualSnapshotDetailRequestSeq) return;
-        content.innerHTML = `${manualSnapshotDetailCrumbMarkup(target)}
-          <div class="helper" role="alert">No se pudo cargar el snapshot: ${escapeHtml(error.message)}</div>`;
-        return;
+        if (error.message === "auth" || !isCurrent()) return;
+        if (error.status !== 404) {
+          content.innerHTML = `${manualSnapshotDetailCrumbMarkup(target)}
+            <div class="helper" role="alert">No se pudo cargar el snapshot: ${escapeHtml(error.message)}</div>`;
+          return;
+        }
       }
-      if (seq !== manualSnapshotDetailRequestSeq) return;
-      if (currentManualDetailTargetId() !== String(targetId)
-        || currentManualDetailVersionId() !== String(versionId)) return;
-      const version = ((response && response.items) || []).find(
-        item => item && String(item.job_id) === String(versionId)
-      );
-      if (!version) {
+      if (!isCurrent()) return;
+      if (!version || String(version.job_id) !== String(versionId)) {
         // Miss acotado: sin lectura de bytes ni filtrado de datos; la vuelta
         // es el historial del destino.
         content.innerHTML = `${manualSnapshotDetailCrumbMarkup(target)}
@@ -2818,17 +2844,19 @@ vaultline-worker service status`;
             <div class="manual-detail-heading"><h2>${escapeHtml(target.name)}</h2>${manualTargetStatusPill(target)}</div>
             <p class="manual-detail-subtitle">Respaldos manuales de configuración</p>
           </div>
-          ${!settingsTab && canUpload ? '<button type="button" class="btn primary" id="manualNewVersionButton" aria-expanded="false" aria-controls="manualUploadDetails">+ Nueva versión</button>' : ""}
+          ${settingsTab
+            ? '<button type="submit" class="btn primary" id="manualEditSubmit" form="manualTargetEditForm">Guardar cambios</button>'
+            : canUpload ? '<button type="button" class="btn primary" id="manualNewVersionButton" aria-expanded="false" aria-controls="manualUploadDetails">+ Nueva versión</button>' : ""}
         </div>`;
       if (settingsTab) {
         // Pestaña Configuración: solo el panel de gestión (etiquetas legibles,
         // edición, retención y zona de eliminar con sus permisos existentes).
         // Sin historial, sin subida, sin región de estado y sin lecturas de
         // bytes; nada colapsado ni heredado del historial anterior.
-        content.innerHTML = `${manualDetailCrumbMarkup()}
+        content.innerHTML = `<div class="manual-settings-workspace">${manualDetailCrumbMarkup()}
           ${headingMarkup(true)}
           ${manualDetailTabsMarkup(target.id, true)}
-          ${manualTargetConfigMarkup(target)}`;
+          ${manualTargetConfigMarkup(target)}</div>`;
         bindManualDetail(target);
         return;
       }
@@ -3312,16 +3340,61 @@ vaultline-worker service status`;
         return;
       }
       manualSnapshotDetailRequestSeq += 1;
-      const rows = (state.manualTargets || []).map(manualTargetRowMarkup).join("")
-        || `<tr><td colspan="${isAdmin ? 7 : 3}" class="empty-state">${isAdmin ? "Sin targets manuales" : "Sin targets manuales asignados"}</td></tr>`;
+      const targets = state.manualTargets || [];
+      const cardsMarkup = items => items.map(target => manualTargetCardMarkup(target, isAdmin)).join("");
       content.innerHTML = `
-        <div class="page-header"><div><h2>Backups manuales</h2><div class="subtitle">Versiones guardadas manualmente por target, subidas como archivo o texto pegado</div></div></div>
+        <div class="page-header manual-catalog-header">
+          <div><h2 id="manualCatalogTitle">Targets manuales</h2><div class="subtitle">Abre un destino para ver su historial. Si está deshabilitado, el historial sigue disponible en solo lectura.</div></div>
+          ${isAdmin ? `<button type="button" class="btn primary" id="manualCatalogAdd" aria-expanded="false" aria-controls="manualCatalogCreate">+ Agregar destino</button>` : ""}
+        </div>
         ${isAdmin ? manualCreateFormMarkup() : ""}
-        <div class="page-header"><div><h2>Targets manuales</h2><div class="subtitle">Los targets deshabilitados conservan su historial en modo solo lectura; el detalle abre en su propia ruta</div></div></div>
-        <div class="table-wrap"><div class="sheet"><table class="table manual-targets-table" aria-label="Targets manuales">
-          <thead><tr><th>Nombre</th><th>Estado</th>${isAdmin ? "<th>Worker</th><th>Storage</th><th>Retencion</th><th>Acceso</th>" : ""}<th>Versiones</th></tr></thead>
-          <tbody>${rows}</tbody>
-        </table></div></div>`;
+        <section class="manual-catalog" aria-labelledby="manualCatalogTitle">
+          ${targets.length ? `<div class="manual-catalog-toolbar">
+            <div class="field manual-catalog-search"><label for="manualCatalogSearch">Buscar por nombre</label><input id="manualCatalogSearch" type="search" placeholder="Nombre del destino" /></div>
+            <div class="field"><label for="manualCatalogFilter">Estado</label><select id="manualCatalogFilter">
+              <option value="all">Todos</option><option value="enabled">Habilitados</option><option value="disabled">Deshabilitados</option>
+            </select></div>
+            <button type="button" class="btn secondary" id="manualCatalogReset">Limpiar filtros</button>
+          </div>` : ""}
+          <div class="helper" id="manualCatalogStatus" role="status">${manualCatalogStatus(targets.length, targets.length, isAdmin)}</div>
+          <ul id="manualCatalogCards" class="manual-catalog-grid" role="list" aria-labelledby="manualCatalogTitle">${cardsMarkup(targets)}</ul>
+        </section>`;
+
+      const search = document.getElementById("manualCatalogSearch");
+      if (search) {
+        const filter = document.getElementById("manualCatalogFilter");
+        const cards = document.getElementById("manualCatalogCards");
+        const status = document.getElementById("manualCatalogStatus");
+        const updateResults = () => {
+          const query = search.value.trim().toLowerCase();
+          const matches = targets.filter(target =>
+            target.name.toLowerCase().includes(query) &&
+            (filter.value === "all" || (target.enabled ? "enabled" : "disabled") === filter.value)
+          );
+          cards.innerHTML = cardsMarkup(matches);
+          const message = manualCatalogStatus(matches.length, targets.length, isAdmin);
+          if (status.textContent !== message) status.textContent = message;
+        };
+        search.addEventListener("input", updateResults);
+        filter.addEventListener("change", updateResults);
+        document.getElementById("manualCatalogReset").addEventListener("click", () => {
+          search.value = "";
+          filter.value = "all";
+          updateResults();
+          search.focus();
+        });
+      }
+
+      const addButton = document.getElementById("manualCatalogAdd");
+      if (addButton) {
+        const panel = document.getElementById("manualCatalogCreate");
+        addButton.addEventListener("click", () => {
+          panel.hidden = !panel.hidden;
+          addButton.setAttribute("aria-expanded", String(!panel.hidden));
+          if (!panel.hidden) document.getElementById("manualCreateName").focus();
+        });
+      }
+
       const createForm = document.getElementById("manualTargetCreateForm");
       if (createForm) {
         createForm.addEventListener("submit", async event => {
@@ -3361,13 +3434,6 @@ vaultline-worker service status`;
           }
         });
       }
-      const navigateToDetail = targetId => { window.location.hash = `#/manualbackups/${encodeURIComponent(targetId)}`; };
-      content.querySelectorAll("tr[data-manual-target-id]").forEach(row => {
-        row.addEventListener("click", event => {
-          if (event && event.target && event.target.closest && event.target.closest("a")) return;
-          navigateToDetail(row.dataset.manualTargetId);
-        });
-      });
     }
     // === End manual backups (T6) ===
 
@@ -8558,7 +8624,7 @@ docker compose up -d
     const JOBS_POLL_SLOW_MS = 2000;
     const JOBS_FILTER_DEBOUNCE_MS = 300;
     const JOB_COMMAND_OPTIONS = ["backup.run", "restore.run", "restore.dry_run", "retention.run", "snapshots.list", "snapshot.ls", "snapshot.dump", "snapshot.about", "stats.get", "storage.about", "inventory.refresh"];
-    const JOB_TRIGGER_OPTIONS = ["manual", "schedule", "automatic", "interactive"];
+    const JOB_TRIGGER_OPTIONS = ["manual", "manual_backups", "schedule", "automatic", "interactive"];
     const JOB_STATUS_OPTIONS = ["pending", "in_progress", "succeeded", "failed", "canceled", "unconfirmed"];
     let jobsPollTimer = null;
     let jobsPolling = false;

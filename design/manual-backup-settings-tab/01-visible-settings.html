@@ -56,12 +56,13 @@
 }
 *{box-sizing:border-box}
 body{margin:0;background:var(--background);color:var(--foreground);font:14px/1.5 var(--font-sans);color-scheme:dark}
-main{max-width:1100px;margin:auto;padding:clamp(16px,4vw,48px)}
+main{width:100%;padding:calc(var(--spacing)*6)}
 [hidden]{display:none!important}
 a{color:var(--foreground)}h1,h2,h3,p{margin:0}h1{font-size:clamp(26px,4vw,36px);overflow-wrap:anywhere}h2{font-size:20px}h3{font-size:16px}
 .muted,.crumb,small{color:var(--muted-foreground)}small{display:block}.crumb{display:inline-flex;padding:8px 0}
 :focus-visible{outline:2px solid var(--foreground);outline-offset:3px}
 .head,.actions,.tabs,.row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}.head{justify-content:space-between;margin:12px 0 18px}
+@media(max-width:760px){.head #save{width:100%;min-height:44px;justify-content:center}}
 .enabled{color:var(--success);margin-left:8px;font-size:13px}
 .tabs{border-bottom:1px solid var(--border);padding:0 0 8px;margin-bottom:24px}
 .btn,.tab{display:inline-flex;align-items:center;min-height:42px;gap:6px;border:1px solid var(--border);border-radius:var(--radius);padding:0 14px;font:inherit;text-decoration:none;cursor:pointer}
@@ -69,13 +70,26 @@ a{color:var(--foreground)}h1,h2,h3,p{margin:0}h1{font-size:clamp(26px,4vw,36px);
 .tab[aria-current=page]{outline:2px solid var(--foreground);outline-offset:2px}
 .panel,.entry{padding:16px;border:1px solid var(--border);border-radius:var(--radius);background:var(--card)}
 .panel{margin:14px 0 18px}.entry{margin:10px 0}.entry p{overflow-wrap:anywhere}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr));gap:16px;margin:16px 0}
+.about{margin:16px 0}.about div{display:grid;grid-template-columns:minmax(8rem,11rem) minmax(0,1fr);gap:12px;padding:8px 0;border-bottom:1px solid var(--border)}.about dt{color:var(--muted-foreground)}.about dd{margin:0;overflow-wrap:anywhere}
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;margin:16px 0}
+@media(max-width:640px){.grid,.about div{grid-template-columns:minmax(0,1fr)}.about div{gap:3px}}
 label{display:grid;gap:6px}input[type=text],select{font:inherit;background:var(--input);color:var(--foreground);border:1px solid var(--border);border-radius:var(--radius);padding:9px 10px;width:100%}
+.availability{display:flex;align-items:center;flex-wrap:wrap;column-gap:calc(var(--spacing)*4)}
+.availability small{max-inline-size:60ch}
+.switch{position:relative;display:inline-flex;width:fit-content;min-height:44px;align-items:center;gap:calc(var(--spacing)*3);cursor:pointer}
+.switch input{position:absolute;width:1px;height:1px;margin:0;clip-path:inset(50%)}
+.switch-track{display:inline-flex;align-items:center;flex:none;width:44px;height:24px;padding:3px;border:1px solid var(--muted-foreground);border-radius:999px;background:var(--muted);color:var(--foreground)}
+.switch-track::before{content:"";width:16px;height:16px;border-radius:50%;background:currentColor}
+.switch input:checked+.switch-track{justify-content:flex-end;border-color:var(--primary);background:var(--primary);color:var(--primary-foreground)}
+.switch input:focus-visible+.switch-track{outline:2px solid var(--foreground);outline-offset:3px}
+@media(forced-colors:active){.switch-track{forced-color-adjust:none;border-color:CanvasText;background:Canvas;color:CanvasText}.switch input:checked+.switch-track{border-color:Highlight;background:Highlight;color:HighlightText}}
+.retention{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:calc(var(--spacing)*3);margin-top:calc(var(--spacing)*4);padding-top:calc(var(--spacing)*4);border-top:1px solid var(--border)}
+.retention h4{margin:0 0 var(--spacing)}
 .danger{border-color:var(--destructive)}.danger-action{color:var(--destructive)}.actions{margin-top:16px}
 </style>
 <main>
 <a class="crumb" href="#historial">← Todos los destinos manuales</a>
-<header class="head"><div><div class="row"><h1>router-sede-norte</h1><span class="enabled">Habilitado</span></div><p class="muted">Respaldos manuales de configuración</p></div><button class="btn primary" id="upload" type="button">+ Nueva versión</button></header>
+<header class="head"><div><div class="row"><h1>router-sede-norte</h1><span class="enabled">Habilitado</span></div><p class="muted">Respaldos manuales de configuración</p></div><button class="btn primary" id="upload" type="button">+ Nueva versión</button><button class="btn primary" id="save" type="submit" form="settings-form" hidden>Guardar cambios</button></header>
 <nav class="tabs" aria-label="Secciones del destino">
   <a class="tab" id="history-tab" href="#historial">Historial</a><a class="tab settings-tab" id="settings-tab" href="#configuracion">Configuración</a>
 </nav>
@@ -83,13 +97,23 @@ label{display:grid;gap:6px}input[type=text],select{font:inherit;background:var(-
 <article class="entry"><small>2 dic 2026 · 16:42 · admin</small><p><strong>Actualización de DNS en la sede</strong></p><p class="muted">router-sede-norte.cfg · CHG-702</p></article>
 </section>
 <section id="settings" aria-labelledby="settings-title" hidden><h2 id="settings-title">Configuración del destino</h2><p class="muted">Administra los datos, el acceso y la retención de este respaldo manual.</p>
-<form class="panel" id="settings-form"><h3>Datos y acceso</h3><div class="grid">
+<form class="panel" id="settings-form"><h3>Datos y acceso</h3>
+<dl class="about"><div><dt>Almacenamiento</dt><dd>OCI</dd></div><div><dt>Retención</dt><dd>Mensual</dd></div><div><dt>Usuarios autorizados</dt><dd>operador-redes</dd></div></dl>
+<div class="grid">
 <label>Nombre <input type="text" value="router-sede-norte" required></label>
-<label>Almacenamiento <input type="text" value="OCI" readonly><small>No se puede cambiar después de crear el destino.</small></label>
+<label>Almacenamiento <input type="text" value="OCI" aria-describedby="storage-hint" disabled><small id="storage-hint">El perfil de almacenamiento no se puede cambiar después de crear el destino.</small></label>
 <label>Retención <select><option>Mensual</option><option>Sin política</option></select></label>
 <label>Usuarios autorizados <input type="text" value="operador-redes"><small>Separa los nombres con comas.</small></label>
-</div><label class="row"><input type="checkbox" checked> Habilitado</label>
-<div class="actions"><button class="btn primary">Guardar cambios</button><button class="btn" type="button">Ejecutar retención</button></div><p id="feedback" role="status"></p></form>
+</div>
+<div class="availability">
+<label class="switch">Habilitado <input type="checkbox" role="switch" aria-describedby="enabled-hint" checked><span class="switch-track" aria-hidden="true"></span></label>
+<small id="enabled-hint">Permite subir archivos o pegar configuraciones para crear nuevas versiones. El cambio se aplica al guardar.</small>
+</div>
+<p id="feedback" role="status"></p>
+<section class="retention" aria-labelledby="retention-title">
+<div><h4 id="retention-title">Retención manual</h4><small id="retention-help">Usa la política configurada. No se aplica automáticamente.</small></div>
+<button class="btn" type="button" aria-describedby="retention-help">Ejecutar retención</button>
+</section></form>
 <section class="panel danger" aria-labelledby="danger-title"><h3 id="danger-title">Eliminar destino</h3><p class="muted">No borra datos de Restic. Solo está disponible para destinos sin versiones confirmadas ni trabajos activos.</p><div class="actions"><button class="btn danger-action" type="button">Eliminar destino</button></div></section>
 </section>
 </main>
@@ -97,7 +121,7 @@ label{display:grid;gap:6px}input[type=text],select{font:inherit;background:var(-
 const byId=id=>document.getElementById(id);
 function route(){
  const settings=location.hash==='#configuracion';
- byId('history').hidden=settings;byId('settings').hidden=!settings;byId('upload').hidden=settings;
+ byId('history').hidden=settings;byId('settings').hidden=!settings;byId('upload').hidden=settings;byId('save').hidden=!settings;
  byId(settings?'history-tab':'settings-tab').removeAttribute('aria-current');
  byId(settings?'settings-tab':'history-tab').setAttribute('aria-current','page');
 }

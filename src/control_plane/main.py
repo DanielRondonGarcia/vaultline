@@ -24,6 +24,7 @@ from src.control_plane.application.services.manual_backup_download import (
     build_manual_backup_download_service,
 )
 from src.control_plane.auth import AuthService, ROLE_ADMIN, ROLE_OPERATOR, ROLE_VIEWER
+from src.control_plane.entra import ROOT as ENTRA_ROOT, handle_entra
 from src.control_plane.application.ports.ports import JOB_LISTING_SORT_KEYS
 from src.control_plane.application.services.backup_audit_exports import render_backup_audit_export
 from src.control_plane.application.services.control_plane_service import (
@@ -655,6 +656,8 @@ class ControlPlaneRequestHandler(ManualBackupTransferHTTPMixin, ManualBackupDown
         path = urlparse(self.path).path
         parts = self._path_parts(path)
         try:
+            if path == ENTRA_ROOT or path.startswith(ENTRA_ROOT + "/"):
+                return handle_entra(self, path, head_only)
             if path in ("/login", "/login/"):
                 return self._write_file(UI_ROOT / "login.html", "text/html; charset=utf-8", head_only=head_only)
             if path in ("/change-password", "/change-password/"):
@@ -1147,6 +1150,8 @@ class ControlPlaneRequestHandler(ManualBackupTransferHTTPMixin, ManualBackupDown
                 session = self._current_session()
                 if session is None:
                     return self._write_json(401, {"error": "authentication required"})
+                if session.get("provider") == "entra":
+                    return self._write_json(403, {"error": "Password managed by Microsoft Entra ID"})
                 updated_user = self._auth_service().change_password(
                     username=session["username"],
                     current_password=body.get("current_password", ""),
@@ -1164,6 +1169,9 @@ class ControlPlaneRequestHandler(ManualBackupTransferHTTPMixin, ManualBackupDown
                     extra_headers={"Set-Cookie": self._build_session_cookie(token)},
                 )
             if path == "/api/v1/auth/logout":
+                token = cookies.SimpleCookie(self.headers.get("Cookie", "")).get("cp_session")
+                if token and token.value.startswith("entra-"):
+                    self._auth_service().entra.logout(token.value)
                 return self._write_json(
                     200,
                     {"ok": True},
@@ -2285,6 +2293,10 @@ class ControlPlaneRequestHandler(ManualBackupTransferHTTPMixin, ManualBackupDown
         return self._write_json(202, {"ok": True})
 
     def log_message(self, format, *args):
+        # The HTTP parser can reject the request line before assigning path.
+        if ENTRA_ROOT in getattr(self, "requestline", "") or ENTRA_ROOT in getattr(self, "path", ""):
+            logger.info("%s - Entra authentication request", self.address_string())
+            return
         logger.info("%s - %s", self.address_string(), format % args)
 
     def _read_json_body(self):

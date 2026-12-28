@@ -1,0 +1,134 @@
+import json
+import os
+import socket
+import threading
+import time
+import unittest
+from http.server import ThreadingHTTPServer
+from types import SimpleNamespace
+from unittest.mock import patch, Mock
+from urllib.parse import parse_qs, urlsplit
+from uuid import uuid4
+
+import jwt
+import requests
+from cryptography.hazmat.primitives.asymmetric import rsa
+
+from src.control_plane.auth import AuthService, AuthUser
+from src.control_plane.main import ControlPlaneRequestHandler
+from src.control_plane.application.services.manual_backup_targets import ManualBackupTargetService
+
+TENANT, CLIENT, USER, GROUP = [str(uuid4()) for _ in range(4)]
+ROOT = "/api/v1/auth/entra"
+
+
+class EntraTests(unittest.TestCase):
+    def setUp(self):
+        self.env = patch.dict(os.environ, {
+            "CONTROL_PLANE_ENTRA_ENABLED": "true", "CONTROL_PLANE_PUBLIC_URL": "https://vault.example",
+            "CONTROL_PLANE_ENTRA_TENANT_ID": TENANT, "CONTROL_PLANE_ENTRA_CLIENT_ID": CLIENT,
+            "CONTROL_PLANE_ENTRA_CLIENT_SECRET": "test-credential", "CONTROL_PLANE_ENTRA_GROUPS": json.dumps({GROUP: "operator"}),
+        })
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), ControlPlaneRequestHandler)
+        self.auth = AuthService({"rescue": AuthUser("rescue", "testpw", "admin")}, b"test")
+        self.server.application = SimpleNamespace(auth_service=self.auth)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.base = "http://127.0.0.1:" + str(self.server.server_port)
+        self.key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+
+    def get(self, path, cookie=""):
+        return requests.get(self.base + path, headers={"Cookie": cookie}, allow_redirects=False, timeout=5)
+
+    def test_local_with_and_without_sso(self):
+        for enabled in ("true", "false"):
+            os.environ["CONTROL_PLANE_ENTRA_ENABLED"] = enabled
+            self.server.application.auth_service = AuthService(self.auth.users, b"test")
+            self.assertEqual(self.get(ROOT).json(), {"enabled": enabled == "true"})
+            result = requests.post(self.base + "/api/v1/auth/login", json={"username": "rescue", "password": "testpw"}, timeout=5)
+            self.assertEqual(result.json()["role"], "admin")
+            self.assertEqual(self.get("/api/v1/auth/me", "cp_session=" + result.cookies["cp_session"]).json()["username"], "rescue")
+
+    def login(self, invalid_signature=False, **changes):
+        start = self.get(ROOT + "/login")
+        self.assertEqual(start.status_code, 303)
+        params = parse_qs(urlsplit(start.headers["Location"]).query)
+        self.assertEqual(params["code_challenge_method"], ["S256"])
+        now = int(time.time())
+        claims = dict(iss=f"https://login.microsoftonline.com/{TENANT}/v2.0", aud=CLIENT, tid=TENANT,
+                      oid=USER, sub="subject", nonce=params["nonce"][0], groups=[GROUP], preferred_username="rescue",
+                      exp=now + 300, iat=now, nbf=now - 1, ver="2.0")
+        claims.update(changes)
+        token = jwt.encode(claims, self.key, algorithm="RS256", headers={"kid": "test"})
+        signing_key = rsa.generate_private_key(public_exponent=65537, key_size=2048) if invalid_signature else self.key
+        key = jwt.algorithms.RSAAlgorithm.to_jwk(signing_key.public_key(), as_dict=True)
+        path = ROOT + "/callback?code=sensitive-code&state=" + params["state"][0]
+        cookie = start.headers["Set-Cookie"].split(";")[0]
+        self.assertIn("Secure", start.headers["Set-Cookie"])
+        with patch("src.control_plane.entra.requests") as provider:
+            post, get = provider.post, provider.get
+            post.return_value = Mock(status_code=200, json=lambda: {"id_token": token})
+            get.return_value = Mock(status_code=200, json=lambda: {"keys": [dict(key, kid="test", use="sig")]})
+            with patch("src.control_plane.main.logger.info") as logs:
+                self.assertNotEqual(self.get(path).headers.get("Location"), "/")
+                result = self.get(path, cookie)
+                self.assertNotEqual(self.get(path, cookie).headers.get("Location"), "/")
+            self.assertTrue(logs.called)
+            self.assertNotIn("sensitive-code", str(logs.call_args_list))
+            post.assert_called_once()
+            self.assertIn("code_verifier", post.call_args.kwargs["data"])
+            return result
+
+    def test_mapped_identity_preserves_target_scope_and_logout(self):
+        result = self.login()
+        self.assertEqual(result.headers.get("Location"), "/")
+        cookie = "cp_session=" + result.cookies["cp_session"]
+        me = self.get("/api/v1/auth/me", cookie).json()
+        self.assertEqual(me["role"], "operator")
+        self.assertNotEqual(me["username"], "rescue")
+        target = SimpleNamespace(allowed_roles=None, allowed_usernames=["rescue"])
+        self.assertFalse(ManualBackupTargetService._is_member(target, me["username"], me["role"]))
+        target.allowed_roles = ["operator"]
+        self.assertTrue(ManualBackupTargetService._is_member(target, me["username"], me["role"]))
+        self.assertEqual(self.get("/api/v1/admin/users", cookie).status_code, 403)
+        requests.post(self.base + "/api/v1/auth/logout", headers={"Cookie": cookie}, json={}, timeout=5)
+        self.assertEqual(self.get("/api/v1/auth/me", cookie).status_code, 401)
+
+    def test_parser_error_redacts_callback_before_path_is_set(self):
+        with patch("src.control_plane.main.logger.info") as logs:
+            with socket.create_connection(self.server.server_address, timeout=5) as client:
+                client.sendall(b"GET /api/v1/auth/entra/callback?code=private-code&state=private-state HTTP/9.9\r\n\r\n")
+                with client.makefile("rb") as response:
+                    self.assertIn(b"505", response.read())
+            self.assertTrue(logs.called)
+            self.assertNotIn("private-code", str(logs.call_args_list))
+            self.assertNotIn("private-state", str(logs.call_args_list))
+
+    def test_wrong_state_never_exchanges_code(self):
+        start = self.get(ROOT + "/login")
+        cookie = start.headers["Set-Cookie"].split(";")[0]
+        with patch("src.control_plane.entra.requests") as provider:
+            result = self.get(ROOT + "/callback?code=test&state=wrong", cookie)
+            self.assertEqual(result.headers["Location"], "/login?entra=failed")
+            provider.post.assert_not_called()
+
+    def test_roles_and_ambiguous_mapping(self):
+        other = str(uuid4())
+        for role in ("viewer", "admin"):
+            os.environ["CONTROL_PLANE_ENTRA_GROUPS"] = json.dumps({GROUP: role, other: "operator"})
+            self.server.application.auth_service = AuthService(self.auth.users, b"test")
+            cookie = "cp_session=" + self.login().cookies["cp_session"]
+            self.assertEqual(self.get("/api/v1/auth/me", cookie).json()["role"], role)
+            self.assertNotIn("cp_session", self.login(groups=[GROUP, other]).cookies)
+
+    def test_denied_claims(self):
+        for changes in [{"groups": []}, {"tid": str(uuid4())}, {"aud": "other"}, {"iss": "other"},
+                        {"nonce": "other"}, {"exp": 1}, {"hasgroups": True}, {"groups": [str(uuid4())]},
+                        {"invalid_signature": True}]:
+            with self.subTest(changes=changes):
+                result = self.login(**changes)
+                self.assertNotIn("cp_session", result.cookies)
+                self.assertEqual(result.headers.get("Location"), "/login?entra=failed")

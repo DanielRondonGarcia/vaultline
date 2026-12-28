@@ -5,6 +5,46 @@ Este directorio contiene el despliegue **solo del Control Plane**.
 El Worker Agent se despliega por separado, junto con los servicios que se
 quieren backupear, en `deploy/worker/`.
 
+## Acceso local y Microsoft Entra ID (opcional)
+
+El formulario local sigue disponible en `/login`. Antes de habilitar SSO, prueba una cuenta
+administradora local de emergencia en una ventana privada. No cambies el volumen de datos.
+
+1. Publica el Control Plane mediante HTTPS. En el proxy, omite los parámetros de consulta
+   del registro de acceso a la ruta de retorno: incluyen un código temporal. No registres cookies.
+2. En Microsoft Entra, abre **Registros de aplicaciones → Nuevo registro** y selecciona solo
+   este directorio. Agrega una plataforma **Web** con la URI exacta
+   `https://vault.example.org/api/v1/auth/entra/callback` (sustituye el dominio).
+3. Copia los identificadores del directorio y de la aplicación. En **Certificados y secretos**,
+   genera un secreto e inyecta su **valor** como `CONTROL_PLANE_ENTRA_CLIENT_SECRET` desde
+   el gestor de secretos del despliegue. No lo incluyas en Git ni en capturas de Compose.
+4. En **Configuración de tokens → Agregar notificación de grupos**, incluye los grupos de
+   seguridad por ID en el token de identidad. Asigna los usuarios y copia los ID de objeto
+   de los grupos. Ejemplo de configuración para Compose (valores ficticios):
+
+```dotenv
+CONTROL_PLANE_PUBLIC_URL=https://vault.example.org
+CONTROL_PLANE_ENTRA_ENABLED=true
+CONTROL_PLANE_ENTRA_TENANT_ID=11111111-1111-4111-8111-111111111111
+CONTROL_PLANE_ENTRA_CLIENT_ID=22222222-2222-4222-8222-222222222222
+CONTROL_PLANE_ENTRA_GROUPS='{"33333333-3333-4333-8333-333333333333":"viewer","44444444-4444-4444-8444-444444444444":"operator","55555555-5555-4555-8555-555555555555":"admin"}'
+```
+
+Desde este directorio ejecuta `docker compose up -d --build --force-recreate control-plane`
+para la compilación local. Para GHCR usa una imagen que incluya esta función y ejecuta
+`docker compose -f docker-compose.ghcr.yml up -d --force-recreate control-plane`.
+Prueba el acceso local y el botón de Microsoft con usuarios de cada perfil y uno sin asignar.
+Sin un rol único, o si Entra omite la lista por exceso de grupos, se deniega el acceso.
+La identidad `entra:<tenant-id>:<object-id>` no hereda permisos por correo o nombre local.
+Para los destinos manuales, usa la autorización por perfil o el identificador completo.
+
+El flujo requiere una sola instancia: el estado temporal (5 minutos) y las sesiones de Entra
+residen en memoria. El cierre de sesión revoca la sesión de Vaultline, no la de Microsoft.
+Los grupos se evalúan al iniciar sesión; la sesión vence al expirar el token o el plazo local,
+lo que ocurra primero. Para recuperar acceso o invalidar todas las sesiones de Entra, configura
+`CONTROL_PLANE_ENTRA_ENABLED=false`, recrea el servicio e ingresa con la cuenta local.
+Los ensayos aislados con claves de prueba no sustituyen la validación en el directorio real.
+
 ## Archivos
 
 - `docker-compose.yml`: construye localmente la imagen dedicada de

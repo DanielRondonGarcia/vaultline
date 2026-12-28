@@ -427,6 +427,8 @@
 
 @media (max-width: 768px) {
   .sidebar { width: 56px; }
+  .sidebar-version { display: none; }
+  .sidebar-footer-row { justify-content: center; padding: 8px 0; }
   .sidebar .workspace span:last-child,
   .sidebar .section-label,
   .sidebar .item span:last-child { display: none; }

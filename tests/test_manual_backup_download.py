@@ -572,7 +572,7 @@ class ManualBackupDownloadServiceTests(ManualBackupDownloadFixture):
         for item in history:
             self.assertEqual(
                 set(item),
-                {"job_id", "filename", "uploader", "submitted_at", "confirmed_at", "change_ticket", "note"},
+                {"job_id", "filename", "uploader", "submitted_at", "confirmed_at", "change_ticket", "note", "snapshot_short_id"},
             )
 
     def test_history_uniform_miss_for_nonmember_absent_and_unknown_target(self):
@@ -978,6 +978,7 @@ class ManualBackupVersionDownloadHTTPTests(ManualBackupDownloadFixture):
         self.assertEqual(headers.get("Cache-Control"), "no-store")
         items = json.loads(raw)["items"]
         self.assertEqual([item["job_id"] for item in items], ["job-b", "job-a"])
+        self.assertEqual([item["snapshot_short_id"] for item in items], [SNAPSHOT_B[:8], SNAPSHOT_A[:8]])
         self.assertEqual(items[0]["uploader"], "operator1")
         self.assertEqual(items[0]["change_ticket"], "CHG-9")
         self.confirm_version(self.target, "job-pending", "pending.cfg", SNAPSHOT_A, confirmed=False)

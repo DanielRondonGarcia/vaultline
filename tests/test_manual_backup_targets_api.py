@@ -859,6 +859,7 @@ class ManualBackupTargetsRouteTestCase(unittest.TestCase):
         self.assert_role_response("GET", status_path, 200, {"status": "confirmed"}, actor="admin2")
         self.assert_role_response("GET", status_path, 200, {"status": None}, actor="viewer1")
         item = {
+            "snapshot_short_id": SNAPSHOT_ID[:8],
             "job_id": "confirmed-version", "filename": "edge-router.cfg", "uploader": "operator1",
             "submitted_at": f"{FIXED_NOW.isoformat()}Z", "confirmed_at": f"{FIXED_NOW.isoformat()}Z",
             "change_ticket": None, "note": None,

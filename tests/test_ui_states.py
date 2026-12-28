@@ -3853,6 +3853,12 @@ class SettingsUiAdjustmentsTests(unittest.TestCase):
             r"#settingsFormSave\[hidden\]\s*,\s*#settingsFormActions\[hidden\]\s*\{\s*display:\s*none\s*!important\s*;",
         )
 
+    def test_mobile_sidebar_footer_fits_the_collapsed_rail(self):
+        css = UI_APP_CSS_PATH.read_text(encoding="utf-8")
+        mobile = css.split("@media (max-width: 768px)")[-1]
+        self.assertRegex(mobile, r"\.sidebar-version\s*\{\s*display: none;")
+        self.assertRegex(mobile, r"\.sidebar-footer-row\s*\{[^}]*justify-content: center;[^}]*padding: 8px 0;")
+
     def test_settings_sidebar_link_is_pinned_after_operations_and_before_session(self):
         nav_items = re.search(r"const NAV_ITEMS = \[.*?\n    \];", self.source, re.S)
         renderer = re.search(r"function renderSidebar\(\) \{.*?\n    \}", self.source, re.S)

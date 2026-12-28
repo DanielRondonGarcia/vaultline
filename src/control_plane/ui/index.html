@@ -1948,6 +1948,7 @@ vaultline-worker service status`;
       const uploader = version && version.uploader ? String(version.uploader) : "";
       const ticket = version && version.change_ticket ? String(version.change_ticket) : "";
       const metaParts = [timestamp, uploader];
+      if (version.snapshot_short_id) metaParts.push("Snapshot " + version.snapshot_short_id);
       if (ticket) metaParts.push(ticket);
       // Un solo enlace por snapshot confirmado (S4): la vista y descarga del
       // contenido viven dentro de la ruta del snapshot, no aqui.

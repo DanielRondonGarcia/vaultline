@@ -1136,6 +1136,8 @@ return {catalog, historyView, enabledHistory, historyMarkup, snapshot, foreignTa
         history_markup = result["historyMarkup"]
         self.assertEqual(len(result["listEntries"]), 2)
         self.assertIn("deep-b.cfg", result["listEntries"][0])
+        self.assertIn("Snapshot " + SNAPSHOT_A[:8], result["listEntries"][0])
+        self.assertNotIn(SNAPSHOT_A, history_markup)
         self.assertIn("cambio ui-deeplink-job-2", result["listEntries"][0])
         self.assertIn("CHG-702", result["listEntries"][0])
         self.assertIn("deep-a.cfg", result["listEntries"][1])
@@ -3760,6 +3762,7 @@ class ManualBackupUIHistoryTests(ManualBackupUIFixture):
                     "filename",
                     "job_id",
                     "note",
+                    "snapshot_short_id",
                     "submitted_at",
                     "uploader",
                 ],

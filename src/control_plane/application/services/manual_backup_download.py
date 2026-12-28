@@ -254,10 +254,11 @@ class ManualBackupDownloadService:
 
     @staticmethod
     def _version_view(record: ManualBackupVersionRecord) -> Dict[str, Any]:
-        """Static metadata fields only: job identity, change metadata and names."""
+        """Expose only the eight-character Restic prefix in shared version metadata."""
         return {
             "job_id": record.job_id,
             "filename": record.filename,
+            "snapshot_short_id": record.snapshot_id[:8],
             "uploader": record.uploader_username,
             "submitted_at": record.submitted_at,
             "confirmed_at": record.confirmed_at,

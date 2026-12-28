@@ -1979,15 +1979,27 @@ vaultline-worker service status`;
       return `
         <section class="manual-upload-details form-section" id="manualUploadDetails" hidden><div class="manual-upload-panel-head"><h3>Subir nueva versión</h3><button type="button" class="btn sm" id="manualUploadClose">Cerrar</button></div>
           <form id="manualUploadForm">
-            <div class="form-grid">
-              <div class="field"><label for="manualUploadFile">Archivo exportado</label><input id="manualUploadFile" type="file" /></div>
-              <div class="field"><label for="manualPasteFilename">Nombre de archivo (para texto pegado)</label><input id="manualPasteFilename" placeholder="config.txt" /></div>
+            <div class="manual-source" role="radiogroup" aria-label="Origen del respaldo">
+              <label><input type="radio" name="manualSource" id="manualSourceFile" checked /> Archivo</label>
+              <label><input type="radio" name="manualSource" id="manualSourceText" /> Pegar texto</label>
+              <span class="hint">Máximo 16 MiB</span>
             </div>
-            <div class="field full"><label for="manualPasteText">O pega la configuracion</label><textarea id="manualPasteText" style="min-height:120px" placeholder="El contenido pegado se guarda como una version descargable"></textarea><div class="helper">Cuando la versión se confirme, podrás ver el texto o descargar el archivo original desde el historial.</div></div>
-            <div class="field full"><label for="manualNote">${MANUAL_NOTE_REQUIRED_LABEL}</label><textarea id="manualNote" required style="min-height:90px" placeholder="Ej.: actualicé los servidores DNS."></textarea><div class="helper">La nota se guarda con la versión; describe qué cambió.</div></div>
-            <div class="field full"><label for="manualChangeTicket">Change ticket (opcional)</label><input id="manualChangeTicket" placeholder="CHG-1234" /></div>
-            <div class="helper">Limite por envio: 16 MiB.</div>
-            <div class="btn-row"><button type="submit" class="btn primary sm" id="manualUploadSubmit">Subir version</button></div>
+            <div class="field manual-file-source">
+              <input id="manualUploadFile" type="file" aria-label="Archivo de configuración" />
+            </div>
+            <div class="manual-text-source">
+              <div class="field"><label for="manualPasteText">Configuración</label><textarea id="manualPasteText" rows="5" spellcheck="false" placeholder="Pega aquí la configuración"></textarea></div>
+              <div class="field"><label for="manualPasteFilename">Nombre del archivo (opcional)</label><input id="manualPasteFilename" placeholder="config.txt" /></div>
+            </div>
+            <div class="field"><label for="manualNote">${MANUAL_NOTE_REQUIRED_LABEL}</label><textarea id="manualNote" required rows="2" placeholder="Ej.: actualicé los servidores DNS."></textarea></div>
+            <div class="field" id="manualTicketField" hidden>
+              <label for="manualChangeTicket">Ticket de cambio (opcional)</label>
+              <input id="manualChangeTicket" placeholder="CHG-1234" />
+            </div>
+            <div class="manual-upload-actions">
+              <button type="button" class="btn sm" id="manualAddTicket" aria-controls="manualTicketField" aria-expanded="false">+ Añadir ticket</button>
+              <button type="submit" class="btn primary" id="manualUploadSubmit">Subir versión</button>
+            </div>
             <div id="manualUploadError" class="form-error" role="alert" style="display:none;"></div>
             <div id="manualUploadStatus" class="helper" role="status" aria-live="polite"></div>
           </form>
@@ -2399,7 +2411,7 @@ vaultline-worker service status`;
       if (!panel) return;
       if ("hidden" in panel) panel.hidden = false;
       if (trigger && typeof trigger.setAttribute === "function") trigger.setAttribute("aria-expanded", "true");
-      const firstField = panel.querySelector ? panel.querySelector("input") : null;
+      const firstField = panel.querySelector ? panel.querySelector("input:checked") : null;
       if (firstField && typeof firstField.focus === "function") firstField.focus();
       if (typeof panel.scrollIntoView === "function") panel.scrollIntoView({ block: "nearest" });
     }
@@ -2932,7 +2944,8 @@ vaultline-worker service status`;
           const ticket = emptyToNull(document.getElementById("manualChangeTicket").value);
           let bytes = null;
           let filename = "";
-          if (fileInput.files && fileInput.files.length) {
+          const useText = document.getElementById("manualSourceText")?.checked;
+          if (!useText && fileInput.files && fileInput.files.length) {
             const file = fileInput.files[0];
             // Techo 16 MiB rechazado antes de leer cuando el archivo reporta
             // su tamaño: nada enorme llega a consumir lectura (fallback
@@ -2942,11 +2955,11 @@ vaultline-worker service status`;
             }
             bytes = new Uint8Array(await file.arrayBuffer());
             filename = file.name;
-          } else if (paste.value.length) {
+          } else if (useText && paste.value.length) {
             bytes = new TextEncoder().encode(paste.value);
             filename = (pasteName && pasteName.value.trim()) || `manual-${target.name}`;
           } else {
-            throw new Error("Selecciona un archivo o pega la configuracion antes de subir.");
+            throw new Error(useText ? "Pega la configuración antes de subir." : "Selecciona un archivo antes de subir.");
           }
           if (bytes.length > MANUAL_BACKUP_MAX_BYTES) throw new Error(MANUAL_BACKUP_SIZE_MESSAGE);
           const result = await submitManualBackup(target.id, bytes, filename, ticket, note);
@@ -3228,6 +3241,20 @@ vaultline-worker service status`;
       }
       const form = document.getElementById("manualUploadForm");
       if (form) {
+        const addTicket = document.getElementById("manualAddTicket");
+        const ticketField = document.getElementById("manualTicketField");
+        if (addTicket && ticketField) {
+          const showTicket = visible => {
+            ticketField.hidden = !visible;
+            addTicket.hidden = visible;
+            addTicket.setAttribute("aria-expanded", String(visible));
+          };
+          addTicket.addEventListener("click", () => {
+            showTicket(true);
+            document.getElementById("manualChangeTicket").focus();
+          });
+          form.addEventListener("reset", () => showTicket(false));
+        }
         form.addEventListener("submit", event => {
           event.preventDefault();
           // Los fallos (validacion o transporte) se muestran inline; sin

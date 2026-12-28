@@ -897,6 +897,10 @@ return {catalog, historyView, enabledHistory, historyMarkup, snapshot, foreignTa
         self.assertIn('aria-controls="manualUploadDetails"', detail_markup)
         upload_panel = detail_markup[detail_markup.find('id="manualUploadDetails"'):detail_markup.find('id="manualTargetDetailHistory"')]
         self.assertNotIn("<summary", upload_panel)
+        self.assertIn('id="manualSourceFile" checked', upload_panel)
+        self.assertIn('id="manualSourceText"', upload_panel)
+        self.assertIn('id="manualTicketField" hidden', upload_panel)
+        self.assertIn('aria-controls="manualTicketField"', upload_panel)
         self.assertIn('id="manualUploadForm"', detail_markup)
         # Visible route-backed tab navigation under the heading (S1): the
         # default detail keeps Historial selected exclusively, and the white
@@ -2225,6 +2229,7 @@ elementsRegistry['manualSubmissionRefresh'] = fakeElement({
             "elementsRegistry['manualUploadStatus'] = fakeElement();",
             "elementsRegistry['manualUploadSubmit'] = fakeElement();",
             "elementsRegistry['manualUploadFile'] = fakeElement({ files: [] });",
+            "elementsRegistry['manualSourceText'] = fakeElement({ checked: true });",
             "elementsRegistry['manualPasteText'] = fakeElement({ value: 'set snmp community public' });",
             "elementsRegistry['manualPasteFilename'] = fakeElement({ value: 'pasted.cfg' });",
             "elementsRegistry['manualChangeTicket'] = fakeElement({ value: '' });",
@@ -3253,6 +3258,7 @@ return { error, status };
                     "elementsRegistry['manualNote'] = fakeElement({ value: '   ', focus: () => { noteFocused = true; } });",
                     "elementsRegistry['manualUploadSubmit'] = fakeElement();",
                     "elementsRegistry['manualUploadFile'] = fakeElement({ files: [] });",
+                    "elementsRegistry['manualSourceText'] = fakeElement({ checked: true });",
                     "elementsRegistry['manualPasteText'] = fakeElement({ value: 'set snmp community public' });",
                     "elementsRegistry['manualPasteFilename'] = fakeElement({ value: 'pasted.cfg' });",
                     "elementsRegistry['manualChangeTicket'] = fakeElement({ value: 'CHG-9' });",
@@ -3296,7 +3302,8 @@ return { error, status };
                     "elementsRegistry['manualUploadError'] = fakeElement();",
                     "elementsRegistry['manualUploadStatus'] = fakeElement();",
                     "elementsRegistry['manualUploadSubmit'] = fakeElement();",
-                    "elementsRegistry['manualUploadFile'] = fakeElement({ files: [] });",
+                    "elementsRegistry['manualUploadFile'] = fakeElement({ files: [{ name: 'inactive.cfg', arrayBuffer: () => { throw Error('Inactive file read'); } }] });",
+                    "elementsRegistry['manualSourceText'] = fakeElement({ checked: true });",
                     "elementsRegistry['manualPasteText'] = fakeElement({ value: 'set service dns forwarder address 10.0.0.1' });",
                     "elementsRegistry['manualPasteFilename'] = fakeElement({ value: 'pasted.cfg' });",
                     "elementsRegistry['manualChangeTicket'] = fakeElement({ value: 'CHG-42' });",
@@ -3416,6 +3423,7 @@ return { error, status };
                     "const resetsAfterUpload = resetCount;",
                     "// 3) Gate released: a new submit posts again.",
                     "elementsRegistry['manualUploadFile'] = fakeElement({ files: [] });",
+                    "elementsRegistry['manualSourceText'] = fakeElement({ checked: true });",
                     "elementsRegistry['manualPasteText'] = fakeElement({ value: 'set snmp community public' });",
                     "elementsRegistry['manualPasteFilename'] = fakeElement({ value: 'pasted.cfg' });",
                     "await handleManualUploadSubmit(state.manualTargets[0]);",
@@ -3487,6 +3495,7 @@ return { error, status };
                     "elementsRegistry['manualUploadStatus'] = fakeElement();",
                     "elementsRegistry['manualUploadSubmit'] = fakeElement({ innerHTML: 'Subir version', disabled: false });",
                     "elementsRegistry['manualUploadFile'] = fakeElement({ files: [] });",
+                    "elementsRegistry['manualSourceText'] = fakeElement({ checked: true });",
                     "elementsRegistry['manualPasteText'] = fakeElement({ value: 'config del destino a' });",
                     "elementsRegistry['manualPasteFilename'] = fakeElement({ value: 'a.cfg' });",
                     "elementsRegistry['manualChangeTicket'] = fakeElement({ value: '' });",
@@ -3559,6 +3568,7 @@ return { error, status };
                     "elementsRegistry['manualUploadStatus'] = fakeElement();",
                     "elementsRegistry['manualUploadSubmit'] = fakeElement({ innerHTML: 'Subir version', disabled: false });",
                     "elementsRegistry['manualUploadFile'] = fakeElement({ files: [] });",
+                    "elementsRegistry['manualSourceText'] = fakeElement({ checked: true });",
                     "elementsRegistry['manualPasteText'] = fakeElement({ value: 'config a conservar' });",
                     "elementsRegistry['manualPasteFilename'] = fakeElement({ value: 'kept.cfg' });",
                     "elementsRegistry['manualChangeTicket'] = fakeElement({ value: '' });",

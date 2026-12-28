@@ -1466,6 +1466,37 @@ details.form-section[open] > .form-body { border-top: 1px solid var(--border); p
 }
 .manual-upload-panel-head h3 { margin: 0; font-size: 14px; }
 .manual-upload-panel-head .btn { flex: 0 0 auto; }
+#manualUploadForm, .manual-text-source {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+}
+.manual-source, .manual-upload-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.manual-source label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  font-size: 13px;
+  cursor: pointer;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+.manual-source label:has(:checked) { border-color: var(--foreground); }
+.manual-source input { margin: 0; accent-color: var(--foreground); }
+.manual-source .hint { color: var(--muted-foreground); font-size: 12px; }
+#manualUploadForm [hidden],
+#manualUploadForm:has(#manualSourceFile:checked) .manual-text-source,
+#manualUploadForm:has(#manualSourceText:checked) .manual-file-source { display: none; }
+#manualUploadSubmit { margin-left: auto; }
+#manualUploadStatus:empty { display: none; }
+#manualNote { font-family: var(--font-sans); }
+
 /* Descarga como boton secundario coherente (enlace <a> sin estilo por defecto). */
 a.btn {
   background: var(--secondary);

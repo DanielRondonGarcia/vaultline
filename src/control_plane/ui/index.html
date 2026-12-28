@@ -10601,6 +10601,30 @@ docker compose up -d
       if (control) control.focus();
     }
 
+    function bindEntraCallback(fields, copy, hint, publicUrl) {
+      const normalize = value => value.trim().replace(/\/+$/, "");
+      const valid = value => {
+        if (!/^https?:\/\/[\w.-]+(:\d+)?$/.test(value)) return false;
+        try { return Boolean(new URL(value).hostname); }
+        catch { return false; }
+      };
+      const configured = normalize(publicUrl || "");
+      const detected = valid(configured) ? configured : window.location.origin;
+      fields.origin.placeholder = detected;
+      const defaultOrigin = valid(detected) && detected.startsWith("https://") ? detected : "";
+      if (!fields.origin.value) fields.origin.value = defaultOrigin;
+      fields.origin.oninput = () => {
+        const value = fields.origin.value.trim();
+        const base = value ? normalize(value) : detected;
+        // Browser origins can include IPv6 literals, supported for preview only.
+        copy.disabled = !valid(base) && (value !== "" || !/^https?:\/\//.test(detected));
+        fields.callback.value = copy.disabled ? "" : base + "/api/v1/auth/entra/callback";
+        hint.hidden = copy.disabled || (valid(base) && base.startsWith("https://"));
+      };
+      fields.origin.oninput();
+      return () => fields.origin.value.trim() || defaultOrigin;
+    }
+
     async function loadEntraSettings(panel) {
       const path = "/api/v1/settings/entra";
       panel.dataset.loaded = "true";
@@ -10617,7 +10641,6 @@ docker compose up -d
         ["operator", "Operador", "Vaultline.Operator", "Ejecuta operaciones y sube versiones a los destinos permitidos."],
         ["admin", "Administrador", "Vaultline.Admin", "Control total, incluidos usuarios, secretos y configuración de SSO."]
       ];
-      const values = (kind, role) => escapeHtml(Object.keys(config[kind]).filter(k => config[kind][k] === role).join(", "));
       panel.innerHTML = `
         <form id="entraForm" autocomplete="off">
           <div class="entra-heading">
@@ -10625,6 +10648,7 @@ docker compose up -d
             <button class="btn primary" type="submit">Guardar SSO</button>
           </div>
           <div role="status" aria-live="polite"></div>
+          <div id="entraReview" role="alert" hidden>SSO desactivado: revisa las asignaciones anteriores en Entra y asigna los roles fijos antes de volver a activarlo.</div>
           ${config.forced ? '<div role="alert">Modo de recuperación activo. Solo se permite el acceso local.</div>' : ""}
           <div class="entra-columns">
             <div class="settings-card">
@@ -10641,23 +10665,22 @@ docker compose up -d
                 <li>En <a href="https://entra.microsoft.com/" target="_blank" rel="noopener noreferrer">Microsoft Entra</a>, abre <strong>Registros de aplicaciones</strong>. Registra Vaultline para un solo directorio.</li>
                 <li>En <strong>Autenticación → Web</strong>, agrega esta URI de redirección:</li>
               </ol>
-              <div class="entra-copy"><input aria-label="URI de redirección" readonly name="callback" placeholder="Primero indica la URL pública"><button type="button" class="btn sm">Copiar</button></div>
+              <div class="entra-copy"><input aria-label="URI de redirección" readonly name="callback" placeholder="Revisa la URL pública"><button type="button" class="btn sm">Copiar</button></div>
+              <small class="entra-preview" hidden>Solo vista previa. Para activar SSO, usa una URL pública HTTPS.</small>
               <ol start="3">
                 <li>Copia los dos ID de <strong>Información general</strong>. En <strong>Certificados y secretos</strong>, crea un secreto y pega su <strong>valor</strong>, no su ID.</li>
-                <li>En <strong>Roles de aplicación</strong>, crea los valores que usarás para usuarios y grupos. En <strong>Aplicaciones empresariales → Usuarios y grupos</strong>, asígnalos a las personas correspondientes.</li>
+                <li>En <strong>Roles de aplicación</strong>, crea los tres roles de abajo para usuarios y grupos. En <strong>Aplicaciones empresariales → Vaultline → Usuarios y grupos</strong>, asigna un solo rol a cada usuario o grupo.</li>
                 <li>Activa SSO, guarda y prueba el acceso en una ventana privada sin cerrar tu sesión local.</li>
               </ol>
             </div>
           </div>
-          <div class="entra-heading"><h3>Asignaciones de Entra</h3><button type="button" class="btn sm" id="entraDefaults">Usar roles sugeridos</button></div>
-          <div class="helper">Escribe el valor exacto del rol de aplicación o el ID de objeto del grupo. Separa varias entradas con comas. Sin coincidencias o con perfiles distintos, se deniega el acceso.</div>
-          <div class="entra-profiles">${profiles.map(([role, label, sample, help]) => `
+          <h3>Roles de aplicación de Entra</h3>
+          <div class="helper">Copia cada nombre en el campo <strong>Valor</strong> de Entra. Respeta las mayúsculas. Vaultline solo permite el acceso con un único perfil reconocido.</div>
+          <div class="entra-profiles">${profiles.map(([, label, sample, help]) => `
             <div class="settings-card">
               <h3>${label}</h3><div class="helper">${help}</div>
-              <div class="field"><label for="role-${role}">Roles de aplicación</label><input id="role-${role}" placeholder="${sample}" value="${values("app_roles", role)}"></div>
-              <div class="field"><label for="group-${role}">Grupos (ID de objeto)</label><input id="group-${role}" placeholder="GUID del grupo" value="${values("groups", role)}"></div>
+              <div class="entra-copy"><input aria-label="Valor en Entra: ${label}" readonly value="${sample}"><button type="button" class="btn sm" aria-label="Copiar ${sample}">Copiar</button></div>
             </div>`).join("")}</div>
-          <div class="helper"><strong>Ejemplo:</strong> asigna <code>Vaultline.Reader</code> en Entra y escribe ese valor en Lector. Para usar grupos, agrega la notificación <code>groups</code> al token de identidad en Configuración de tokens.</div>
         </form>`;
       const form = panel.querySelector("form");
       const fields = form.elements;
@@ -10667,6 +10690,7 @@ docker compose up -d
         status.style.color = error ? "var(--destructive)" : "var(--success)";
       };
       const refresh = () => {
+        form.querySelector("#entraReview").hidden = !config.requires_review;
         fields.secret.value = "";
         fields.secret.placeholder = config.has_secret ? "Guardado · deja en blanco para conservarlo" : "Pega el valor del secreto";
         fields.clear.checked = false;
@@ -10674,40 +10698,22 @@ docker compose up -d
       };
       refresh();
       const copy = form.querySelector(".entra-copy button");
-      fields.origin.oninput = () => {
-        const url = fields.origin.value.trim().replace(/\/+$/, "");
-        copy.disabled = !/^https:\/\/[\w.-]+(:\d+)?$/.test(url);
-        fields.callback.value = copy.disabled ? "" : url + "/api/v1/auth/entra/callback";
-      };
-      fields.origin.oninput();
-      copy.onclick = async () => {
-        try { await navigator.clipboard.writeText(fields.callback.value); notify("URI copiada."); }
-        catch { fields.callback.select(); notify("Copia la URI seleccionada con Ctrl+C."); }
-      };
-      form.querySelector("#entraDefaults").onclick = () => {
-        for (const [role, , sample] of profiles) fields["role-" + role].value ||= sample;
-        notify("Se completaron los roles vacíos. Revisa los permisos antes de guardar.");
-      };
-      const mappings = prefix => {
-        const result = Object.create(null);
-        for (const [role] of profiles) {
-          for (const part of fields[prefix + role].value.split(",")) {
-            const key = part.trim();
-            if (!key) continue;
-            if (key in result) throw new Error("Cada valor debe asignarse a un único perfil.");
-            result[key] = role;
-          }
-        }
-        return result;
-      };
+      const getOrigin = bindEntraCallback(fields, copy, form.querySelector(".entra-preview"), state.settings?.control_plane_public_url);
+      for (const row of form.querySelectorAll(".entra-copy")) {
+        const input = row.querySelector("input");
+        row.querySelector("button").onclick = async () => {
+          try { await navigator.clipboard.writeText(input.value); notify(input === fields.callback ? "URI copiada." : "Rol copiado."); }
+          catch { input.select(); notify("Copia el valor seleccionado con Ctrl+C."); }
+        };
+      }
       form.onsubmit = async event => {
         event.preventDefault();
         const save = form.querySelector('[type="submit"]');
         if (save.disabled) return;
         try {
-          const body = { revision: config.revision, enabled: fields.enabled.checked, origin: fields.origin.value,
+          const body = { revision: config.revision, enabled: fields.enabled.checked, origin: getOrigin(),
             client: fields.client.value, tenant: fields.tenant.value, secret: fields.secret.value,
-            clear_secret: fields.clear.checked, groups: mappings("group-"), app_roles: mappings("role-") };
+            clear_secret: fields.clear.checked };
           if (body.clear_secret && body.secret) throw new Error("Elige reemplazar o eliminar el secreto, no ambas acciones.");
           save.disabled = true;
           config = await apiPatch(path, body);

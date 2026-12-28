@@ -10,16 +10,16 @@ quieren backupear, en `deploy/worker/`.
 El formulario local sigue disponible en `/login`. Antes de habilitar SSO, prueba una cuenta
 administradora local de emergencia en una ventana privada. No cambies el volumen de datos.
 
-En **Settings → Identidad y acceso**, un administrador puede guardar el proveedor, el secreto
-y las asignaciones sin reiniciar el servicio. La configuración guardada en SQLite tiene prioridad
+En **Settings → Identidad y acceso**, un administrador puede guardar el proveedor y el secreto
+sin reiniciar el servicio. La configuración guardada en SQLite tiene prioridad
 sobre las variables de entorno. El secreto se cifra con la clave del Control Plane y no se devuelve
 al navegador. Conserva la clave junto con el respaldo protegido de la base de datos.
 
-Como alternativa a los grupos, en **Roles de aplicación** crea roles para usuarios y grupos
-con valores como `Vaultline.Reader`, `Vaultline.Operator` y `Vaultline.Admin`. En **Aplicaciones
-empresariales → Usuarios y grupos**, asigna cada rol. En Vaultline introduce los valores exactos
-del token `roles` en Lector, Operador o Administrador. El botón de sugerencias no crea roles
-en Microsoft. Si se reciben varios perfiles distintos se deniega el acceso.
+Vaultline solo reconoce tres valores de rol de aplicación: `Vaultline.Reader` (lector),
+`Vaultline.Operator` (operador) y `Vaultline.Admin` (administrador). No usa IDs de grupo.
+Si guardaste asignaciones distintas en SQLite, SSO queda desactivado hasta que revises
+los roles en Entra y lo actives de nuevo. Si usas variables de entorno, retira
+`CONTROL_PLANE_ENTRA_GROUPS` y configura los roles en Entra antes de actualizar.
 
 1. Publica el Control Plane mediante HTTPS. En el proxy, omite los parámetros de consulta
    del registro de acceso a la ruta de retorno: incluyen un código temporal. No registres cookies.
@@ -29,29 +29,29 @@ en Microsoft. Si se reciben varios perfiles distintos se deniega el acceso.
 3. Copia los identificadores del directorio y de la aplicación. En **Certificados y secretos**,
    genera un secreto e inyecta su **valor** como `CONTROL_PLANE_ENTRA_CLIENT_SECRET` desde
    el gestor de secretos del despliegue. No lo incluyas en Git ni en capturas de Compose.
-4. En **Configuración de tokens → Agregar notificación de grupos**, incluye los grupos de
-   seguridad por ID en el token de identidad. Asigna los usuarios y copia los ID de objeto
-   de los grupos. Ejemplo de configuración para Compose (valores ficticios):
+4. En **Registros de aplicaciones → Vaultline → Roles de aplicación**, crea los tres roles
+   para usuarios y grupos. Copia cada **Valor** desde Vaultline, respetando las mayúsculas.
+5. En **Aplicaciones empresariales → Vaultline → Usuarios y grupos**, asigna el rol
+   correspondiente a cada usuario o grupo. Ejemplo para Compose (valores ficticios):
 
 ```dotenv
 CONTROL_PLANE_PUBLIC_URL=https://vault.example.org
 CONTROL_PLANE_ENTRA_ENABLED=true
 CONTROL_PLANE_ENTRA_TENANT_ID=11111111-1111-4111-8111-111111111111
 CONTROL_PLANE_ENTRA_CLIENT_ID=22222222-2222-4222-8222-222222222222
-CONTROL_PLANE_ENTRA_GROUPS='{"33333333-3333-4333-8333-333333333333":"viewer","44444444-4444-4444-8444-444444444444":"operator","55555555-5555-4555-8555-555555555555":"admin"}'
 ```
 
 Desde este directorio ejecuta `docker compose up -d --build --force-recreate control-plane`
 para la compilación local. Para GHCR usa una imagen que incluya esta función y ejecuta
 `docker compose -f docker-compose.ghcr.yml up -d --force-recreate control-plane`.
 Prueba el acceso local y el botón de Microsoft con usuarios de cada perfil y uno sin asignar.
-Sin un rol único, o si Entra omite la lista por exceso de grupos, se deniega el acceso.
+Si el token no incluye exactamente un perfil reconocido en `roles`, se deniega el acceso.
 La identidad `entra:<tenant-id>:<object-id>` no hereda permisos por correo o nombre local.
 Para los destinos manuales, usa la autorización por perfil o el identificador completo.
 
 El flujo requiere una sola instancia: el estado temporal (5 minutos) y las sesiones de Entra
 residen en memoria. El cierre de sesión revoca la sesión de Vaultline, no la de Microsoft.
-Los grupos se evalúan al iniciar sesión; la sesión vence al expirar el token o el plazo local,
+Los roles se evalúan al iniciar sesión; la sesión vence al expirar el token o el plazo local,
 lo que ocurra primero. Para recuperar acceso o invalidar todas las sesiones de Entra, configura
 `CONTROL_PLANE_ENTRA_FORCE_LOCAL=true`, recrea el servicio e ingresa con la cuenta local.
 Esta opción prevalece sobre la interfaz hasta que la retires y vuelvas a crear el servicio.

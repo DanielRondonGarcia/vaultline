@@ -1,7 +1,6 @@
 """Optional, single-tenant Microsoft Entra authorization-code flow."""
 import base64
 import hashlib
-import json
 import os
 import secrets
 import threading
@@ -15,6 +14,7 @@ import requests
 
 ROOT = "/api/v1/auth/entra"
 FLOW_COOKIE = "__Host-vl-flow"
+APP_ROLES = {"Vaultline.Reader": "viewer", "Vaultline.Operator": "operator", "Vaultline.Admin": "admin"}
 
 
 class Entra:
@@ -24,13 +24,11 @@ class Entra:
         self.lock = threading.Lock()
         self.pending = {}
         self.sessions = {}
-        self.app_roles = {}
         if config is not None:
             if config["enabled"]:
                 self.tenant, self.client, self.secret = config["tenant"], config["client"], config["secret"]
                 self.redirect = config["origin"] + ROOT + "/callback"
                 self.authority = "https://login.microsoftonline.com/" + self.tenant
-                self.roles, self.app_roles = config["groups"], config["app_roles"]
                 self.enabled = True
             return
         if os.getenv("CONTROL_PLANE_ENTRA_ENABLED", "").lower() != "true":
@@ -45,11 +43,7 @@ class Entra:
                 return
             self.redirect = "https://" + origin.netloc + ROOT + "/callback"
             self.authority = "https://login.microsoftonline.com/" + self.tenant
-            groups = json.loads(os.environ["CONTROL_PLANE_ENTRA_GROUPS"])
-            if not isinstance(groups, dict) or not groups:
-                return
-            self.roles = {str(UUID(k)): v for k, v in groups.items()}
-            self.enabled = all(role in ("viewer", "operator", "admin") for role in self.roles.values())
+            self.enabled = True
         except (KeyError, ValueError):
             return  # A broken SSO configuration must not block emergency local access.
 
@@ -95,13 +89,11 @@ class Entra:
         claims = jwt.decode(raw, jwt.PyJWK.from_dict(key, algorithm="RS256").key, algorithms=["RS256"],
                             issuer=issuer, audience=self.client,
                             options={"strict_aud": True, "require": ["exp", "nbf", "iat", "sub"]})
-        groups, roles = claims.get("groups", []), claims.get("roles", [])
+        roles = claims.get("roles", [])
         if (claims["tid"] != self.tenant or claims["ver"] != "2.0" or claims["nonce"] != nonce
-                or not claims["sub"] or not isinstance(groups, list) or not isinstance(roles, list)
-                or (self.roles and ("hasgroups" in claims or "groups" in claims.get("_claim_names", {})))):
+                or not claims["sub"] or not isinstance(roles, list) or not all(isinstance(r, str) for r in roles)):
             raise ValueError
-        matched = {self.roles[g] for g in groups if g in self.roles}
-        matched.update(self.app_roles[r] for r in roles if r in self.app_roles)
+        matched = {APP_ROLES[r] for r in roles if r in APP_ROLES}
         role, = matched
         username = f"entra:{self.tenant}:{UUID(claims['oid'])}"
         if username in users:

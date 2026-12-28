@@ -3100,6 +3100,50 @@ process.stdout.write(JSON.stringify({ cases, success }));
         self.assertIsNotNone(workers)
         self.assertIn("openRenewWorkerModal(btn.dataset.renewEnrollment)", workers.group(0))
 
+    @unittest.skipUnless(shutil.which("node"), "Node.js required")
+    def test_entra_callback_preview(self):
+        helper = re.search(r"function bindEntraCallback\(.*?\n    \}", self.source, re.S)
+        self.assertIsNotNone(helper)
+        script = helper.group(0) + """
+        const assert = require("node:assert/strict");
+        const window = { location: new URL("http://127.0.0.1:18470/#/settings") };
+        const fields = { origin: { value: "" }, callback: {} }, copy = {}, hint = {};
+        function expect(base) {
+          assert.equal(fields.callback.value, base + "/api/v1/auth/entra/callback");
+          assert.equal(copy.disabled, false);
+          assert.equal(hint.hidden, base.startsWith("https:"));
+        }
+        bindEntraCallback(fields, copy, hint, "");
+        expect("http://127.0.0.1:18470");
+        assert.equal(fields.origin.value, "");
+        fields.origin.value = "https://public.example:8443/";
+        fields.origin.oninput();
+        expect("https://public.example:8443");
+        fields.origin.value = "https://public.example/path";
+        fields.origin.oninput();
+        assert.equal(copy.disabled, true);
+        assert.equal(fields.callback.value, "");
+        fields.origin.value = "";
+        fields.origin.oninput();
+        expect("http://127.0.0.1:18470");
+        window.location = new URL("http://[::1]:18470/#/settings");
+        const getOrigin = bindEntraCallback(fields, copy, hint, "");
+        expect("http://[::1]:18470");
+        assert.equal(getOrigin(), "");
+        bindEntraCallback(fields, copy, hint, "https://global.example/");
+        expect("https://global.example");
+        assert.equal(fields.origin.value, "https://global.example");
+        fields.origin.value = "https://saved.example";
+        bindEntraCallback(fields, copy, hint, "https://global.example/");
+        expect("https://saved.example");
+        """
+        subprocess.run(["node", "-e", script], check=True)
+
+    def test_entra_roles_are_fixed(self):
+        self.assertNotIn("entraDefaults", self.source)
+        self.assertNotIn("GUID del grupo", self.source)
+        self.assertIn('readonly value="${sample}"', self.source)
+
     def test_settings_submenus_group_options_and_switch_panels_accessibly(self):
         for marker in (
             'role="tablist" aria-label="Secciones de configuración"',

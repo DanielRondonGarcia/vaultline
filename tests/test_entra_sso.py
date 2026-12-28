@@ -1,4 +1,3 @@
-import json
 import os
 import socket
 import tempfile
@@ -31,9 +30,10 @@ class EntraTests(unittest.TestCase):
         self.env = patch.dict(os.environ, {
             "CONTROL_PLANE_ENTRA_ENABLED": "true", "CONTROL_PLANE_PUBLIC_URL": "https://vault.example",
             "CONTROL_PLANE_ENTRA_TENANT_ID": TENANT, "CONTROL_PLANE_ENTRA_CLIENT_ID": CLIENT,
-            "CONTROL_PLANE_ENTRA_CLIENT_SECRET": "test-credential", "CONTROL_PLANE_ENTRA_GROUPS": json.dumps({GROUP: "operator"}),
+            "CONTROL_PLANE_ENTRA_CLIENT_SECRET": "test-credential",
         })
         self.env.start()
+        os.environ.pop("CONTROL_PLANE_ENTRA_GROUPS", None)
         self.addCleanup(self.env.stop)
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), ControlPlaneRequestHandler)
         self.auth = AuthService({"rescue": AuthUser("rescue", "testpw", "admin")}, b"test")
@@ -63,7 +63,7 @@ class EntraTests(unittest.TestCase):
         self.assertEqual(params["code_challenge_method"], ["S256"])
         now = int(time.time())
         claims = dict(iss=f"https://login.microsoftonline.com/{TENANT}/v2.0", aud=CLIENT, tid=TENANT,
-                      oid=USER, sub="subject", nonce=params["nonce"][0], groups=[GROUP], preferred_username="rescue",
+                      oid=USER, sub="subject", nonce=params["nonce"][0], roles=["Vaultline.Operator"], preferred_username="rescue",
                       exp=now + 300, iat=now, nbf=now - 1, ver="2.0")
         claims.update(changes)
         token = jwt.encode(claims, self.key, algorithm="RS256", headers={"kid": "test"})
@@ -129,7 +129,10 @@ class EntraTests(unittest.TestCase):
             self.assertEqual(self.get(url, reader["Cookie"]).status_code, 403)
             config = self.get(url, admin["Cookie"]).json()
             self.assertNotIn("secret", config)
-            config.update(secret="lab-secret", app_roles={"Vaultline.Reader": "viewer"})
+            self.assertNotIn("groups", config)
+            self.assertEqual(config["app_roles"], {"Vaultline.Reader": "viewer", "Vaultline.Operator": "operator", "Vaultline.Admin": "admin"})
+            config.pop("app_roles")
+            config.update(secret="lab-secret")
             self.assertEqual(save(config, reader).status_code, 403)
             result = save(config)
             self.assertEqual(result.status_code, 200, result.text)
@@ -139,7 +142,7 @@ class EntraTests(unittest.TestCase):
             self.assertNotIn("lab-secret", repo.get_entra())
             self.assertEqual(save(config).status_code, 409)
             for bad in ({"clear_secret": True, "secret": "replacement"}, {"clear_secret": "false"},
-                        {"groups": {"bad": "admin"}}, {"app_roles": {"X": "root"}},
+                        {"groups": {GROUP: "admin"}}, {"app_roles": {"Vaultline.Reader": "admin"}},
                         {"origin": "http://unsafe.example"}, {"client": str(uuid4())}):
                 before = repo.get_entra()
                 self.assertEqual(save(dict(saved, **bad)).status_code, 400)
@@ -151,12 +154,21 @@ class EntraTests(unittest.TestCase):
             result = self.login(groups=[], roles=["Vaultline.Reader"])
             token = result.cookies["cp_session"]
             self.assertEqual(self.auth.parse_session_token(token)["role"], "viewer")
-            self.assertNotIn("cp_session", self.login(roles=["Vaultline.Reader"]).cookies)
+            self.assertNotIn("cp_session", self.login(groups=[GROUP], roles=[]).cookies)
             self.assertNotIn("cp_session", self.login(groups=[], roles=["Vaultline.reader"]).cookies)
             self.assertEqual(save(dict(saved, enabled=False)).status_code, 200)
             self.assertFalse(self.get(ROOT).json()["enabled"])
             self.assertIsNone(self.auth.parse_session_token(token))
             self.assertEqual(self.get("/api/v1/auth/me", admin["Cookie"]).status_code, 200)
+
+    def test_legacy_settings_require_review_before_role_change(self):
+        from src.control_plane.entra_settings import EntraSettings
+        repo, codec = Mock(), Mock()
+        codec.decrypt.return_value = '{"enabled":true,"groups":{"old":"admin"},"app_roles":{}}'
+        settings = EntraSettings(self.auth, repo, codec)
+        self.assertTrue(settings.requires_review)
+        self.assertFalse(self.get(ROOT).json()["enabled"])
+        repo.save_entra.assert_not_called()
 
     def test_wrong_state_never_exchanges_code(self):
         start = self.get(ROOT + "/login")
@@ -167,17 +179,14 @@ class EntraTests(unittest.TestCase):
             provider.post.assert_not_called()
 
     def test_roles_and_ambiguous_mapping(self):
-        other = str(uuid4())
-        for role in ("viewer", "admin"):
-            os.environ["CONTROL_PLANE_ENTRA_GROUPS"] = json.dumps({GROUP: role, other: "operator"})
-            self.server.application.auth_service = AuthService(self.auth.users, b"test")
-            cookie = "cp_session=" + self.login().cookies["cp_session"]
+        for value, role in (("Vaultline.Reader", "viewer"), ("Vaultline.Operator", "operator"), ("Vaultline.Admin", "admin")):
+            cookie = "cp_session=" + self.login(roles=[value], hasgroups=True).cookies["cp_session"]
             self.assertEqual(self.get("/api/v1/auth/me", cookie).json()["role"], role)
-            self.assertNotIn("cp_session", self.login(groups=[GROUP, other]).cookies)
+        self.assertNotIn("cp_session", self.login(roles=["Vaultline.Admin", "Vaultline.Reader"]).cookies)
 
     def test_denied_claims(self):
-        for changes in [{"groups": []}, {"tid": str(uuid4())}, {"aud": "other"}, {"iss": "other"},
-                        {"nonce": "other"}, {"exp": 1}, {"hasgroups": True}, {"groups": [str(uuid4())]},
+        for changes in [{"roles": []}, {"tid": str(uuid4())}, {"aud": "other"}, {"iss": "other"},
+                        {"nonce": "other"}, {"exp": 1}, {"roles": "Vaultline.Admin"}, {"roles": ["Other"], "groups": [GROUP]},
                         {"invalid_signature": True}]:
             with self.subTest(changes=changes):
                 result = self.login(**changes)

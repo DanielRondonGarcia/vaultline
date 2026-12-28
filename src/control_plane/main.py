@@ -19,6 +19,10 @@ try:
 except ImportError:
     NativeThreadingHTTPSServer = None
 
+from src.control_plane.application.services.manual_backup_targets import ManualBackupTargetService
+from src.control_plane.application.services.manual_backup_download import (
+    build_manual_backup_download_service,
+)
 from src.control_plane.auth import AuthService, ROLE_ADMIN, ROLE_OPERATOR, ROLE_VIEWER
 from src.control_plane.application.ports.ports import JOB_LISTING_SORT_KEYS
 from src.control_plane.application.services.backup_audit_exports import render_backup_audit_export
@@ -85,6 +89,20 @@ from src.control_plane.infrastructure.repositories.sqlite import (
     SQLiteWorkerRepository,
     SQLiteWorkerScheduleClaimRepository,
 )
+from src.control_plane.infrastructure.repositories.manual_backup_targets import (
+    InMemoryManualBackupTargetRepository,
+    SQLiteManualBackupTargetRepository,
+)
+from src.control_plane.infrastructure.repositories.manual_backup_versions import (
+    InMemoryManualBackupVersionRepository,
+    SQLiteManualBackupVersionRepository,
+)
+from src.control_plane.application.services.manual_backup_transfer_runtime import (
+    build_manual_backup_transfer_runtime,
+)
+from src.control_plane.manual_backup_http import ManualBackupTargetsHTTPMixin
+from src.control_plane.manual_backup_transfer_http import ManualBackupTransferHTTPMixin
+from src.control_plane.manual_backup_download_http import ManualBackupDownloadHTTPMixin
 from src.control_plane.infrastructure.security.secret_codec import SecretCodec
 from src.control_plane.infrastructure.security.tls import TLSMaterialManager
 from src.control_plane.infrastructure.security.worker_auth import WorkerAuthState
@@ -477,6 +495,9 @@ class ControlPlaneApplication:
     job_log_maintenance: "JobLogMaintenanceService | None" = None
     worker_nonce_maintenance: "WorkerNonceMaintenanceService | None" = None
     sqlite_space_reclaim: "SqliteSpaceReclaimService | None" = None
+    manual_backup_target_service: "ManualBackupTargetService | None" = None
+    manual_backup_transfer_runtime: "ManualBackupTransferRuntime | None" = None
+    manual_backup_download_service: "ManualBackupDownloadService | None" = None
 
 
 class ControlPlaneHTTPServer(ThreadingHTTPServer):
@@ -568,7 +589,7 @@ class LiveWorkerLane:
                 if operation.get("created_at", 0) < cutoff:
                     self.cancel(operation_id)
 
-class ControlPlaneRequestHandler(BaseHTTPRequestHandler):
+class ControlPlaneRequestHandler(ManualBackupTransferHTTPMixin, ManualBackupDownloadHTTPMixin, ManualBackupTargetsHTTPMixin, BaseHTTPRequestHandler):
     server_version = "docker-volume-backup-control-plane/0.1"
 
     def _auth_service(self) -> AuthService:
@@ -994,6 +1015,42 @@ class ControlPlaneRequestHandler(BaseHTTPRequestHandler):
                 if not self._require_auth(ROLE_VIEWER, head_only=head_only, api_mode=True):
                     return
                 return self._write_json(200, self._control_plane_service().validate_target(parts[3]), head_only=head_only)
+            # Manual backup target listing is scoped by role and explicit
+            # membership; responses are private and never expose storage
+            # internals. A nonmember and an absent target stay the same miss.
+            if path == "/api/v1/manual-backup-targets":
+                return self._handle_manual_backup_targets_list(head_only=head_only)
+            if len(parts) == 4 and parts[:3] == ["api", "v1", "manual-backup-targets"]:
+                return self._handle_manual_backup_target_detail(parts[3], head_only=head_only)
+            # Manual backup version history, detail, submission status and download:
+            # confirmed-only / bounded metadata-only, T7-scoped reads with
+            # exactly matched segment counts so they can never shadow other
+            # manual or legacy paths.
+            if (
+                len(parts) == 5
+                and parts[:3] == ["api", "v1", "manual-backup-targets"]
+                and parts[4] == "versions"
+            ):
+                return self._handle_manual_backup_versions_list(parts[3], head_only=head_only)
+            if (
+                len(parts) == 6
+                and parts[:3] == ["api", "v1", "manual-backup-targets"]
+                and parts[4] == "versions"
+            ):
+                return self._handle_manual_backup_version_detail(parts[3], parts[5], head_only=head_only)
+            if (
+                len(parts) == 5
+                and parts[:3] == ["api", "v1", "manual-backup-targets"]
+                and parts[4] == "submission-status"
+            ):
+                return self._handle_manual_backup_submission_status(parts[3], head_only=head_only)
+            if (
+                len(parts) == 7
+                and parts[:3] == ["api", "v1", "manual-backup-targets"]
+                and parts[4] == "versions"
+                and parts[6] == "download"
+            ):
+                return self._handle_manual_backup_version_download(parts[3], parts[5])
             return self._write_json(404, {"error": "not found"}, head_only=head_only)
         except ValueError as exc:
             return self._write_json(404, {"error": str(exc)}, head_only=head_only)
@@ -1009,6 +1066,59 @@ class ControlPlaneRequestHandler(BaseHTTPRequestHandler):
                 return self._handle_live_chunk(parts[3], self._read_raw_body(64 * 1024))
             except ValueError:
                 return self._write_json(413, {"error": "live chunk exceeds the permitted bound"})
+        # Manual target write routes check before the shared body reader so
+        # their focused method authenticates first and parses the body
+        # exactly once; legacy routes keep parsing before dispatch.
+        if path == "/api/v1/manual-backup-targets":
+            return self._handle_manual_backup_target_create()
+        # Binary submission and leased worker export parse their own bounded
+        # bodies; the generic shared body reader stays untouched. The checks
+        # are exact segment counts with no prefix or suffix matching, so they
+        # can never shadow other paths: legacy /api/v1/targets* POSTs and any
+        # other shape fall through to the generic dispatcher unchanged.
+        if (
+            len(parts) == 5
+            and parts[:3] == ["api", "v1", "manual-backup-targets"]
+            and parts[4] == "submissions"
+        ):
+            return self._handle_manual_backup_submission(parts[3])
+        if (
+            len(parts) == 7
+            and parts[:3] == ["api", "v1", "workers"]
+            and parts[4] == "manual-backup-submissions"
+            and parts[6] == "export"
+        ):
+            return self._handle_manual_backup_worker_export(parts[3], parts[5])
+        # Manual backup download/retention routes parse their own bounded
+        # bodies; the generic shared body reader stays untouched. Exact
+        # segment counts, no prefix or suffix matching.
+        if (
+            len(parts) == 5
+            and parts[:3] == ["api", "v1", "manual-backup-targets"]
+            and parts[4] == "retention-run"
+        ):
+            return self._handle_manual_backup_retention_run(parts[3])
+        if (
+            len(parts) == 7
+            and parts[:3] == ["api", "v1", "workers"]
+            and parts[4] == "manual-backup-versions"
+            and parts[6] == "dump"
+        ):
+            return self._handle_manual_backup_version_dump_claim(parts[3], parts[5])
+        if (
+            len(parts) == 7
+            and parts[:3] == ["api", "v1", "workers"]
+            and parts[4] == "manual-backup-versions"
+            and parts[6] == "result"
+        ):
+            return self._handle_manual_backup_version_dump_result(parts[3], parts[5])
+        if (
+            len(parts) == 7
+            and parts[:3] == ["api", "v1", "workers"]
+            and parts[4] == "manual-backup-jobs"
+            and parts[6] == "environment"
+        ):
+            return self._handle_manual_backup_job_environment(parts[3], parts[5])
         try:
             body = self._read_json_body()
         except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
@@ -1683,11 +1793,16 @@ class ControlPlaneRequestHandler(BaseHTTPRequestHandler):
 
     def do_PATCH(self):
         try:
+            path = urlparse(self.path).path
+            parts = self._path_parts(path)
+            # Manual target updates check before the shared body reader so
+            # their focused method authenticates once and parses the body
+            # exactly once; the storage profile binding is immutable.
+            if len(parts) == 4 and parts[:3] == ["api", "v1", "manual-backup-targets"]:
+                return self._handle_manual_backup_target_update(parts[3])
             if not self._require_auth(ROLE_ADMIN, api_mode=True):
                 return
-            path = urlparse(self.path).path
             body = self._read_json_body() or {}
-            parts = self._path_parts(path)
             if len(parts) == 4 and parts[:3] == ["api", "v1", "targets"]:
                 _reject_kubernetes_target_credentials(body)
                 target_update = dict(
@@ -1809,6 +1924,11 @@ class ControlPlaneRequestHandler(BaseHTTPRequestHandler):
                 if not deleted:
                     return self._write_json(404, {"error": "user not found"})
                 return self._write_empty(204)
+            # Manual backup targets are scoped, guarded metadata: their DELETE
+            # is admin-authenticated again exactly like the POST/PATCH routes
+            # and never reaches the legacy target paths below.
+            if len(parts) == 4 and parts[:3] == ["api", "v1", "manual-backup-targets"]:
+                return self._handle_manual_backup_target_delete(parts[3])
             if len(parts) == 4 and parts[:3] == ["api", "v1", "targets"]:
                 deleted = self._control_plane_service().delete_target(parts[3])
                 if not deleted:
@@ -2303,8 +2423,10 @@ class ControlPlaneRequestHandler(BaseHTTPRequestHandler):
             return self._write_json(403, {"error": "forbidden"}, head_only=head_only)
         return self._write_file(candidate, content_type, head_only=head_only)
 
-    def _write_empty(self, status_code: int):
+    def _write_empty(self, status_code: int, extra_headers: dict | None = None):
         self.send_response(status_code)
+        for key, value in (extra_headers or {}).items():
+            self.send_header(key, value)
         self.send_header("Content-Length", "0")
         self.end_headers()
 
@@ -2404,6 +2526,42 @@ def _build_dashboard_read_service(control_plane_service, scheduler, interval_sec
     )
 
 
+def _profile_rclone_remote_alias_resolver(control_plane_service):
+    """T1: the Control Plane's own profile-scoped rclone.conf resolution,
+    reduced to the validated remote alias only for the manual-target service —
+    conf content never crosses this boundary and the global rclone
+    configuration is never consulted for a derived manual repository."""
+
+    def resolve(profile):
+        try:
+            resolved = control_plane_service._profile_rclone_remote(profile)
+        except Exception:
+            return None
+        if not isinstance(resolved, dict):
+            return None
+        alias = resolved.get("remote_name")
+        return alias if isinstance(alias, str) and alias.strip() else None
+
+    return resolve
+
+
+def _legacy_effective_repository_resolver(control_plane_service):
+    """T1: the Control Plane's existing legacy-target effective repository
+    resolution, used only for deterministic manual exclusivity comparisons
+    (pure resolution, no side effects, no changes to its generic behavior)."""
+
+    def resolve(legacy_target):
+        try:
+            repository, _ = control_plane_service._resolve_effective_repository(legacy_target)
+        except Exception:
+            return None
+        if isinstance(repository, str) and repository.strip():
+            return repository
+        return None
+
+    return resolve
+
+
 def build_application() -> ControlPlaneApplication:
     control_plane_service = _build_service()
     scheduler_interval = int(os.environ.get("SCHEDULER_INTERVAL_SECONDS", "60"))
@@ -2430,6 +2588,56 @@ def build_application() -> ControlPlaneApplication:
     sqlite_space_reclaim = None
     if _repository_mode() != "memory":
         sqlite_space_reclaim = SqliteSpaceReclaimService(_sqlite_database_path())
+    # The isolated manual-target persistence never joins the generic target
+    # table: a per-mode repository here, and every validated dependency
+    # (workers, profiles, policies, secrets, legacy exclusivity) reuses the
+    # repositories the shared Control Plane service already owns.
+    if _repository_mode() == "memory":
+        manual_target_repository = InMemoryManualBackupTargetRepository()
+    else:
+        manual_target_repository = SQLiteManualBackupTargetRepository(_sqlite_database_path())
+    if _repository_mode() == "memory":
+        manual_version_repository = InMemoryManualBackupVersionRepository()
+    else:
+        manual_version_repository = SQLiteManualBackupVersionRepository(_sqlite_database_path())
+    # S1: derived manual repositories resolve through the Control Plane's own
+    # profile-scoped rclone remote (alias only) and the configured Settings
+    # base/default password reference; the legacy effective resolver only
+    # feeds deterministic exclusivity comparisons.
+    manual_backup_target_service = ManualBackupTargetService(
+        manual_targets=manual_target_repository,
+        workers=control_plane_service.worker_repository,
+        storage_profiles=control_plane_service.storage_profile_repository,
+        retention_policies=control_plane_service.retention_policy_repository,
+        secrets=control_plane_service.secret_repository,
+        legacy_targets=control_plane_service.target_repository,
+        profile_rclone_remote_resolver=_profile_rclone_remote_alias_resolver(control_plane_service),
+        settings_provider=control_plane_service.get_settings,
+        legacy_effective_repository_resolver=_legacy_effective_repository_resolver(control_plane_service),
+        # The guarded delete reuses the same version registry and job
+        # repository the submission/retention enqueuers write, so idleness is
+        # proven against one shared, bounded metadata view.
+        manual_versions=manual_version_repository,
+        manual_jobs=control_plane_service.job_repository,
+    )
+    # Submission coordinator assembled over the shared mode repositories, the
+    # application-owned upload slots and the idle purge lane. Export of staged
+    # bytes stays bounded to the runtime; actual worker execution and terminal
+    # publication remain closed until their own unit.
+    manual_backup_transfer_runtime = build_manual_backup_transfer_runtime(
+        control_plane_service,
+        targets=manual_backup_target_service,
+        versions=manual_version_repository,
+    )
+    # T5: the authorized download/history/retention surface. The volatile
+    # dump lane is process-local (single Control Plane instance only) and is
+    # never persisted; the T7 identity and environment resolvers are reused
+    # from the same trusted modules the write flow uses.
+    manual_backup_download_service = build_manual_backup_download_service(
+        control_plane_service,
+        targets=manual_backup_target_service,
+        versions=manual_version_repository,
+    )
     app = ControlPlaneApplication(
         auth_service=AuthService.from_runtime(),
         control_plane_service=control_plane_service,
@@ -2441,6 +2649,9 @@ def build_application() -> ControlPlaneApplication:
         job_log_maintenance=job_log_maintenance,
         worker_nonce_maintenance=worker_nonce_maintenance,
         sqlite_space_reclaim=sqlite_space_reclaim,
+        manual_backup_target_service=manual_backup_target_service,
+        manual_backup_transfer_runtime=manual_backup_transfer_runtime,
+        manual_backup_download_service=manual_backup_download_service,
     )
     return app
 
@@ -2481,6 +2692,9 @@ def run_control_plane(
         server = ControlPlaneHTTPServer((host, port), ControlPlaneRequestHandler, application=application)
         logger.warning("Control Plane HTTP is non-confidential; use HTTPS for remote or confidential deployments")
     application.server = server
+    transfer_runtime = application.manual_backup_transfer_runtime
+    if transfer_runtime is not None:
+        transfer_runtime.start_purge_lane()
     if application.worker_nonce_maintenance is not None:
         application.worker_nonce_maintenance.start()
     if application.sqlite_space_reclaim is not None:
@@ -2497,6 +2711,8 @@ def run_control_plane(
     finally:
         if read_service is not None:
             read_service.stop()
+        if transfer_runtime is not None:
+            transfer_runtime.stop_purge_lane()
         if application.worker_nonce_maintenance is not None:
             application.worker_nonce_maintenance.stop()
         if application.sqlite_space_reclaim is not None:

@@ -1,0 +1,14 @@
+{
+  "title": "Detalle de respaldos manuales",
+  "brief": "Historial y acciones de versión primero; configuración secundaria, y estado de subida explícito.",
+  "feature": "odd/tasks/manual-backups-version-actions.md",
+  "artboards": [
+    {
+      "file": "01-version-workspace.html",
+      "title": "Historial como espacio principal",
+      "tradeoff": "Acciones visibles por versión a cambio de una lista ligeramente más alta; los metadatos técnicos quedan colapsados.",
+      "width": 1440,
+      "height": 900
+    }
+  ]
+}

@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="es">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Historial de snapshots · Vaultline</title>
+<style>
+:root{
+  --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+
+  --tracking-normal: -0.01em;
+
+  --spacing: 4px;
+
+  --radius: 8px;
+
+  --background: #0a0a0a;
+  --foreground: #ededed;
+  --card: #111111;
+  --card-foreground: #ededed;
+  --muted: #1a1a1a;
+  --muted-foreground: #a1a1a1;
+  --border: #262626;
+  --input: #1e1e1e;
+
+  --primary: #ffffff;
+  --primary-foreground: #0a0a0a;
+  --secondary: #262626;
+  --secondary-foreground: #ededed;
+  --accent: #1a1a1a;
+  --accent-foreground: #fafafa;
+  --destructive: #ff5757;
+
+  --sidebar: #0a0a0a;
+  --sidebar-foreground: #a1a1a1;
+  --sidebar-border: #262626;
+  --sidebar-primary: #262626;
+  --sidebar-primary-foreground: #fafafa;
+  --sidebar-accent: #1a1a1a;
+  --sidebar-accent-foreground: #fafafa;
+
+  --ring: #5b5b5b;
+
+  --chart-1: #4f46e5;
+  --chart-2: #6366f1;
+  --chart-3: #ec4899;
+  --chart-4: #f472b6;
+  --chart-5: #e5e7eb;
+
+  --success: #4ade80;
+  --warning: #facc15;
+
+  --shadow-2xs: 0 1px 2px 0 rgb(0 0 0 / 0.2);
+  --shadow-xs: 0 1px 3px 0 rgb(0 0 0 / 0.3);
+  --shadow-sm: 0 2px 4px -1px rgb(0 0 0 / 0.25), 0 1px 2px -1px rgb(0 0 0 / 0.2);
+  --shadow-md: 0 4px 8px -2px rgb(0 0 0 / 0.3), 0 2px 4px -2px rgb(0 0 0 / 0.2);
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--background);color:var(--foreground);font:14px/1.5 var(--font-sans);color-scheme:dark}
+main{margin:auto;max-width:1080px;padding:clamp(20px,5vw,56px)}
+[hidden]{display:none!important}
+h1,h2,h3,p{margin:0}h1{font-size:clamp(24px,4vw,34px);overflow-wrap:anywhere}h2{font-size:18px}
+.muted,small{color:var(--muted-foreground)}small{display:block}
+a{color:var(--foreground)}
+:focus-visible{outline:2px solid var(--foreground);outline-offset:3px}
+.crumb,.btn{display:inline-flex;align-items:center;gap:8px;min-height:42px}
+.btn{cursor:pointer;font:inherit;padding:0 14px;border:1px solid var(--border);border-radius:var(--radius);background:var(--secondary);color:var(--secondary-foreground);text-decoration:none}
+.primary{font-weight:600;background:var(--primary);color:var(--primary-foreground)}
+.head,.actions{display:flex;gap:10px;flex-wrap:wrap;align-items:center}.head{justify-content:space-between;margin:12px 0 24px}
+.panel,.snapshot{border:1px solid var(--border);border-radius:var(--radius);background:var(--card);padding:16px}
+.panel{margin:16px 0 24px}.panel h2{margin-bottom:8px}
+.progress{display:flex;align-items:center;gap:12px}.spinner{display:inline-block;flex:none;width:20px;height:20px;border:2px solid var(--border);border-top-color:var(--foreground);border-radius:50%;animation:spin .75s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}@media(prefers-reduced-motion:reduce){.spinner{animation:none}}
+.list{list-style:none;margin:12px 0;padding:0;display:grid;gap:8px}
+.snapshot{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:12px;text-decoration:none}.snapshot:hover{background:var(--muted)}.snapshot p,.snapshot strong{overflow-wrap:anywhere}
+.tag{color:var(--success)}.meta{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:12px;margin:12px 0}.meta dt{color:var(--muted-foreground)}.meta dd{margin:4px 0;overflow-wrap:anywhere}
+.meta .snapshot-id{grid-column:1 / -1;min-width:0}.meta .snapshot-id dd{font-family:var(--font-mono)}
+label{display:grid;gap:4px;margin:12px 0}input,textarea{font:inherit;padding:8px;border:1px solid var(--border);border-radius:var(--radius);background:var(--input);color:var(--foreground)}
+pre{font:14px/1.6 var(--font-mono);white-space:pre-wrap;overflow-wrap:anywhere;padding:16px;background:var(--background);border-radius:var(--radius)}
+@media(max-width:520px){.head .actions{width:100%}.btn{min-height:44px}.snapshot{padding:12px}}
+</style>
+<main id="history">
+<a class="crumb" href="#history">← Todos los destinos manuales</a>
+<header class="head"><div><h1>router-sede-norte</h1><p class="muted">Respaldos manuales</p></div><button class="btn primary" id="new" type="button" aria-controls="upload" aria-expanded="false">+ Nueva versión</button></header>
+<section class="panel" id="upload" aria-labelledby="upload-title" hidden>
+<h2 id="upload-title">Nueva versión</h2>
+<form id="form">
+<label>Archivo <input type="file"></label>
+<label>O pega la configuración <textarea rows="3"></textarea></label>
+<label>¿Qué cambió? (obligatorio) <textarea rows="3" required placeholder="Ej.: actualicé los servidores DNS."></textarea></label>
+<button class="btn primary">Subir versión</button>
+</form>
+</section>
+<section class="panel progress" id="upload-progress" role="status" hidden><span class="spinner" aria-hidden="true"></span><div><strong id="upload-state">Enviando archivo…</strong><p class="muted">La versión aparecerá en el historial cuando se confirme.</p></div></section>
+<section aria-labelledby="hist-title">
+<h2 id="hist-title">Historial de snapshots</h2><p class="muted">Abre un snapshot para ver su contenido o descargar el original.</p>
+<ul class="list">
+<li><a class="snapshot" href="#snapshot"><div><small>2 dic 2026 · 16:42 · admin</small><strong>Actualización de DNS en la sede</strong><p class="muted">router-sede-norte.cfg · CHG-702</p></div><span>Abrir <span aria-hidden="true">→</span></span></a></li>
+<li><a class="snapshot" href="#older"><div><small>28 nov 2026 · 09:30 · admin</small><strong>Sin nota registrada</strong><p class="muted">router-sede-norte.cfg</p></div><span>Abrir <span aria-hidden="true">→</span></span></a></li>
+</ul>
+</section>
+</main>
+<main id="snapshot" hidden>
+<a class="crumb" href="#history">← Historial de snapshots</a>
+<header class="head"><div><p class="tag">Snapshot confirmado</p><h1>router-sede-norte.cfg</h1></div><div class="actions"><button class="btn primary" id="show" type="button">Ver contenido</button><a class="btn" id="download" href="data:text/plain,hostname%20router-sede-norte%0A%23%20DNS" download="router-sede-norte.cfg">Descargar</a></div></header>
+<section class="panel" aria-labelledby="snapshot-note"><h2 id="snapshot-note">Notas de cambios</h2><p id="note">Actualización de DNS en la sede.</p><dl class="meta"><div><dt>Fecha</dt><dd id="date">2 dic 2026 · 16:42</dd></div><div><dt>Subido por</dt><dd>admin</dd></div><div><dt>Ticket</dt><dd id="ticket">CHG-702</dd></div><div class="snapshot-id"><dt>ID del snapshot de Restic</dt><dd>a3e0fa511d4aad12b6abded5badcca94761c14ddc1145c94e15d79283a2f01bc</dd></div></dl></section>
+<section class="panel" aria-labelledby="file-title">
+<h2 id="file-title">Contenido del respaldo</h2>
+<p id="preview-hint" class="muted">La vista previa muestra texto. Descargar conserva el archivo original.</p>
+<div id="preview-progress" class="progress" role="status" hidden><span class="spinner" aria-hidden="true"></span><span>Cargando contenido…</span></div>
+<pre id="sample" tabindex="0" hidden></pre>
+</section>
+</main>
+<script>
+const byId=id=>document.getElementById(id);
+let previewTimer;
+const snapshotText=() => location.hash==='#older' ? 'hostname router-sede-norte\n# configuración anterior' : 'hostname router-sede-norte\n# DNS actualizado';
+function route(){
+  const older=location.hash==='#older', detail=older||location.hash==='#snapshot';
+  byId('history').hidden=detail; byId('snapshot').hidden=!detail;
+  clearTimeout(previewTimer); byId('preview-progress').hidden=true; byId('sample').hidden=true; byId('sample').textContent=''; byId('preview-hint').hidden=false; byId('show').disabled=false;
+  byId('note').textContent=older?'Sin nota registrada.':'Actualización de DNS en la sede.';
+  byId('date').textContent=older?'28 nov 2026 · 09:30':'2 dic 2026 · 16:42'; byId('ticket').textContent=older?'—':'CHG-702';
+  byId('download').href='data:text/plain,'+encodeURIComponent(snapshotText());
+}
+window.addEventListener('hashchange',route);route();
+byId('new').addEventListener('click',e=>{const panel=byId('upload');panel.hidden=!panel.hidden;e.target.setAttribute('aria-expanded',String(!panel.hidden));if(!panel.hidden)panel.querySelector('input').focus()});
+byId('form').addEventListener('submit',e=>{e.preventDefault();byId('upload-progress').hidden=false;byId('upload-state').textContent='Enviando archivo…';byId('upload-progress').querySelector('.spinner').hidden=false; e.submitter.disabled=true;setTimeout(()=>{byId('upload-state').textContent='En cola…'},600);setTimeout(()=>{byId('upload-state').textContent='Guardando respaldo…'},1200);setTimeout(()=>{byId('upload-state').textContent='Versión confirmada';byId('upload-progress').querySelector('.spinner').hidden=true;e.submitter.disabled=false},2200)});
+byId('show').addEventListener('click',()=>{byId('preview-hint').hidden=true;byId('sample').hidden=true;byId('preview-progress').hidden=false;byId('show').disabled=true;previewTimer=setTimeout(()=>{byId('preview-progress').hidden=true;byId('sample').textContent=snapshotText();byId('sample').hidden=false;byId('show').disabled=false},1200)});
+</script>
+</html>

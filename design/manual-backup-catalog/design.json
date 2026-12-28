@@ -1,0 +1,13 @@
+{
+  "title": "Catálogo de destinos manuales",
+  "brief": "Tarjetas fluidas con búsqueda por nombre, estado y creación en la cabecera.",
+  "artboards": [
+    {
+      "file": "01-destination-cards.html",
+      "title": "Tarjetas de destinos manuales",
+      "tradeoff": "Más lectura por destino y mejor reflujo en pantallas pequeñas a cambio de menos densidad que la tabla.",
+      "width": 1440,
+      "height": 900
+    }
+  ]
+}

@@ -1,3 +1,4 @@
+import base64
 import json
 import re
 import ssl
@@ -15,6 +16,87 @@ from src.worker_agent.infrastructure.security.credential_store import WorkerCred
 
 _HTTP_ERROR_DETAIL_LIMIT = 512
 _HTTP_ERROR_BODY_READ_LIMIT = 4096
+
+#: The signed worker export response carries the transient per-lease manual
+#: backup environment in this bounded header (canonical base64url UTF-8 JSON).
+MANUAL_BACKUP_ENVIRONMENT_HEADER = "X-Manual-Backup-Environment"
+#: The raw base64url header value is at most 8 KiB.
+MANUAL_BACKUP_ENVIRONMENT_HEADER_BOUND_BYTES = 8 * 1024
+_MANUAL_BACKUP_ENVIRONMENT_KEYS = frozenset(
+    {"RESTIC_REPOSITORY", "RESTIC_PASSWORD", "RCLONE_CONF_CONTENT"}
+)
+#: T2: the strict managed-initialization marker is an OPTIONAL, additional
+#: environment key carried ONLY by the write/export responder for a
+#: Vaultline-derived repository. Its value is permanently fixed; any other
+#: value makes the whole header invalid.
+MANUAL_BACKUP_INIT_REPOSITORY_ENVIRONMENT_KEY = "MANUAL_BACKUP_INIT_REPOSITORY"
+MANUAL_BACKUP_INIT_REPOSITORY_ENVIRONMENT_VALUE = "1"
+_ALL_MANUAL_BACKUP_ENVIRONMENT_KEYS = frozenset(
+    _MANUAL_BACKUP_ENVIRONMENT_KEYS | {MANUAL_BACKUP_INIT_REPOSITORY_ENVIRONMENT_KEY}
+)
+_MANUAL_EXPORT_ENVIRONMENT_INVALID = "the manual backup environment header is missing or invalid"
+_URLSAFE_BASE64 = bytes.maketrans(b"-_", b"+/")
+
+
+class ManualExportEnvironmentError(RuntimeError):
+    """The export response's per-lease environment header is missing or
+    malformed. Its message is a fixed, static sentence that never echoes
+    header material."""
+
+
+def _reject_duplicate_keys(pairs):
+    keys = [key for key, _ in pairs]
+    if len(keys) != len(set(keys)):
+        raise ValueError("duplicate JSON key")
+    return dict(pairs)
+
+
+def _decode_manual_environment_header(raw_value: Any) -> Dict[str, str]:
+    """Decode the bounded per-lease environment header exactly.
+
+    Accepts only a canonical base64url UTF-8 JSON object inside the 8 KiB
+    bound whose keys are exactly ``RESTIC_REPOSITORY`` and
+    ``RESTIC_PASSWORD`` (both non-empty strings; ``RESTIC_REPOSITORY`` must
+    be an explicit ``rclone:`` repository) plus, optionally, one non-empty
+    string ``RCLONE_CONF_CONTENT`` and, optionally, the strict
+    ``MANUAL_BACKUP_INIT_REPOSITORY`` marker whose only valid value is the
+    fixed ``"1"``. Anything else — missing, oversized, non-canonical,
+    duplicate keys, any extra or unknown key, wrong types, empty values or a
+    non-fixed marker value — raises the static, content-free
+    :class:`ManualExportEnvironmentError`.
+    """
+    invalid = ManualExportEnvironmentError(_MANUAL_EXPORT_ENVIRONMENT_INVALID)
+    if not isinstance(raw_value, (str, bytes)):
+        raise invalid
+    try:
+        raw = raw_value.strip().encode("ascii")
+    except (AttributeError, UnicodeError):
+        raise invalid from None
+    if not raw or len(raw) > MANUAL_BACKUP_ENVIRONMENT_HEADER_BOUND_BYTES:
+        raise invalid
+    try:
+        decoded = base64.b64decode(raw.translate(_URLSAFE_BASE64) + b"=" * (-len(raw) % 4), validate=True)
+        if base64.urlsafe_b64encode(decoded).rstrip(b"=").decode("ascii") != raw_value.strip():
+            raise ValueError("non-canonical base64url")
+        parsed = json.loads(decoded.decode("utf-8"), object_pairs_hook=_reject_duplicate_keys)
+    except (UnicodeError, ValueError, TypeError):
+        raise invalid from None
+    if not isinstance(parsed, dict) or set(parsed) - _ALL_MANUAL_BACKUP_ENVIRONMENT_KEYS:
+        raise invalid
+    if "RESTIC_REPOSITORY" not in parsed or "RESTIC_PASSWORD" not in parsed:
+        raise invalid
+    for value in parsed.values():
+        if not isinstance(value, str) or not value:
+            raise invalid
+    if not parsed["RESTIC_REPOSITORY"].startswith("rclone:"):
+        raise invalid
+    marker = parsed.get(MANUAL_BACKUP_INIT_REPOSITORY_ENVIRONMENT_KEY)
+    if (
+        marker is not None
+        and (not isinstance(marker, str) or marker != MANUAL_BACKUP_INIT_REPOSITORY_ENVIRONMENT_VALUE)
+    ):
+        raise invalid
+    return parsed
 
 
 def safe_diagnostic_text(value: Any, limit: int = _HTTP_ERROR_DETAIL_LIMIT) -> str:
@@ -262,6 +344,81 @@ class ControlPlaneClient:
                 "lease_token": lease_token,
             },
         )
+
+    def fetch_manual_backup_export(self, worker_id: str, job_id: str, lease_token: str):
+        """Signed worker fetch of the staged export bytes for one live manual lease.
+
+        The request body is the exact bounded raw JSON ``{"lease_token": ...}``
+        bytes the HMAC signature covers; the response body is the exact staged
+        octet-stream export, returned verbatim, never decoded as JSON and
+        never logged. The response's bounded X-Manual-Backup-Environment
+        header carries the transient per-lease runtime environment; it is
+        decoded strictly (canonical base64url JSON with exactly the allowed
+        keys) and returned alongside the bytes. Any non-2xx outcome raises
+        :class:`ControlPlaneHTTPError`: the uniform 404 covers a missing,
+        expired or unassigned lease and the caller decides the failure; a
+        missing or malformed environment header raises the static, content-
+        free :class:`ManualExportEnvironmentError`.
+        """
+        path = f"/api/v1/workers/{worker_id}/manual-backup-submissions/{job_id}/export"
+        data = json.dumps({"lease_token": lease_token}).encode("utf-8")
+        body, headers = self._post_binary(path, data, content_type="application/json")
+        header_value = headers.get(MANUAL_BACKUP_ENVIRONMENT_HEADER) if headers is not None else None
+        if header_value is None:
+            raise ManualExportEnvironmentError(_MANUAL_EXPORT_ENVIRONMENT_INVALID)
+        environment = _decode_manual_environment_header(header_value)
+        return body, environment
+
+    def _post_binary(self, path: str, data: bytes, content_type: str = "application/octet-stream"):
+        """The dedicated binary-capable transport: identical worker HMAC
+        identity protocol as ``_post``, but the response is returned as the
+        raw body bytes together with the response headers (never parsed as
+        JSON, never decoded, never logged)."""
+        headers = {"Content-Type": content_type}
+        credential = self.credential_store.load() if self.credential_store else None
+        if credential is None or not self.worker_id:
+            raise RuntimeError("worker credential is not configured")
+        timestamp = str(int(time.time()))
+        nonce = secrets.token_urlsafe(18)
+        headers.update(
+            {
+                "X-Worker-ID": self.worker_id,
+                "X-Worker-Credential-Version": credential.version,
+                "X-Worker-Timestamp": timestamp,
+                "X-Worker-Nonce": nonce,
+                "X-Worker-Signature": sign_request(
+                    digest_secret(credential.secret), "POST", path, data, timestamp, nonce,
+                    self.worker_id, credential.version,
+                ),
+            }
+        )
+        http_request = request.Request(
+            url=f"{self.base_url}{path}",
+            data=data,
+            method="POST",
+            headers=headers,
+        )
+        ssl_context = self._build_ssl_context()
+        try:
+            with request.urlopen(http_request, timeout=self.timeout_seconds, context=ssl_context) as response:
+                body = response.read()
+                return body, getattr(response, "headers", None)
+        except HTTPError as exc:
+            try:
+                raw_body = exc.read(_HTTP_ERROR_BODY_READ_LIMIT)
+            except Exception:
+                raw_body = b""
+            finally:
+                try:
+                    exc.close()
+                except Exception:
+                    pass
+            if isinstance(raw_body, bytes):
+                error_body = raw_body.decode("utf-8", errors="replace")
+            else:
+                error_body = str(raw_body or "")
+            detail, server_code = _parse_http_error_detail(error_body, exc.reason)
+            raise ControlPlaneHTTPError("POST", path, exc.code, detail, server_code) from exc
 
     def download_schedule_state(self, worker_id: str) -> Optional[Dict[str, Any]]:
         """Download the control-plane schedule state with resolved payloads.

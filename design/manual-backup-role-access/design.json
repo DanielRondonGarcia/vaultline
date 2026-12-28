@@ -1,0 +1,14 @@
+{
+  "title": "Acceso a respaldos manuales",
+  "brief": "Perfiles autorizados, conversión de permisos heredados y consulta de solo lectura.",
+  "feature": "odd/tasks/manual-backup-role-access.md",
+  "artboards": [
+    {
+      "file": "01-role-grants.html",
+      "title": "Perfiles y alcances",
+      "tradeoff": "Compara creación, conversión y consulta; no representa el flujo completo del catálogo.",
+      "width": 1440,
+      "height": 900
+    }
+  ]
+}

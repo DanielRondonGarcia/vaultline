@@ -5,6 +5,9 @@ import logging
 import os
 import posixpath
 import re
+import shutil
+import subprocess
+import tempfile
 import threading
 import time
 from collections import deque
@@ -14,14 +17,31 @@ from typing import Any, Callable, Deque, Dict, List, Optional
 from urllib.error import HTTPError
 
 from src.control_plane.domain.models import JobStatus
+from src.manual_backup_limits import MAX_MANUAL_BACKUP_BYTES, MANUAL_BACKUP_WRITE_COMMAND
+from src.restic_executable import (
+    resolve_restic_executable,
+    restic_command_with_backend_options,
+    restic_subprocess_environment,
+)
 from src.worker_agent.domain.models import WorkerAgentConfig, WorkerJobExecutionResult
 from src.worker_agent.infrastructure.adapters.docker_runtime import DockerRuntimeAdapter
+from src.worker_agent.infrastructure.adapters.manual_backup_runtime import (
+    MANUAL_BACKUP_SNAPSHOT_PATH,
+    manual_rclone_environment as _manual_rclone_environment,
+    write_manual_snapshot,
+)
 from src.worker_agent.infrastructure.adapters.native_runtime import NativeRuntimeAdapter
 from src.worker_agent.infrastructure.filesystem_size_estimator import estimate_filesystem_size_bounded
 from src.worker_agent.application.ports.runtime_port import RuntimePort
 from src.worker_agent.infrastructure.adapters.live_file_runtime import LiveAccessDeniedError, LiveFileRuntime, LiveFileSource, LiveRuntimeError
 from src.worker_agent.infrastructure.adapters.redis_cache import RedisSnapshotCache
-from src.worker_agent.infrastructure.api_client.control_plane_client import ControlPlaneClient
+from src.worker_agent.infrastructure.api_client.control_plane_client import (
+    MANUAL_BACKUP_ENVIRONMENT_HEADER,
+    MANUAL_BACKUP_INIT_REPOSITORY_ENVIRONMENT_KEY,
+    MANUAL_BACKUP_INIT_REPOSITORY_ENVIRONMENT_VALUE,
+    ControlPlaneClient,
+    _decode_manual_environment_header,
+)
 from src.worker_agent.application.services.live_target_session_manager import LiveTargetSessionKey, LiveTargetSessionManager
 from src.worker_agent.infrastructure.security.job_recovery_journal import WorkerJobRecoveryJournal
 from src.worker_agent.infrastructure.security.terminal_report_journal import WorkerTerminalReportJournal
@@ -46,6 +66,258 @@ class _LiveRequestFailure(RuntimeError):
     def __init__(self, reason: str):
         self.reason = reason if reason in LIVE_FAILURE_REASONS else "live_session_unavailable"
         super().__init__(self.reason)
+
+
+# ---- manual backup version dump / retention (T5) ----------------------------
+
+#: Manual download and retention commands; the durable Control Plane-side
+#: values live in the download service and a test pins this equality.
+MANUAL_BACKUP_VERSION_DUMP_COMMAND = "manual_backup.version_dump"
+MANUAL_BACKUP_VERSION_RETENTION_COMMAND = "manual_backup.retention"
+#: Bounded request metadata header for the signed result upload (never URL).
+MANUAL_BACKUP_METADATA_HEADER = "X-Manual-Backup-Metadata"
+_MANUAL_BACKUP_FORGET_ARG_LIMIT = 64
+_MANUAL_BACKUP_FORGET_ARG_BYTES = 256
+_MANUAL_RUN_TIMEOUT_SECONDS = 900
+#: Bounded child runtime for one catalog listing and one Restic dump: a
+#: stalled dump child must never hold the worker for minutes (the write
+#: adapter bounds its single Restic attempt at 120 s the same way).
+_MANUAL_BACKUP_RETRIEVAL_TIMEOUT_SECONDS = 60
+_MANUAL_DUMP_TIMEOUT_SECONDS = 120
+_MANUAL_BACKUP_SNAPSHOT_ID_PATTERN = re.compile(r"[0-9a-f]{64}")
+_MANUAL_BACKUP_FORGET_ARG_PATTERN = re.compile(r"[A-Za-z0-9.:=_/\-][A-Za-z0-9.:=_/\-]{0,255}")
+
+
+class ManualBackupVersionDumpError(RuntimeError):
+    """A failure safe to report without Restic diagnostics or export contents."""
+
+
+def manual_version_dump_claim(client, worker_id, job_id, lease_token):
+    """Signed fetch of one confirmed dump lease's parameters and environment.
+
+    The environment travels only in the bounded canonical
+    ``X-Manual-Backup-Environment`` header (decoded exactly like the manual
+    write export); the small JSON body carries the confirmed snapshot ID.
+    Any failure is the caller's missing-data outcome; nothing is logged.
+    """
+    path = f"/api/v1/workers/{worker_id}/manual-backup-versions/{job_id}/dump"
+    data = json.dumps({"lease_token": lease_token}).encode("utf-8")
+    body, headers = client._post_binary(path, data, content_type="application/json")
+    header_value = headers.get(MANUAL_BACKUP_ENVIRONMENT_HEADER) if headers is not None else None
+    environment = _decode_manual_environment_header(header_value)
+    try:
+        parsed = json.loads(body.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        raise ManualBackupVersionDumpError("Manual backup dump claim is invalid.") from None
+    snapshot_id = parsed.get("snapshot_id") if isinstance(parsed, dict) else None
+    if (
+        not isinstance(snapshot_id, str)
+        or not _MANUAL_BACKUP_SNAPSHOT_ID_PATTERN.fullmatch(snapshot_id)
+    ):
+        raise ManualBackupVersionDumpError("Manual backup dump claim is invalid.")
+    return snapshot_id, environment
+
+
+def manual_version_result_post(client, worker_id, job_id, lease_token, contents):
+    """Signed upload of the dumped bytes; the lease token travels only in the
+    bounded metadata header, never in the URL or the body."""
+    path = f"/api/v1/workers/{worker_id}/manual-backup-versions/{job_id}/result"
+    metadata = base64.urlsafe_b64encode(
+        json.dumps({"lease_token": lease_token}).encode("utf-8")
+    ).rstrip(b"=").decode("ascii")
+    client._post(path, bytes(contents), extra_headers={MANUAL_BACKUP_METADATA_HEADER: metadata})
+
+
+def manual_retention_environment(client, worker_id, job_id, lease_token):
+    """Signed fetch of a live manual retention job's per-lease environment."""
+    path = f"/api/v1/workers/{worker_id}/manual-backup-jobs/{job_id}/environment"
+    data = json.dumps({"lease_token": lease_token}).encode("utf-8")
+    _, headers = client._post_binary(path, data, content_type="application/json")
+    header_value = headers.get(MANUAL_BACKUP_ENVIRONMENT_HEADER) if headers is not None else None
+    return _decode_manual_environment_header(header_value)
+
+
+def _manual_snapshot_exists(snapshot_id: str, environment: Dict[str, str]) -> bool:
+    """Cheap catalog check before a dump: ``True`` only on an exact match.
+
+    A snapshot removed by a concurrent forget does not exist as a file, and
+    Restic's backend layer spends minutes of internal exponential-backoff
+    retries on that load error (observed ≥58 s with the rclone backend)
+    before failing, which would hold the single worker for the whole retry
+    window. One listing is decisive: a missing snapshot is a permanent
+    condition, so the executor fails immediately and statically.
+    """
+    try:
+        parsed = json.loads(restic_catalog_snapshots(environment) or b"[]")
+    except (ValueError, UnicodeDecodeError):
+        return False
+    if not isinstance(parsed, list):
+        return False
+    return any(
+        isinstance(entry, dict) and entry.get("id") == snapshot_id
+        for entry in parsed
+    )
+
+
+def restic_catalog_snapshots(environment: Dict[str, str]) -> Optional[bytes]:
+    """One bounded ``restic snapshots --json`` listing, or ``None`` on failure.
+
+    Diagnostics are discarded: this is an existence gate for the dump
+    executor, never a reporting path.
+    """
+    repository = environment.get("RESTIC_REPOSITORY", "") if isinstance(environment, dict) else ""
+    if not isinstance(repository, str) or not repository.startswith("rclone:"):
+        return None
+    command = restic_command_with_backend_options(
+        [resolve_restic_executable(), "snapshots", "--json"], environment,
+    )
+    try:
+        prepared, temp_dir = _manual_rclone_environment(environment)
+    except Exception:
+        return None
+    try:
+        try:
+            result = subprocess.run(
+                command,
+                env=restic_subprocess_environment(prepared),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=_MANUAL_BACKUP_RETRIEVAL_TIMEOUT_SECONDS,
+            )
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return None
+        if result.returncode != 0 or not result.stdout:
+            return None
+        return result.stdout
+    finally:
+        if temp_dir is not None:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+def _validated_forget_args(forget_args):
+    """Conservative argument shape: ``forget`` only, bounded safe tokens."""
+    if not isinstance(forget_args, list) or not forget_args:
+        raise ManualBackupVersionDumpError("Manual retention arguments are invalid.")
+    if len(forget_args) > _MANUAL_BACKUP_FORGET_ARG_LIMIT:
+        raise ManualBackupVersionDumpError("Manual retention arguments are invalid.")
+    if forget_args[0] != "forget":
+        raise ManualBackupVersionDumpError("Manual retention arguments are invalid.")
+    for argument in forget_args:
+        if (
+            not isinstance(argument, str)
+            or not argument
+            or len(argument.encode("utf-8")) > _MANUAL_BACKUP_FORGET_ARG_BYTES
+            or any(ord(character) < 0x20 or ord(character) == 0x7F for character in argument)
+            or not _MANUAL_BACKUP_FORGET_ARG_PATTERN.fullmatch(argument)
+        ):
+            raise ManualBackupVersionDumpError("Manual retention arguments are invalid.")
+    return list(forget_args)
+
+
+def manual_dump_bytes(snapshot_id, environment) -> bytes:
+    """Restic dump of one confirmed snapshot's manual export, bounded.
+
+    The exact bytes are returned to the caller only; nothing is written to
+    files, logs or results, and a failure is a static error without any
+    Restic diagnostic.
+    """
+    repository = environment.get("RESTIC_REPOSITORY", "") if isinstance(environment, dict) else ""
+    if (
+        not isinstance(snapshot_id, str)
+        or not _MANUAL_BACKUP_SNAPSHOT_ID_PATTERN.fullmatch(snapshot_id)
+        or not isinstance(repository, str)
+        or not repository.startswith("rclone:")
+    ):
+        raise ManualBackupVersionDumpError("Manual backup dump environment is incomplete.")
+    command = restic_command_with_backend_options(
+        [resolve_restic_executable(), "dump", snapshot_id, MANUAL_BACKUP_SNAPSHOT_PATH.removeprefix("/")],
+        environment,
+    )
+    # A snapshot forgotten between the claim and this executor is a
+    # permanent condition Restic retried for minutes internally; one cheap
+    # listing fails it immediately so a worker keeps serving its queue.
+    if not _manual_snapshot_exists(snapshot_id, environment):
+        raise ManualBackupVersionDumpError("Manual backup version dump failed.")
+    try:
+        prepared, temp_dir = _manual_rclone_environment(environment)
+    except Exception:
+        raise ManualBackupVersionDumpError("Manual backup version dump failed.") from None
+    try:
+        try:
+            process = subprocess.Popen(
+                command,
+                env=restic_subprocess_environment(prepared),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+        except (OSError, ValueError):
+            raise ManualBackupVersionDumpError("Manual backup version dump failed.") from None
+        timer = threading.Timer(_MANUAL_DUMP_TIMEOUT_SECONDS, process.kill)
+        timer.daemon = True
+        timer.start()
+        try:
+            chunks = []
+            total = 0
+            while True:
+                chunk = process.stdout.read(64 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_MANUAL_BACKUP_BYTES:
+                    process.kill()
+                    raise ManualBackupVersionDumpError(
+                        "Manual backup version dump exceeds the size limit."
+                    )
+                chunks.append(chunk)
+            if process.wait(timeout=300) != 0:
+                raise ManualBackupVersionDumpError("Manual backup version dump failed.")
+        finally:
+            timer.cancel()
+            close = getattr(process.stdout, "close", None)
+            if close is not None:
+                close()
+    finally:
+        if temp_dir is not None:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+    return b"".join(chunks)
+
+
+def run_manual_retention(forget_args, environment) -> None:
+    """Restic forget/prune with the trusted transient environment.
+
+    Snapshots not addressed by the policy are never touched (restic forget
+    semantics over the target's exclusive repository); the outcome is static.
+    """
+    args = _validated_forget_args(forget_args)
+    repository = environment.get("RESTIC_REPOSITORY", "") if isinstance(environment, dict) else ""
+    if not isinstance(repository, str) or not repository.startswith("rclone:"):
+        raise ManualBackupVersionDumpError("Manual backup retention environment is incomplete.")
+    command = restic_command_with_backend_options(
+        [resolve_restic_executable(), *args], environment,
+    )
+    try:
+        prepared, temp_dir = _manual_rclone_environment(environment)
+    except Exception:
+        raise ManualBackupVersionDumpError("Manual backup retention run failed.") from None
+    try:
+        try:
+            result = subprocess.run(
+                command,
+                env=restic_subprocess_environment(prepared),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=_MANUAL_RUN_TIMEOUT_SECONDS,
+            )
+        except (OSError, ValueError, subprocess.SubprocessError):
+            raise ManualBackupVersionDumpError("Manual backup retention run failed.") from None
+        if result.returncode != 0:
+            raise ManualBackupVersionDumpError("Manual backup retention run failed.")
+    finally:
+        if temp_dir is not None:
+            shutil.rmtree(temp_dir, ignore_errors=True)
 
 
 def _safe_live_log_value(value: Any, fallback: str = "unknown") -> str:
@@ -2106,6 +2378,152 @@ class WorkerAgentService:
         stop_event.set()
         thread.join(timeout=1)
 
+    def _execute_manual_backup_write(self, job: Dict[str, Any]) -> WorkerJobExecutionResult:
+        """Write one manual export snapshot with trusted target storage.
+
+        The staged export and the transient per-lease runtime environment
+        travel from the Control Plane's signed export response inside this
+        call and nowhere else: neither the bytes, the resolved secrets nor
+        any Restic diagnostic ever enter the result summary, the job logs or
+        an exception. The terminal report is a static summary (the snapshot
+        ID is only reported after Restic itself confirmed it), and a failure
+        is a single attempt with no retry and no partial publication. A
+        missing or invalid environment header is the missing-staged-data
+        failure: the worker tries exactly once and never publishes.
+        """
+        job_id = job.get("id")
+        try:
+            contents, environment = self.control_plane_client.fetch_manual_backup_export(
+                self.config.worker_id, job_id, job.get("lease_token")
+            )
+        except Exception:
+            logger.info("Manual backup write failed for job %s (export unavailable)", job_id)
+            return WorkerJobExecutionResult(
+                status=JobStatus.FAILED,
+                result_summary={"state": "failed"},
+                log_lines=["manual backup export unavailable"],
+            )
+        try:
+            # T2: the strict per-lease marker is the only opt-in channel to
+            # the managed initialization of a Vaultline-derived repository;
+            # unmarked (or explicit) environments never initialize anything.
+            # The marker itself is consumed exactly here and stripped from the
+            # environment handed to Restic children: no flag ever enters a
+            # child process environment or a durable payload.
+            initialize_repository = (
+                isinstance(environment, dict)
+                and environment.get(MANUAL_BACKUP_INIT_REPOSITORY_ENVIRONMENT_KEY)
+                == MANUAL_BACKUP_INIT_REPOSITORY_ENVIRONMENT_VALUE
+            )
+            if initialize_repository and isinstance(environment, dict):
+                environment = {
+                    key: value
+                    for key, value in environment.items()
+                    if key != MANUAL_BACKUP_INIT_REPOSITORY_ENVIRONMENT_KEY
+                }
+            snapshot_id = write_manual_snapshot(
+                contents, environment, initialize_repository=initialize_repository,
+            )
+        except Exception:
+            logger.info("Manual backup write failed for job %s (%s)", job_id, "snapshot not confirmed")
+            return WorkerJobExecutionResult(
+                status=JobStatus.FAILED,
+                result_summary={"state": "failed"},
+                log_lines=["manual backup snapshot write failed"],
+            )
+        logger.info("Manual backup snapshot written for job %s", job_id)
+        return WorkerJobExecutionResult(
+            status=JobStatus.SUCCEEDED,
+            result_summary={"snapshot_id": snapshot_id, "state": "succeeded"},
+            log_lines=["manual backup snapshot written"],
+        )
+
+    def _execute_manual_backup_version_dump(self, job: Dict[str, Any]) -> WorkerJobExecutionResult:
+        """Dump one confirmed manual version and hand its exact bytes over.
+
+        The leased claim supplies the confirmed snapshot ID and the transient
+        per-lease environment through the same signed header channel as the
+        manual write export. The bytes travel only through the signed result
+        upload into the Control Plane's volatile download lane: never into
+        the result summary, the logs, a payload or any file. A failure is a
+        single static attempt with no retry and no publication."""
+        job_id = job.get("id")
+        lease_token = job.get("lease_token")
+        try:
+            snapshot_id, environment = manual_version_dump_claim(
+                self.control_plane_client, self.config.worker_id, job_id, lease_token
+            )
+        except Exception:
+            logger.info("Manual backup version download unavailable for job %s", job_id)
+            return WorkerJobExecutionResult(
+                status=JobStatus.FAILED,
+                result_summary={"state": "failed"},
+                log_lines=["manual backup version download unavailable"],
+            )
+        try:
+            contents = manual_dump_bytes(snapshot_id, environment)
+        except Exception:
+            logger.info("Manual backup version dump failed for job %s (dump failed)", job_id)
+            return WorkerJobExecutionResult(
+                status=JobStatus.FAILED,
+                result_summary={"state": "failed"},
+                log_lines=["manual backup version dump failed"],
+            )
+        try:
+            manual_version_result_post(
+                self.control_plane_client, self.config.worker_id, job_id, lease_token, contents
+            )
+        except Exception:
+            logger.info("Manual backup version result unavailable for job %s", job_id)
+            return WorkerJobExecutionResult(
+                status=JobStatus.FAILED,
+                result_summary={"state": "failed"},
+                log_lines=["manual backup version result unavailable"],
+            )
+        logger.info("Manual backup version dump transferred for job %s", job_id)
+        return WorkerJobExecutionResult(
+            status=JobStatus.SUCCEEDED,
+            result_summary={"state": "succeeded"},
+            log_lines=["manual backup version dump transferred"],
+        )
+
+    def _execute_manual_backup_version_retention(self, job: Dict[str, Any]) -> WorkerJobExecutionResult:
+        """Apply one explicitly dispatched manual retention policy.
+
+        The forget/prune arguments were validated Control Plane-side and are
+        revalidated here before any Restic run; the per-lease environment is
+        the only credential carrier and is never logged or reported. A failed
+        run is a single static attempt; snapshots not addressed by the policy
+        are never touched."""
+        job_id = job.get("id")
+        payload = job.get("payload") if isinstance(job.get("payload"), dict) else {}
+        try:
+            environment = manual_retention_environment(
+                self.control_plane_client, self.config.worker_id, job_id, job.get("lease_token")
+            )
+        except Exception:
+            logger.info("Manual backup retention unavailable for job %s", job_id)
+            return WorkerJobExecutionResult(
+                status=JobStatus.FAILED,
+                result_summary={"state": "failed"},
+                log_lines=["manual backup retention unavailable"],
+            )
+        try:
+            run_manual_retention(payload.get("forget_args"), environment)
+        except Exception:
+            logger.info("Manual backup retention failed for job %s (forget failed)", job_id)
+            return WorkerJobExecutionResult(
+                status=JobStatus.FAILED,
+                result_summary={"state": "failed"},
+                log_lines=["manual backup retention failed"],
+            )
+        logger.info("Manual backup retention applied for job %s", job_id)
+        return WorkerJobExecutionResult(
+            status=JobStatus.SUCCEEDED,
+            result_summary={"state": "succeeded"},
+            log_lines=["manual backup retention applied"],
+        )
+
     def _fetch_jobs(self, worker_id: str, interactive: bool) -> List[Dict[str, Any]]:
         if interactive:
             fetch_interactive = self._optional_method(self.control_plane_client, "fetch_interactive_jobs")
@@ -2241,6 +2659,20 @@ class WorkerAgentService:
             )
 
         try:
+            if command == MANUAL_BACKUP_WRITE_COMMAND:
+                # Manual export writes are handled early: a bounded, static
+                # outcome flow that never shares the generic command processing.
+                return self._execute_manual_backup_write(job)
+
+            if command == MANUAL_BACKUP_VERSION_DUMP_COMMAND:
+                # Manual version downloads are handled early: a bounded, static
+                # outcome flow whose bytes never enter results, logs or payloads.
+                return self._execute_manual_backup_version_dump(job)
+
+            if command == MANUAL_BACKUP_VERSION_RETENTION_COMMAND:
+                # Explicitly dispatched manual retention; static outcome only.
+                return self._execute_manual_backup_version_retention(job)
+
             if command == "inventory.refresh":
                 inventory = self.runtime.collect_inventory()
                 self.control_plane_client.sync_inventory(self.config.worker_id, inventory)

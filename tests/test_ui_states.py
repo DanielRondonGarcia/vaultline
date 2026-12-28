@@ -2319,6 +2319,39 @@ if (fmtDate(instant) !== expectedBrowser) throw new Error("event timestamp fell 
         self.assertIsNotNone(trigger_renderer)
         self.assertIn("escapeHtml", trigger_renderer.group(0))
 
+    def test_jobs_label_manual_backup_origin_in_badge_and_filter(self):
+        if not shutil.which("node"):
+            self.skipTest("Node.js is not installed")
+        snippets = []
+        for pattern in (
+            r"function escapeHtml\(str\) \{.*?\n    \}",
+            r"function (?:jobTriggerInfo|jobTriggerLabel|fmtJobTrigger)\(trigger\) \{.*?\n    \}",
+            r"const JOB_TRIGGER_OPTIONS = [^\n]+;",
+            r"const renderJobFilterOptions = [^\n]+;",
+        ):
+            matches = re.findall(pattern, self.source, re.S)
+            self.assertTrue(matches, pattern)
+            snippets.extend(matches)
+        result = subprocess.run(
+            ["node", "-"],
+            input="\n".join(snippets) + """
+console.log(JSON.stringify({
+  badge: fmtJobTrigger('manual_backups'),
+  options: renderJobFilterOptions(JOB_TRIGGER_OPTIONS, jobTriggerLabel),
+}));
+""",
+            capture_output=True, text=True, encoding="utf-8", timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, "")
+        rendered = json.loads(result.stdout)
+        self.assertEqual(
+            rendered["badge"],
+            '<span class="job-badge job-pending" title="Origen: Backups manuales">'
+            '<span class="job-badge-icon">M</span>Backups manuales</span>',
+        )
+        self.assertIn('<option value="manual_backups">Backups manuales</option>', rendered["options"])
+
     def test_jobs_show_target_name_above_muted_worker_name(self):
         self.assertIn('class="job-identity"', self.source)
         self.assertIn('class="job-identity-target"', self.source)
@@ -3672,6 +3705,8 @@ class PageScopedLoaderUiStateTests(unittest.TestCase):
             + refresh.group(0)
             + r'''
 const calls = [];
+const manualPath = "/api/v1/manual-backup-targets";
+let manualResponse;
 const state = {
   currentUser: "admin", currentRole: "admin", currentView: "dashboard",
   workers: [], targets: [], jobs: [], jobStats: null, storageProfiles: [],
@@ -3686,11 +3721,15 @@ const apiGet = async path => {
   if (path === "/api/v1/version") return { version: "test" };
   if (path === "/api/v1/jobs?limit=5") return { items: [], total: 0 };
   if (path.startsWith("/api/v1/jobs/stats?")) return { total: 0, by_status: {}, by_day: [] };
+  if (path === manualPath) return manualResponse;
   return { items: [] };
 };
 const applyDashboardJobs = () => {};
 const renderVersionBanner = () => {};
-const route = () => {};
+const routes = [];
+const route = () => routes.push(currentRouteView());
+const sidebarStates = [];
+const renderSidebar = () => sidebarStates.push(Boolean(state.pageDataLoaded.manualTargets));
 (async () => {
   await refreshAll();
   const pageOnly = [
@@ -3703,6 +3742,27 @@ const route = () => {};
   for (const path of ["/api/v1/workers", "/api/v1/targets", "/api/v1/jobs?limit=5", "/api/v1/config/public", "/api/v1/storage-profiles"]) {
     if (!calls.includes(path)) throw new Error(`missing home dependency ${path}: ${JSON.stringify(calls)}`);
   }
+  const adminCalls = [...calls];
+  if (adminCalls.includes(manualPath)) throw new Error("admin dashboard fetched the manual catalog");
+  state.currentRole = "viewer";
+  calls.length = 0;
+  let resolveCatalog;
+  manualResponse = new Promise(resolve => { resolveCatalog = resolve; });
+  await refreshAll();
+  if (routes.at(-1) !== "dashboard" || sidebarStates.length) throw new Error("catalog blocked or changed viewer dashboard navigation");
+  if (JSON.stringify(calls) !== JSON.stringify([...adminCalls, manualPath])) throw new Error(`unexpected viewer dashboard requests: ${JSON.stringify(calls)}`);
+  const manualTarget = {id: "router-a", name: "Router", enabled: false};
+  resolveCatalog({items: [manualTarget]});
+  await new Promise(resolve => setImmediate(resolve));
+  if (sidebarStates.join() !== "true" || state.manualTargets[0] !== manualTarget) throw new Error("viewer sidebar did not receive the scoped catalog");
+  manualResponse = {then: (_, reject) => reject(new Error("catalog unavailable"))};
+  await refreshAll();
+  await new Promise(resolve => setImmediate(resolve));
+  if (sidebarStates.join() !== "true,false" || routes.at(-1) !== "dashboard") throw new Error("failed catalog did not hide the viewer menu without interrupting navigation");
+  window.location.hash = "#/manualbackups/router-a/versions/version-a";
+  calls.length = 0;
+  await refreshAll();
+  if (routes.at(-1) !== "manualbackups" || calls.includes(manualPath)) throw new Error("viewer direct navigation did not hand catalog loading to setView");
   process.stdout.write(JSON.stringify(calls));
 })().catch(error => { console.error(error); process.exitCode = 1; });
 '''
@@ -3713,6 +3773,7 @@ const route = () => {};
             text=True,
             encoding="utf-8",
             check=False,
+            timeout=10,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn("/api/v1/auth/me", refresh_source)
@@ -3824,6 +3885,12 @@ class SettingsUiAdjustmentsTests(unittest.TestCase):
             self.css,
             r"#settingsFormSave\[hidden\]\s*,\s*#settingsFormActions\[hidden\]\s*\{\s*display:\s*none\s*!important\s*;",
         )
+
+    def test_mobile_sidebar_footer_fits_the_collapsed_rail(self):
+        css = UI_APP_CSS_PATH.read_text(encoding="utf-8")
+        mobile = css.split("@media (max-width: 768px)")[-1]
+        self.assertRegex(mobile, r"\.sidebar-version\s*\{\s*display: none;")
+        self.assertRegex(mobile, r"\.sidebar-footer-row\s*\{[^}]*justify-content: center;[^}]*padding: 8px 0;")
 
     def test_settings_sidebar_link_is_pinned_after_operations_and_before_session(self):
         nav_items = re.search(r"const NAV_ITEMS = \[.*?\n    \];", self.source, re.S)

@@ -27,6 +27,7 @@ from src.control_plane.application.ports.ports import (
     WorkerRepository,
     WorkerScheduleClaimRepository,
     JOB_LISTING_SORT_KEYS,
+    MANUAL_BACKUP_RETENTION_COMMAND,
     build_job_stats,
     job_stats_day_keys,
 )
@@ -2043,6 +2044,33 @@ class SQLiteJobRepository(SQLiteRepositoryBase, JobRepository):
                 )
             )
         return jobs
+
+    def has_active_manual_retention_for_target(self, manual_target_id: str) -> bool:
+        """Bounded scoped projection: never reads or decodes any job payload.
+
+        The query keeps the exact command and exact payload-reference match
+        and fails closed: a matching retention row is active unless its
+        status is a known terminal outcome — ``succeeded``, ``failed`` and
+        ``canceled`` plus the documented ``cancelled`` alias — while a NULL
+        or unknown status blocks defensively. Only the id is selected, so no
+        payload is ever decoded or disclosed.
+        """
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT id FROM jobs
+                WHERE command = ?
+                  AND json_extract(payload_json, '$.manual_target_id') = ?
+                  AND (status IS NULL OR status NOT IN
+                       ('succeeded', 'failed', 'canceled', 'cancelled'))
+                LIMIT 1
+                """,
+                (
+                    MANUAL_BACKUP_RETENTION_COMMAND,
+                    manual_target_id,
+                ),
+            ).fetchone()
+        return row is not None
 
     def list_for_unconfirmed_outcomes(self) -> List[JobRecord]:
         """Bounded candidate query for the 24-hour outcome reconciliation.

@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="es">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Versiones de router-sede-norte · Vaultline</title>
+<style>
+:root{
+  --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+
+  --tracking-normal: -0.01em;
+
+  --spacing: 4px;
+
+  --radius: 8px;
+
+  --background: #0a0a0a;
+  --foreground: #ededed;
+  --card: #111111;
+  --card-foreground: #ededed;
+  --muted: #1a1a1a;
+  --muted-foreground: #a1a1a1;
+  --border: #262626;
+  --input: #1e1e1e;
+
+  --primary: #ffffff;
+  --primary-foreground: #0a0a0a;
+  --secondary: #262626;
+  --secondary-foreground: #ededed;
+  --accent: #1a1a1a;
+  --accent-foreground: #fafafa;
+  --destructive: #ff5757;
+
+  --sidebar: #0a0a0a;
+  --sidebar-foreground: #a1a1a1;
+  --sidebar-border: #262626;
+  --sidebar-primary: #262626;
+  --sidebar-primary-foreground: #fafafa;
+  --sidebar-accent: #1a1a1a;
+  --sidebar-accent-foreground: #fafafa;
+
+  --ring: #5b5b5b;
+
+  --chart-1: #4f46e5;
+  --chart-2: #6366f1;
+  --chart-3: #ec4899;
+  --chart-4: #f472b6;
+  --chart-5: #e5e7eb;
+
+  --success: #4ade80;
+  --warning: #facc15;
+
+  --shadow-2xs: 0 1px 2px 0 rgb(0 0 0 / 0.2);
+  --shadow-xs: 0 1px 3px 0 rgb(0 0 0 / 0.3);
+  --shadow-sm: 0 2px 4px -1px rgb(0 0 0 / 0.25), 0 1px 2px -1px rgb(0 0 0 / 0.2);
+  --shadow-md: 0 4px 8px -2px rgb(0 0 0 / 0.3), 0 2px 4px -2px rgb(0 0 0 / 0.2);
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--background);color:var(--foreground);font:14px/1.5 var(--font-sans);color-scheme:dark}
+main{max-width:1120px;margin:auto;padding:clamp(16px,4vw,52px)}
+a{color:var(--foreground)}h1,h2,p{margin:0}h1{font-size:clamp(24px,4vw,36px);overflow-wrap:anywhere}h2{font-size:18px}.muted,small{color:var(--muted-foreground)}small{display:block}
+.crumb,.btn{display:inline-flex;align-items:center;min-height:40px;gap:6px}
+:focus-visible{outline:2px solid var(--foreground);outline-offset:3px}
+.head,.row,.actions,.title{display:flex;align-items:center;gap:12px;flex-wrap:wrap}.head,.row{justify-content:space-between}.head{margin:12px 0 28px}
+.btn{font:inherit;cursor:pointer;padding:0 14px;border:1px solid var(--border);border-radius:var(--radius);background:var(--secondary);color:var(--secondary-foreground);text-decoration:none}.primary{background:var(--primary);color:var(--primary-foreground);font-weight:600}
+.pill{color:var(--success);font-size:13px}.list{margin:12px 0 24px;padding:0;list-style:none;background:var(--card);border:1px solid var(--border);border-radius:var(--radius)}.list li{padding:16px}.list li+li{border-top:1px solid var(--border)}.name{overflow-wrap:anywhere}
+details{border-top:1px solid var(--border);padding-top:12px}summary{cursor:pointer}.progress{padding:12px 16px;margin-bottom:24px;border:1px solid var(--border);border-radius:var(--radius);background:var(--card)}.progress strong{color:var(--warning)}
+dialog{max-width:min(580px,calc(100% - 32px));width:100%;background:var(--card);color:var(--foreground);border:1px solid var(--border);border-radius:var(--radius);padding:20px}pre{font-family:var(--font-mono);white-space:pre-wrap;overflow-wrap:anywhere;background:var(--background);padding:12px}
+@media(max-width:520px){.head .actions,.row .actions{width:100%}.row .btn{min-height:44px}}
+</style>
+<main>
+<a href="#destinos" class="crumb" id="destinos"><span aria-hidden="true">←</span> Todos los destinos manuales</a>
+<header class="head"><div><div class="title"><h1>router-sede-norte</h1><span class="pill">Habilitado</span></div><p class="muted">Respaldos manuales de configuración</p></div><button class="btn primary" type="button" data-open="upload">+ Nueva versión</button></header>
+<section class="progress" aria-label="Estado de la última subida"><strong>Subida en proceso</strong><p class="muted">El archivo aparecerá en el historial cuando se confirme el respaldo.</p></section>
+<section aria-labelledby="versions"><h2 id="versions">Historial de versiones</h2><p class="muted">Versiones confirmadas, de la más reciente a la más antigua.</p>
+<ul class="list">
+<li class="row"><div><strong class="name">router-sede-norte.cfg</strong><small>2 dic 2026 · 16:42 · admin · CHG-702</small><p>Se actualizaron los servidores DNS del sitio.</p></div><div class="actions"><button type="button" class="btn" data-open="preview">Ver contenido</button><a class="btn" href="data:text/plain,hostname%20router-sede-norte" download="router-sede-norte.cfg">Descargar</a></div></li>
+<li class="row"><div><strong class="name">router-sede-norte.cfg</strong><small>28 nov 2026 · 09:30 · admin · CHG-687</small><p>Configuración anterior al cambio de DNS.</p></div><div class="actions"><button type="button" class="btn" data-open="preview-old">Ver contenido</button><a class="btn" href="data:text/plain,hostname%20router-sede-norte%0A%23%20baseline" download="router-sede-norte.cfg">Descargar</a></div></li>
+</ul></section>
+<details><summary>Configuración del destino</summary><p class="muted">Almacenamiento: OCI · Retención: política mensual</p></details>
+<dialog id="preview" aria-labelledby="preview-title"><h2 id="preview-title">router-sede-norte.cfg</h2><pre>hostname router-sede-norte</pre><form method="dialog"><button class="btn" autofocus>Cerrar</button></form></dialog>
+<dialog id="preview-old" aria-labelledby="preview-old-title"><h2 id="preview-old-title">router-sede-norte.cfg · 28 nov</h2><pre>hostname router-sede-norte
+# baseline</pre><form method="dialog"><button class="btn" autofocus>Cerrar</button></form></dialog>
+<dialog id="upload" aria-labelledby="upload-title"><h2 id="upload-title">Nueva versión</h2><p>Adjunta el archivo original o pega su contenido como texto.</p><label>Archivo <input type="file"></label><form method="dialog"><button class="btn" autofocus>Cerrar</button></form></dialog>
+</main>
+<script>document.querySelectorAll('[data-open]').forEach(button=>button.addEventListener('click',()=>document.getElementById(button.dataset.open).showModal()));</script>
+</html>

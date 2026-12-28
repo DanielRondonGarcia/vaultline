@@ -217,6 +217,7 @@
       { id: "dashboard", label: "Dashboard", icon: "dashboard", roles: ["admin", "operator", "viewer"] },
       { id: "workers", label: "Workers", icon: "workers", roles: ["admin", "operator", "viewer"] },
       { id: "targets", label: "Targets", icon: "targets", roles: ["admin", "operator", "viewer"] },
+      { id: "manualbackups", label: "Backups manuales", icon: "targets", roles: ["admin", "operator", "viewer"] },
       { id: "jobs", label: "Jobs", icon: "jobs", roles: ["admin", "operator", "viewer"] },
       { id: "reports", label: "Informes", icon: "reports", roles: ["admin", "operator", "viewer"] },
       { id: "storage", label: "Storage", icon: "storage", roles: ["admin", "operator"] },
@@ -233,6 +234,7 @@
       storageProfiles: [],
       retentionPolicies: [],
       secrets: [],
+      manualTargets: [],
       localUsers: [],
       userManagement: null,
       currentUser: null,
@@ -479,6 +481,7 @@
       const raw = String(trigger || "").trim();
       const known = {
         manual: { cls: "job-pending", icon: "M", label: "Manual" },
+        manual_backups: { cls: "job-pending", icon: "M", label: "Backups manuales" },
         schedule: { cls: "job-running", icon: "C", label: "Cron automatico" },
         automatic: { cls: "job-success", icon: "S", label: "Sistema automatico" },
         interactive: { cls: "job-canceled", icon: "I", label: "Interactivo" },
@@ -628,7 +631,13 @@
       const sidebar = document.getElementById("sidebar");
       const settingsItem = NAV_ITEMS.find(item => item.id === "settings");
       const showSettings = settingsItem && (!state.currentRole || settingsItem.roles.includes(state.currentRole));
-      const items = NAV_ITEMS.filter(item => item.id !== "settings" && (!state.currentRole || item.roles.includes(state.currentRole)));
+      const items = NAV_ITEMS.filter(item => {
+        if (item.id === "settings" || (state.currentRole && !item.roles.includes(state.currentRole))) return false;
+        if (item.id === "manualbackups" && state.currentRole === "viewer") {
+          return state.pageDataLoaded?.manualTargets && state.manualTargets?.length > 0;
+        }
+        return true;
+      });
       sidebar.innerHTML = `
         <div class="workspace"><img src="/favicon.ico" class="sidebar-logo" alt="logo" /><span>Vaultline</span></div>
         <div class="section-label">Operacion</div>
@@ -661,7 +670,7 @@
     function renderTopbar() {
       const topbar = document.getElementById("topbar");
       const titles = {
-        dashboard: "Dashboard", workers: "Workers", targets: "Targets", jobs: "Jobs", reports: "Informes",
+        dashboard: "Dashboard", workers: "Workers", targets: "Targets", manualbackups: "Backups manuales", jobs: "Jobs", reports: "Informes",
         storage: "Storage Profiles", retention: "Retention Policies", secrets: "Secretos", users: "Usuarios", settings: "Settings",
       };
       topbar.innerHTML = `
@@ -760,6 +769,13 @@
         loadSecrets();
       } else if (view === "retention") {
         loadRetentionPolicies();
+      } else if (view === "manualbackups") {
+        load("manualTargets", "/api/v1/manual-backup-targets", response => { state.manualTargets = response.items || []; });
+        if (isAdmin) {
+          loadStorageProfiles();
+          loadRetentionPolicies();
+          load("manualbackupsWorkers", "/api/v1/workers", response => { state.workers = response.items || []; });
+        }
       } else if (view === "secrets") {
         loadSecrets();
       } else if (view === "users") {
@@ -781,10 +797,22 @@
     function setView(view) {
       const navItem = NAV_ITEMS.find(item => item.id === view);
       if (!navItem || !navItem.roles.includes(state.currentRole)) view = "dashboard";
+      if (state.currentRole === "viewer" && (view === "manualbackups" || state.currentView === "manualbackups")) {
+        // Invalida lecturas previas antes de volver a consultar el alcance.
+        manualSnapshotDetailRequestSeq += 1;
+        manualDetailHistoryRequestSeq += 1;
+      }
       const preservedTargetDropdown = view === "targets" && state.currentView === "targets"
         ? captureTargetDropdownState()
         : null;
       if (state.currentView !== view && currentLogJobId) closeLogPanel();
+      if (state.currentView === "manualbackups") {
+        // Salir de los backups manuales hacia otra vista (o re-render)
+        // cancela el watcher de estado y la vista previa antes de retirar
+        // su DOM; no toca temporizadores de las demas vistas.
+        abortManualPreview();
+        stopManualSubmissionWatch();
+      }
       state.currentView = view;
       if (view !== "jobs") {
         stopJobsPolling();
@@ -798,7 +826,7 @@
       const content = document.getElementById("content");
       content.innerHTML = "";
       const viewRenderers = {
-        dashboard: renderDashboard, workers: renderWorkers, targets: renderTargets, jobs: renderJobs,
+        dashboard: renderDashboard, workers: renderWorkers, targets: renderTargets, manualbackups: renderManualBackups, jobs: renderJobs,
         storage: renderStorage, retention: renderRetention, secrets: renderSecrets, users: renderUsers, settings: renderSettings,
         reports: renderReports,
       };
@@ -810,13 +838,18 @@
         renderer(content);
         if (preservedTargetDropdown) restoreTargetDropdownState(preservedTargetDropdown);
       };
-      const pageData = loadPageData(view);
+      const viewerManual = view === "manualbackups" && state.currentRole === "viewer";
+      const pageData = viewerManual ? loadPageData(view, true) : loadPageData(view);
       if (!pageData) {
         renderCurrentView();
         return;
       }
       content.innerHTML = '<div class="helper" role="status">Cargando información...</div>';
-      pageData.then(renderCurrentView).catch(error => {
+      pageData.then(() => {
+        if (viewerManual) renderSidebar();
+        renderCurrentView();
+      }).catch(error => {
+        if (viewerManual) renderSidebar();
         if (generation !== viewRenderGeneration || state.currentView !== view) return;
         content.innerHTML = '<div class="helper" role="alert">No se pudo cargar la información de esta página.</div>';
         if (error.message !== "auth") console.error(error);
@@ -825,6 +858,13 @@
 
     function currentRouteView() {
       const hash = window.location.hash.replace(/^#\/?/, "") || "dashboard";
+      if (hash.startsWith("manualbackups/")) {
+        // Ruta de detalle acotada: #/manualbackups/:targetId pertenece al view
+        // de backups manuales. La visibilidad del enlace no impide resolver
+        // una ruta directa contra el catálogo acotado por el servidor.
+        const manualItem = NAV_ITEMS.find(item => item.id === "manualbackups");
+        return manualItem && manualItem.roles.includes(state.currentRole) ? "manualbackups" : "dashboard";
+      }
       const navItem = NAV_ITEMS.find(item => item.id === hash);
       return navItem && navItem.roles.includes(state.currentRole) ? navItem.id : "dashboard";
     }
@@ -833,7 +873,8 @@
       const previousView = state.currentView;
       const requestedHash = window.location.hash.replace(/^#\/?/, "") || "dashboard";
       const view = currentRouteView();
-      const requestedItem = NAV_ITEMS.find(item => item.id === requestedHash);
+      const requestedItem = NAV_ITEMS.find(item => item.id === requestedHash)
+        || (requestedHash.startsWith("manualbackups/") ? NAV_ITEMS.find(item => item.id === "manualbackups") : null);
       if (requestedItem && !requestedItem.roles.includes(state.currentRole)) window.location.hash = "#/dashboard";
       setView(view);
       if (view === "dashboard" && previousView !== view) void refreshDashboardJobs();
@@ -1833,6 +1874,1569 @@ vaultline-worker service status`;
       });
     }
 
+    // === Manual backups (T6) ===
+    // Superficie UI para los targets de backup manuales (S1/S3-S6): la lista y
+    // el historial se sirven desde el API acotado; la UI nunca muestra
+    // contenido de configuracion, bytes, lineas de log de jobs ni
+    // identidades de repositorio o snapshot.
+    const MANUAL_BACKUP_MAX_BYTES = 16 * 1024 * 1024;
+    const MANUAL_BACKUP_SIZE_MESSAGE = "El archivo supera el limite de 16 MiB por export manual.";
+    // Vista previa acotada: mismo origen, ruta autorizada por version, sin
+    // almacenamiento ni registro del contenido (riesgo 2 de T3).
+    const MANUAL_PREVIEW_MAX_BYTES = 512 * 1024;
+    // Integración de estado de subida (T5, S3): sondeo acotado sobre la ruta
+    // de solo metadatos del backend (T4), sin ids de job ni reintentos de
+    // subida; los overrides con let son ganchos deterministas para pruebas.
+    const MANUAL_SUBMISSION_STATES = ["pending", "running", "confirmed", "failed", "unconfirmed"];
+    let manualSubmissionPollIntervalMs = 2000;
+    let manualSubmissionPollMaxAttempts = 10;
+    let manualSubmissionRequestTimeoutMs = 20000;
+    let manualSubmissionActiveController = null;
+    let manualSubmissionActiveTimer = null;
+    let manualDetailHistoryRequestSeq = 0;
+    let manualSnapshotDetailRequestSeq = 0;
+    let manualSubmissionWatch = { token: 0, targetId: null, timer: null, attempts: 0, activeAttempt: false, activeAttemptToken: null };
+    // Compuerta de subida por destino: una sola subida en vuelo por target;
+    // un segundo clic del mismo destino reutiliza la promesa existente sin
+    // releer el archivo ni reenviar el transporte.
+    let manualSubmissionInFlight = null;
+    const MANUAL_PREVIEW_TOO_LARGE = "La vista previa solo cubre archivos de hasta 512 KiB. Usa Descargar para obtener el archivo completo.";
+    const MANUAL_PREVIEW_NOT_TEXT = "El archivo no se puede mostrar como texto legible. Descárgalo para revisarlo.";
+    const MANUAL_PREVIEW_UNAVAILABLE = "No se pudo cargar la vista previa. Descarga el archivo para revisarlo.";
+    // Nota obligatoria (S3): etiqueta, aviso visible y fallback historical.
+    const MANUAL_NOTE_REQUIRED_LABEL = "¿Qué cambió? (obligatorio)";
+    const MANUAL_NOTE_REQUIRED_MESSAGE = "La nota es obligatoria: describe qué cambió antes de subir la versión.";
+    const MANUAL_NOTE_LEGACY_FALLBACK = "Sin nota registrada";
+    // Espacio de trabajo por snapshot (S4): resolución en vuelo y estados
+    // inmediatos del envío, sin porcentajes inventados ni ids de job.
+    const MANUAL_SNAPSHOT_UNAVAILABLE_MESSAGE = "Este snapshot ya no está disponible: actualiza el historial del destino.";
+    const MANUAL_SUBMISSION_SENDING_MESSAGE = "Enviando archivo…";
+    const MANUAL_PREVIEW_LOADING_MESSAGE = "Cargando contenido…";
+    const MANUAL_SNAPSHOT_SHOW_LABEL = "Ver contenido";
+    const MANUAL_SNAPSHOT_SHOW_BUSY_LABEL = "Cargando…";
+    let manualPreviewGeneration = 0;
+    let manualPreviewController = null;
+
+    function manualTargetStatusPill(target) {
+      return target.enabled
+        ? '<span class="pill ok">Habilitado</span>'
+        : '<span class="pill muted">Deshabilitado</span>';
+    }
+
+    function manualDownloadHref(targetId, jobId) {
+      return `/api/v1/manual-backup-targets/${encodeURIComponent(targetId)}/versions/${encodeURIComponent(jobId)}/download`;
+    }
+
+    function manualVersionTimestamp(ts) {
+      if (!ts) return "";
+      const raw = String(ts);
+      // El API puede emitir ...+00:00Z: solo un sufijo Z tras un
+      // desplazamiento numerico ISO (+HH:MM/-HH:MM) se retira aqui,
+      // en el formateador de versiones; un Z normal sigue funcionando.
+      const normalized = /[+-]\d{2}:\d{2}Z$/.test(raw) ? raw.slice(0, -1) : raw;
+      const parsed = new Date(normalized);
+      if (Number.isNaN(parsed.getTime())) return raw;
+      try {
+        return parsed.toLocaleString("es-CO", { dateStyle: "short", timeStyle: "short" });
+      } catch (e) {
+        return raw;
+      }
+    }
+
+    function manualSnapshotEntryMarkup(targetId, version) {
+      const note = version && version.note ? String(version.note).trim() : "";
+      const timestamp = manualVersionTimestamp((version && (version.confirmed_at || version.submitted_at)) || "");
+      const uploader = version && version.uploader ? String(version.uploader) : "";
+      const ticket = version && version.change_ticket ? String(version.change_ticket) : "";
+      const metaParts = [timestamp, uploader];
+      if (version.snapshot_short_id) metaParts.push("Snapshot " + version.snapshot_short_id);
+      if (ticket) metaParts.push(ticket);
+      // Un solo enlace por snapshot confirmado (S4): la vista y descarga del
+      // contenido viven dentro de la ruta del snapshot, no aqui.
+      return `
+        <li class="manual-snapshot-entry"><a class="manual-version-row" href="#/manualbackups/${encodeURIComponent(targetId)}/versions/${encodeURIComponent(version.job_id)}">
+          <span class="manual-snapshot-entry-info">
+            <strong class="manual-snapshot-note">${escapeHtml(note || MANUAL_NOTE_LEGACY_FALLBACK)}</strong>
+            <small class="manual-snapshot-meta">${escapeHtml(metaParts.filter(Boolean).join(" · "))}</small>
+            <small class="manual-snapshot-filename mono">${escapeHtml(version.filename)}</small>
+          </span>
+          <span class="manual-version-open" aria-hidden="true">Abrir <span aria-hidden="true">→</span></span>
+        </a></li>`;
+    }
+
+    function manualHistoryMarkup(targetId, versions) {
+      const items = Array.isArray(versions) ? versions : [];
+      const entries = items.length
+        ? items.map(version => manualSnapshotEntryMarkup(targetId, version)).join("")
+        : '<li class="empty-state">Sin versiones confirmadas todavia</li>';
+      return `
+        <section class="manual-history">
+          <div class="manual-section-head"><h3>Historial de snapshots</h3><p class="manual-section-subtitle">Abre un snapshot para ver su contenido o descargar el original.</p></div>
+          <ul class="manual-snapshot-list">${entries}</ul>
+        </section>`;
+    }
+
+    function manualUploadFormMarkup() {
+      return `
+        <section class="manual-upload-details form-section" id="manualUploadDetails" hidden><div class="manual-upload-panel-head"><h3>Subir nueva versión</h3><button type="button" class="btn sm" id="manualUploadClose">Cerrar</button></div>
+          <form id="manualUploadForm">
+            <div class="manual-source" role="radiogroup" aria-label="Origen del respaldo">
+              <label><input type="radio" name="manualSource" id="manualSourceFile" checked /> Archivo</label>
+              <label><input type="radio" name="manualSource" id="manualSourceText" /> Pegar texto</label>
+              <span class="hint">Máximo 16 MiB</span>
+            </div>
+            <div class="field manual-file-source">
+              <input id="manualUploadFile" type="file" aria-label="Archivo de configuración" />
+            </div>
+            <div class="manual-text-source">
+              <div class="field"><label for="manualPasteText">Configuración</label><textarea id="manualPasteText" rows="5" spellcheck="false" placeholder="Pega aquí la configuración"></textarea></div>
+              <div class="field"><label for="manualPasteFilename">Nombre del archivo (opcional)</label><input id="manualPasteFilename" placeholder="config.txt" /></div>
+            </div>
+            <div class="field"><label for="manualNote">${MANUAL_NOTE_REQUIRED_LABEL}</label><textarea id="manualNote" required rows="2" placeholder="Ej.: actualicé los servidores DNS."></textarea></div>
+            <div class="field" id="manualTicketField" hidden>
+              <label for="manualChangeTicket">Ticket de cambio (opcional)</label>
+              <input id="manualChangeTicket" placeholder="CHG-1234" />
+            </div>
+            <div class="manual-upload-actions">
+              <button type="button" class="btn sm" id="manualAddTicket" aria-controls="manualTicketField" aria-expanded="false">+ Añadir ticket</button>
+              <button type="submit" class="btn primary" id="manualUploadSubmit">Subir versión</button>
+            </div>
+            <div id="manualUploadError" class="form-error" role="alert" style="display:none;"></div>
+            <div id="manualUploadStatus" class="helper" role="status" aria-live="polite"></div>
+          </form>
+        </section>`;
+    }
+
+    function manualStorageProfileName(profileId) {
+      const profile = profileId && (state.storageProfiles || []).find(item => String(item.id) === String(profileId));
+      return typeof profile?.name === "string" && profile.name.trim() ? profile.name : "Perfil no disponible";
+    }
+
+    function manualRetentionPolicyName(policyId) {
+      if (!policyId) return "Sin política";
+      const policy = (state.retentionPolicies || []).find(item => String(item.id) === String(policyId));
+      return typeof policy?.name === "string" && policy.name.trim() ? policy.name : "Política no disponible";
+    }
+
+    const MANUAL_GRANT_ROLES = [["operator", "Operador"], ["viewer", "Lector"]];
+
+    function manualRoleSelectionMarkup(prefix, roles = [], hidden = false) {
+      return `<fieldset id="${prefix}Roles" class="manual-role-grants" aria-describedby="${prefix}RolesHint"${hidden ? " hidden" : ""}>
+        <legend>Perfiles autorizados</legend>
+        <p class="helper" id="${prefix}RolesHint">Cada miembro actual o futuro de un perfil seleccionado podrá acceder al historial existente. Sin selección, solo los administradores tienen acceso.</p>
+        <div class="manual-role-options">${MANUAL_GRANT_ROLES.map(([role, label]) => `
+          <label class="switch-row" for="${prefix}Role_${role}">${label}
+            <input type="checkbox" id="${prefix}Role_${role}"${roles.includes(role) ? " checked" : ""} />
+          </label>`).join("")}</div>
+      </fieldset>`;
+    }
+
+    function selectedManualRoles(prefix) {
+      return MANUAL_GRANT_ROLES.filter(([role]) => document.getElementById(`${prefix}Role_${role}`)?.checked)
+        .map(([role]) => role);
+    }
+
+    function manualGrantSummary(target, short = false) {
+      if (Array.isArray(target.allowed_roles)) {
+        const labels = MANUAL_GRANT_ROLES.filter(([role]) => target.allowed_roles.includes(role)).map(([, label]) => label);
+        return ["Perfiles autorizados", labels.join(", ") || "Solo administradores"];
+      }
+      return [short ? "Usuarios" : "Usuarios autorizados", (target.allowed_usernames || []).join(", ") || "—"];
+    }
+
+    function manualEditFormMarkup(target) {
+      const retentionOptions = ['<option value="">Sin politica</option>']
+        .concat((state.retentionPolicies || []).map(policy => `<option value="${escapeHtml(policy.id)}"${String(policy.id) === String(target.retention_policy_id) ? " selected" : ""}>${escapeHtml(policy.name)}</option>`))
+        .join("");
+      const users = (target.allowed_usernames || []).join(", ");
+      return `
+          <form id="manualTargetEditForm" data-manual-target="${escapeHtml(target.id)}">
+            <div class="form-grid">
+              <div class="field"><label for="manualEditName">Nombre</label><input id="manualEditName" value="${escapeHtml(target.name)}" required /></div>
+              <div class="field">
+                <label for="manualEditStorage">Almacenamiento</label>
+                <input id="manualEditStorage" value="${escapeHtml(manualStorageProfileName(target.storage_profile_id))}" disabled aria-describedby="manualEditStorageHint" />
+                <small class="helper" id="manualEditStorageHint">El perfil de almacenamiento no se puede cambiar después de crear el destino.</small>
+              </div>
+              <div class="field"><label for="manualEditRetention">Retencion</label><select id="manualEditRetention">${retentionOptions}</select></div>
+              ${Array.isArray(target.allowed_roles) ? "" : `
+                <div class="field" id="manualEditLegacyUsers"><label for="manualEditUsers">Usuarios autorizados (separados por coma)</label><input id="manualEditUsers" value="${escapeHtml(users)}" /></div>`}
+            </div>
+            ${Array.isArray(target.allowed_roles) ? manualRoleSelectionMarkup("manualEdit", target.allowed_roles) : `
+              <div class="manual-role-conversion">
+                <label class="switch-row" for="manualEditConvert">Autorizar por rol
+                  <input id="manualEditConvert" type="checkbox" role="switch" aria-describedby="manualEditConvertHint" aria-controls="manualEditRoles" />
+                </label>
+                <p class="helper" id="manualEditConvertHint">Al guardar con este interruptor activo, la selección de perfiles reemplaza los permisos por usuario; no se combinan.</p>
+                ${manualRoleSelectionMarkup("manualEdit", [], true)}
+              </div>`}
+            <div class="manual-config-availability">
+              <label class="manual-config-enabled" for="manualEditEnabled">
+                Habilitado
+                <input id="manualEditEnabled" type="checkbox" role="switch" aria-describedby="manualEditEnabledHint"${target.enabled ? " checked" : ""} />
+                <span class="manual-config-switch-track" aria-hidden="true"></span>
+              </label>
+              <p class="helper" id="manualEditEnabledHint">Permite subir archivos o pegar configuraciones para crear nuevas versiones. El cambio se aplica al guardar.</p>
+            </div>
+            <div id="manualEditStatus" class="helper" role="status" aria-live="polite"></div>
+            <div id="manualEditError" class="form-error" role="alert" style="display:none;"></div>
+            <section class="manual-config-retention" aria-labelledby="manualRetentionTitle">
+              <div>
+                <h4 id="manualRetentionTitle">Retención manual</h4>
+                <p class="helper" id="manualRetentionHelp">${target.retention_policy_id ? "Usa la política configurada. No se aplica automáticamente." : "Selecciona y guarda una política para ejecutar la retención."}</p>
+              </div>
+              <button type="button" class="btn sm" id="manualRetentionRun" aria-describedby="manualRetentionHelp"${target.retention_policy_id ? "" : " disabled"}>Ejecutar retención</button>
+            </section>
+          </form>`;
+    }
+
+    function manualTargetConfigMetaMarkup(target) {
+      const rows = [
+        ["Almacenamiento", manualStorageProfileName(target.storage_profile_id)],
+        ["Retención", manualRetentionPolicyName(target.retention_policy_id)],
+        manualGrantSummary(target),
+      ];
+      return `<div class="manual-config-meta" aria-label="Configuración del destino manual">${rows.map(([label, value]) => `
+        <div class="manual-config-meta-row"><span class="manual-config-label">${escapeHtml(label)}</span><span class="manual-config-value">${escapeHtml(value == null ? "—" : value)}</span></div>`).join("")}
+      </div>`;
+    }
+
+    function manualDetailTabsMarkup(targetId, settingsActive) {
+      // Navegación visible de pestañas bajo la cabecera del detalle (S1):
+      // enlaces semánticos de ruta con la pestaña activa marcada
+      // aria-current="page"; el estado seleccionado nunca es el foco de
+      // teclado (eso lo resuelven los estilos con tokens).
+      const historyHref = `#/manualbackups/${encodeURIComponent(targetId)}`;
+      const settingsHref = `${historyHref}/configuracion`;
+      return `\n        <nav class="manual-detail-tabs" aria-label="Secciones del destino">\n          <a class="manual-detail-tab" href="${historyHref}"${settingsActive ? "" : ' aria-current="page"'}>Historial</a>\n          <a class="manual-detail-tab manual-detail-tab-settings" href="${settingsHref}"${settingsActive ? ' aria-current="page"' : ""}>Configuración</a>\n        </nav>`;
+    }
+
+    function manualTargetConfigMarkup(target) {
+      // Panel de gestión admin (S1): vive en la pestaña Configuración, sin
+      // acordeón, con las mismas etiquetas legibles, los mismos manejadores
+      // y los mismos permisos que antes.
+      return `\n        <section class="form-section manual-config-panel" id="manualTargetConfigSection" aria-labelledby="manualConfigTitle">\n          <h3 id="manualConfigTitle">Configuración del destino</h3>
+          <div class="form-body">
+            ${manualTargetConfigMetaMarkup(target)}
+            ${manualEditFormMarkup(target)}
+            ${manualDeleteTargetZoneMarkup(target)}
+          </div>
+        </section>`;
+    }
+
+    function manualBackupWorkerId() {
+      return (state.workers || []).find(worker => worker.status === "online" && worker.id)?.id;
+    }
+
+    const MANUAL_BACKUP_EXECUTOR_UNAVAILABLE = "No hay un ejecutor disponible para crear el destino.";
+
+    function manualTargetCreateErrorMessage(error) {
+      const message = error?.message || "";
+      if (message.startsWith("the storage profile does not provide a usable rclone remote")) {
+        return "Revisa que el perfil de Storage tenga su archivo rclone.conf y que esté definida la ruta base del repositorio en Settings.";
+      }
+      if (message.startsWith("the storage profile and Settings provide no usable RESTIC_PASSWORD")) {
+        return "Configura la contraseña de Restic en Settings o vincula un secreto al perfil de Storage.";
+      }
+      if (message.startsWith("the storage profile must declare RESTIC_REPOSITORY")) {
+        return "El perfil de almacenamiento necesita un repositorio rclone. Configúralo en Storage como RESTIC_REPOSITORY, por ejemplo: rclone:remoto:ruta.";
+      }
+      return message || "No se pudo crear el destino manual.";
+    }
+
+    function manualCreateFormMarkup() {
+      const workerId = manualBackupWorkerId();
+      const storageOptions = (state.storageProfiles || []).map(profile => `<option value="${escapeHtml(profile.id)}">${escapeHtml(profile.name)}</option>`).join("");
+      const retentionOptions = ['<option value="">Sin politica</option>']
+        .concat((state.retentionPolicies || []).map(policy => `<option value="${escapeHtml(policy.id)}">${escapeHtml(policy.name)}</option>`))
+        .join("");
+      return `
+        <section id="manualCatalogCreate" class="manual-catalog-create" aria-labelledby="manualCatalogCreateTitle" hidden>
+          <h3 id="manualCatalogCreateTitle">Agregar destino</h3>
+          <form id="manualTargetCreateForm">
+            <div class="form-grid">
+              <div class="field"><label for="manualCreateName">Nombre</label><input id="manualCreateName" required /></div>
+              <div class="field"><label for="manualCreateStorage">Storage profile</label><select id="manualCreateStorage" ${(state.storageProfiles || []).length ? "" : "disabled"}>${storageOptions}</select></div>
+              <div class="field"><label for="manualCreateRetention">Retencion (opcional)</label><select id="manualCreateRetention">${retentionOptions}</select></div>
+              <div class="field"><label for="manualCreateEnabled">Habilitado</label><input id="manualCreateEnabled" type="checkbox" checked /></div>
+            </div>
+            ${manualRoleSelectionMarkup("manualCreate")}
+            <div class="helper">Usa cualquier perfil rclone de Storage. Vaultline reserva un repositorio exclusivo para este destino aunque el perfil lo compartan otros backups.</div>
+            ${workerId ? "" : `<div class="helper" role="status">${MANUAL_BACKUP_EXECUTOR_UNAVAILABLE}</div>`}
+            <div class="btn-row"><button type="submit" class="btn primary sm" id="manualCreateSubmit"${workerId ? "" : " disabled"}>Crear target</button></div>
+            <div id="manualCreateError" class="form-error" role="alert" style="display:none;"></div>
+          </form>
+        </section>`;
+    }
+
+    function currentManualDetailTargetId() {
+      const hash = window.location.hash.replace(/^#\/?/, "");
+      if (!hash.startsWith("manualbackups/")) return null;
+      const raw = hash.slice("manualbackups/".length).split("/")[0];
+      if (!raw) return null;
+      try { return decodeURIComponent(raw); } catch (_) { return raw; }
+    }
+
+    function currentManualDetailVersionId() {
+      // Ruta de snapshot: #/manualbackups/:targetId/versions/:versionId con
+      // identificadores opacos y codificados; sin segmento completo es null.
+      const hash = window.location.hash.replace(/^#\/?/, "");
+      if (!hash.startsWith("manualbackups/")) return null;
+      const segments = hash.slice("manualbackups/".length).split("/");
+      if (segments.length < 3 || segments[1] !== "versions" || !segments[2]) return null;
+      try { return decodeURIComponent(segments[2]); } catch (_) { return segments[2]; }
+    }
+
+    function currentManualDetailSettingsTab() {
+      // Pestaña admin de configuración (S1): #/manualbackups/:targetId/configuracion
+      // exacta, sin segmentos extra. Un hash profundo malformado falla de forma
+      // conservadora: la vista resultante es el historial normal, nunca los
+      // controles admin, y el resto del ruteo (lista y snapshots) no cambia.
+      const hash = window.location.hash.replace(/^#\/?/, "");
+      if (!hash.startsWith("manualbackups/")) return false;
+      const segments = hash.slice("manualbackups/".length).split("/");
+      return segments.length === 2 && segments[1] === "configuracion";
+    }
+
+    function manualDeleteTargetZoneMarkup(target) {
+      // Accion de administrador (S2): vive dentro de la Configuración del
+      // destino, también para destinos deshabilitados; la guarda real
+      // (versiones confirmadas / trabajos en curso) es del backend.
+      return `
+          <div class="manual-danger-zone" id="manualDangerZone">
+            <h4>Eliminar destino</h4>
+            <p class="manual-danger-help">Solo se puede eliminar un destino sin versiones confirmadas ni trabajos en curso. Se elimina únicamente el destino en Vaultline: no se borra nada de Restic ni se toca el perfil de almacenamiento.</p>
+            <div class="btn-row"><button type="button" class="btn danger sm" id="manualDeleteTargetButton">Eliminar destino</button></div>
+          </div>`;
+    }
+
+    function manualTargetSubmissionStatusMarkup() {
+      // Región de estado de la última subida: fuera del formulario de subida
+      // y persistente para la integración de feedback (T5); nunca expone
+      // detalles internos del job.
+      return '<div id="manualTargetSubmissionStatus" class="manual-submission-status" role="status" aria-live="polite"></div>';
+    }
+
+    function manualDetailCrumbMarkup() {
+      return '<a class="manual-detail-crumb" href="#/manualbackups"><span aria-hidden="true">←</span> Todos los destinos manuales</a>';
+    }
+
+    function manualSnapshotDetailCrumbMarkup(target) {
+      // La vuelta del snapshot es el historial del propio destino (S4).
+      return `<a class="manual-detail-crumb" href="#/manualbackups/${encodeURIComponent(target.id)}"><span aria-hidden="true">←</span> Historial de snapshots</a>`;
+    }
+
+    function manualSnapshotDetailMarkup(targetId, version) {
+      const note = version && version.note ? String(version.note).trim() : "";
+      const ticket = version && version.change_ticket ? String(version.change_ticket) : "";
+      // Detalle acotado de un solo snapshot: Ver contenido y Descargar viven
+      // aqui; la vista previa es inline, por textContent, y sin navegación
+      // fuera del mismo origen.
+      return `
+        <div class="manual-detail-head">
+          <div class="manual-detail-title">
+            <div class="manual-detail-heading"><span class="pill ok">Snapshot confirmado</span><h2 class="mono">${escapeHtml(version.filename)}</h2></div>
+            <p class="manual-detail-subtitle">Snapshot individual de respaldo manual</p>
+          </div>
+          <div class="manual-snapshot-actions">
+            <button type="button" class="btn primary sm" id="manualSnapshotShowButton">Ver contenido</button>
+            <a class="btn sm" href="${escapeHtml(manualDownloadHref(targetId, version.job_id))}" download="${escapeHtml(version.filename || "export.cfg")}">Descargar</a>
+          </div>
+        </div>
+        <section class="manual-snapshot-note-panel form-section"><h3>Notas de cambios</h3>
+          <p id="manualSnapshotNote">${escapeHtml(note || MANUAL_NOTE_LEGACY_FALLBACK)}</p>
+          <dl class="manual-snapshot-meta">
+            <div><dt>Fecha</dt><dd>${escapeHtml(manualVersionTimestamp(version.confirmed_at || version.submitted_at))}</dd></div>
+            <div><dt>Subido por</dt><dd>${escapeHtml(version.uploader || "—")}</dd></div>
+            <div><dt>Ticket</dt><dd>${escapeHtml(ticket || "—")}</dd></div>
+            <div><dt>Archivo</dt><dd class="mono">${escapeHtml(version.filename)}</dd></div>
+            <div class="manual-snapshot-id"><dt>ID del snapshot de Restic</dt><dd class="mono">${escapeHtml(version.snapshot_id || "—")}</dd></div>
+          </dl>
+        </section>
+        <section class="manual-snapshot-preview form-section"><h3>Contenido del respaldo</h3>
+          <p class="helper" id="manualSnapshotPreviewHint">La vista previa muestra texto legible hasta 512 KiB; Descargar conserva el archivo original.</p>
+          <div id="manualSnapshotPreviewProgress" class="manual-progress" role="status" hidden><span class="snap-spinner-sm" aria-hidden="true"></span><span>${MANUAL_PREVIEW_LOADING_MESSAGE}</span></div>
+          <div id="manualSnapshotPreviewError" class="form-error" role="alert" style="display:none;"></div>
+          <pre id="manualSnapshotPreviewBody" class="manual-preview-pre" tabindex="0" hidden></pre>
+        </section>`;
+    }
+
+    function bindManualSnapshotDetail(targetId, version) {
+      const showButton = document.getElementById("manualSnapshotShowButton");
+      if (showButton && typeof showButton.addEventListener === "function") {
+        showButton.addEventListener("click", () => {
+          void showManualVersionPreview(targetId, version);
+        });
+      }
+    }
+
+    function manualPreviewFailure(code) {
+      const error = new Error("manual preview failed");
+      error.code = code;
+      return error;
+    }
+
+    function manualPreviewSafeMessage(error) {
+      if (error && error.code === "manual_preview_too_large") return MANUAL_PREVIEW_TOO_LARGE;
+      if (error && error.code === "manual_preview_not_text") return MANUAL_PREVIEW_NOT_TEXT;
+      return MANUAL_PREVIEW_UNAVAILABLE;
+    }
+
+    async function loadManualPreviewText(targetId, version) {
+      // Lectura acotada (512 KiB) en streaming por el mismo origen por la
+      // ruta autorizada por version, sin credenciales, registro ni cacheo.
+      manualPreviewController = typeof AbortController === "function" ? new AbortController() : null;
+      const init = { headers: { Accept: "text/plain, */*;q=0.8" } };
+      if (manualPreviewController) init.signal = manualPreviewController.signal;
+      const response = await fetch(manualDownloadHref(targetId, version.job_id), init);
+      if (response.status === 401) { window.location.href = "/login"; throw new Error("auth"); }
+      if (!response.ok) throw manualPreviewFailure("manual_preview_unavailable");
+      const chunks = [];
+      let total = 0;
+      const reader = response.body && typeof response.body.getReader === "function" ? response.body.getReader() : null;
+      const rejectWith = code => {
+        if (reader && typeof reader.cancel === "function") void reader.cancel();
+        throw manualPreviewFailure(code);
+      };
+      if (reader) {
+        for (;;) {
+          const step = await reader.read();
+          if (!step || step.done) break;
+          const chunk = step.value instanceof Uint8Array ? step.value : new Uint8Array(step.value || []);
+          total += chunk.length;
+          if (total > MANUAL_PREVIEW_MAX_BYTES) rejectWith("manual_preview_too_large");
+          if (chunk.includes(0)) rejectWith("manual_preview_not_text");
+          chunks.push(chunk);
+        }
+      } else {
+        // Sin lector de stream no hay relevo con arrayBuffer: leer el cuerpo
+        // completo antes del techo sería una lectura sin límite (aviso T3).
+        throw manualPreviewFailure("manual_preview_unavailable");
+      }
+      // Decodificación UTF-8 estricta; un binario válido UTF-8 con caracteres
+      // de control también se rechaza (riesgo 2: contenido no confiable).
+      const decoder = new TextDecoder("utf-8", { fatal: true });
+      let text = "";
+      try {
+        for (const chunk of chunks) text += decoder.decode(chunk, { stream: true });
+        text += decoder.decode();
+      } catch (e) {
+        throw manualPreviewFailure("manual_preview_not_text");
+      }
+      if (/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/.test(text)) {
+        throw manualPreviewFailure("manual_preview_not_text");
+      }
+      return text;
+    }
+
+    function abortManualPreview() {
+      manualPreviewGeneration += 1;
+      if (manualPreviewController) {
+        if (typeof manualPreviewController.abort === "function") manualPreviewController.abort();
+        manualPreviewController = null;
+      }
+      resetManualSnapshotPreview();
+    }
+
+    function manualSnapshotPreviewHandles() {
+      return {
+        hint: document.getElementById("manualSnapshotPreviewHint"),
+        progress: document.getElementById("manualSnapshotPreviewProgress"),
+        body: document.getElementById("manualSnapshotPreviewBody"),
+        errorBox: document.getElementById("manualSnapshotPreviewError"),
+        showButton: document.getElementById("manualSnapshotShowButton"),
+      };
+    }
+
+    function resetManualSnapshotPreview() {
+      const handles = manualSnapshotPreviewHandles();
+      if (handles.progress) handles.progress.hidden = true;
+      if (handles.hint) handles.hint.hidden = false;
+      if (handles.body) { handles.body.hidden = true; handles.body.textContent = ""; }
+      if (handles.errorBox) { handles.errorBox.textContent = ""; handles.errorBox.style.display = "none"; }
+      if (handles.showButton) {
+        // El botón iniciador refleja el estado real: ocupado mientras la
+        // vista pendía (visible aun cuando el panel queda bajo del pliegue)
+        // y restaurado en éxito, error o cancelación.
+        handles.showButton.disabled = false;
+        if (typeof handles.showButton.textContent === "string") {
+          handles.showButton.textContent = MANUAL_SNAPSHOT_SHOW_LABEL;
+        }
+        if (typeof handles.showButton.setAttribute === "function") {
+          handles.showButton.setAttribute("aria-busy", "false");
+        }
+      }
+    }
+
+    function restoreManualSnapshotShowButton(handles) {
+      if (!handles || !handles.showButton) return;
+      handles.showButton.disabled = false;
+      if (typeof handles.showButton.textContent === "string") {
+        handles.showButton.textContent = MANUAL_SNAPSHOT_SHOW_LABEL;
+      }
+      if (typeof handles.showButton.setAttribute === "function") {
+        handles.showButton.setAttribute("aria-busy", "false");
+      }
+    }
+
+    async function showManualVersionPreview(targetId, version) {
+      const handles = manualSnapshotPreviewHandles();
+      const body = handles.body;
+      if (!body || !version || !version.job_id) return;
+      // Cancela cualquier vista previa previa (en curso) antes de empezar.
+      abortManualPreview();
+      const generation = manualPreviewGeneration;
+      // La carga es indeterminada y visible desde el clic, sin porcentajes.
+      if (handles.progress) handles.progress.hidden = false;
+      if (handles.hint) handles.hint.hidden = true;
+      if (handles.errorBox) { handles.errorBox.textContent = ""; handles.errorBox.style.display = "none"; }
+      body.hidden = true;
+      body.textContent = "";
+      if (handles.showButton) {
+        handles.showButton.disabled = true;
+        if (typeof handles.showButton.textContent === "string") {
+          handles.showButton.textContent = MANUAL_SNAPSHOT_SHOW_BUSY_LABEL;
+        }
+        if (typeof handles.showButton.setAttribute === "function") {
+          handles.showButton.setAttribute("aria-busy", "true");
+        }
+      }
+      let text;
+      try {
+        text = await loadManualPreviewText(targetId, version);
+      } catch (error) {
+        if (error && error.message === "auth") return;
+        // Respuestas tardías (tras navegar o reabrir otra version) se descartan.
+        if (generation !== manualPreviewGeneration) return;
+        if (handles.progress) handles.progress.hidden = true;
+        if (handles.errorBox) {
+          handles.errorBox.textContent = manualPreviewSafeMessage(error);
+          handles.errorBox.style.display = "";
+        }
+        restoreManualSnapshotShowButton(handles);
+        return;
+      }
+      if (generation !== manualPreviewGeneration) return;
+      if (document.getElementById("manualSnapshotPreviewBody") !== body) return;
+      if (handles.progress) handles.progress.hidden = true;
+      // Inerte por construcción: textContent, nunca innerHTML.
+      body.textContent = text;
+      body.hidden = false;
+      restoreManualSnapshotShowButton(handles);
+    }
+
+    function openManualUploadPanel() {
+      // Un único disparador accesible: sin segundo summary expuesto.
+      const trigger = document.getElementById("manualNewVersionButton");
+      const panel = document.getElementById("manualUploadDetails");
+      if (!panel) return;
+      if ("hidden" in panel) panel.hidden = false;
+      if (trigger && typeof trigger.setAttribute === "function") trigger.setAttribute("aria-expanded", "true");
+      const firstField = panel.querySelector ? panel.querySelector("input:checked") : null;
+      if (firstField && typeof firstField.focus === "function") firstField.focus();
+      if (typeof panel.scrollIntoView === "function") panel.scrollIntoView({ block: "nearest" });
+    }
+
+    function closeManualUploadPanel() {
+      const trigger = document.getElementById("manualNewVersionButton");
+      const panel = document.getElementById("manualUploadDetails");
+      if (!panel) return;
+      if ("hidden" in panel) panel.hidden = true;
+      if (trigger && typeof trigger.setAttribute === "function") trigger.setAttribute("aria-expanded", "false");
+      // El foco regresa al disparador; el estado del formulario se conserva.
+      if (trigger && typeof trigger.focus === "function") trigger.focus();
+    }
+
+    function manualSubmissionMessage(status, variant) {
+      if (variant === "queued") return "Subida en cola: la versión aparecerá en el historial cuando se confirme el respaldo.";
+      if (variant === "error") return "No se pudo consultar el estado de la última subida. Usa Actualizar para reintentar.";
+      if (variant === "budget") return "La verificación automática terminó. Usa Actualizar para volver a comprobar el estado.";
+      return {
+        pending: "Subida en proceso: la versión aparecerá en el historial cuando se confirme el respaldo.",
+        running: "Escritura del respaldo en proceso: la versión aparecerá en el historial cuando se confirme.",
+        confirmed: "La última subida quedó confirmada.",
+        failed: "La última subida no se guardó: no se creó ninguna versión. Revisa el almacenamiento del destino antes de volver a subir.",
+        unconfirmed: "El resultado de la última subida sigue sin confirmarse; no hay versión nueva disponible todavía.",
+      }[status] || "";
+    }
+
+    function setManualSubmissionStatusMarkup(targetId, html) {
+      const region = document.getElementById("manualTargetSubmissionStatus");
+      if (!region) return;
+      region.innerHTML = html;
+      const refreshButton = document.getElementById("manualSubmissionRefresh");
+      if (refreshButton && typeof refreshButton.addEventListener === "function") {
+        refreshButton.addEventListener("click", () => {
+          // Refresco manual: un especto nuevo y acotado del mismo watcher,
+          // sin reenviar el formulario ni tocar datos reales.
+          void startManualSubmissionWatch(targetId, { delayMs: 0 });
+        });
+      }
+    }
+
+    function renderManualSubmissionStatus(targetId, status, options = {}) {
+      const message = manualSubmissionMessage(status, options.variant || "");
+      if (!message) {
+        setManualSubmissionStatusMarkup(targetId, "");
+        return;
+      }
+      const refresh = options.refresh ? ' <button type="button" class="btn sm" id="manualSubmissionRefresh">Actualizar</button>' : "";
+      setManualSubmissionStatusMarkup(targetId, `<strong>${escapeHtml(message)}</strong>${refresh}`);
+    }
+
+    function stopManualSubmissionWatch() {
+      manualSubmissionWatch.token += 1;
+      manualSubmissionWatch.targetId = null;
+      manualSubmissionWatch.attempts = 0;
+      manualSubmissionWatch.activeAttempt = false;
+      manualSubmissionWatch.activeAttemptToken = null;
+      // Cancela tambien la solicitud vigente (salida de ruta o nueva
+      // generacion): sin promesas activas huerfanas.
+      if (manualSubmissionActiveController && typeof manualSubmissionActiveController.abort === "function") {
+        manualSubmissionActiveController.abort();
+      }
+      if (manualSubmissionActiveTimer !== null && typeof clearTimeout === "function") {
+        clearTimeout(manualSubmissionActiveTimer);
+        manualSubmissionActiveTimer = null;
+      }
+      if (manualSubmissionWatch.timer !== null && typeof clearTimeout === "function") {
+        clearTimeout(manualSubmissionWatch.timer);
+      }
+      manualSubmissionWatch.timer = null;
+    }
+
+    function startManualSubmissionWatch(targetId, options = {}) {
+      // Reinicio acotado: cancela respuestas vigentes del watcher anterior
+      // (salida de ruta, re-render o subida nueva) con un nuevo token.
+      stopManualSubmissionWatch();
+      manualSubmissionWatch.targetId = targetId;
+      const delayMs = options.delayMs === undefined ? manualSubmissionPollIntervalMs : options.delayMs;
+      if (typeof setTimeout !== "function") return;
+      manualSubmissionWatch.timer = setTimeout(() => {
+        manualSubmissionWatch.timer = null;
+        void pollManualSubmissionOnce(targetId);
+      }, delayMs);
+    }
+
+    function scheduleManualSubmissionPoll(targetId, delayMs) {
+      if (typeof setTimeout !== "function") return;
+      manualSubmissionWatch.timer = setTimeout(() => {
+        manualSubmissionWatch.timer = null;
+        void pollManualSubmissionOnce(targetId);
+      }, delayMs);
+    }
+
+    async function fetchManualSubmissionStatus(targetId) {
+      const timeoutMs = manualSubmissionRequestTimeoutMs;
+      let timer = null;
+      let abortController = null;
+      const init = { headers: { Accept: "application/json" } };
+      if (typeof AbortController === "function") {
+        abortController = new AbortController();
+        init.signal = abortController.signal;
+        manualSubmissionActiveController = abortController;
+      }
+      // Todo el intento (transporte y lectura del cuerpo) compite contra el
+      // plazo: una solicitud que nunca responde expira, se aborta y se
+      // degrada a error transitorio (Actualizar), sin temporizadores fugados.
+      const attempt = async () => {
+        const response = await fetch(`/api/v1/manual-backup-targets/${encodeURIComponent(targetId)}/submission-status`, init);
+        if (response.status === 401) { window.location.href = "/login"; throw new Error("auth"); }
+        // El detalle ajeno o ausente comparte el 404 uniforme del historial:
+        // sin reintentos y sin refresco de regiones.
+        if (response.status === 404) {
+          const error = new Error("submission status unavailable");
+          error.code = "manual_submission_unauthorized";
+          throw error;
+        }
+        if (!response.ok) throw manualPreviewFailure("manual_submission_unavailable");
+        const payload = await response.json().catch(() => null);
+        const exactShape = payload && typeof payload === "object" && !Array.isArray(payload)
+          && Object.keys(payload).length === 1 && "status" in payload;
+        if (!exactShape) throw manualPreviewFailure("manual_submission_unavailable");
+        const value = payload.status;
+        if (value !== null && !MANUAL_SUBMISSION_STATES.includes(value)) {
+          throw manualPreviewFailure("manual_submission_unavailable");
+        }
+        return value;
+      };
+      try {
+        return await Promise.race([
+          attempt(),
+          new Promise((resolve, reject) => {
+            if (!(timeoutMs > 0 && typeof setTimeout === "function")) return;
+            manualSubmissionActiveTimer = setTimeout(() => {
+              manualSubmissionActiveTimer = null;
+              if (abortController && typeof abortController.abort === "function") abortController.abort();
+              const error = new Error("manual submission status timed out");
+              error.code = "manual_submission_unavailable";
+              reject(error);
+            }, timeoutMs);
+          }),
+        ]);
+      } finally {
+        if (timer !== null && typeof clearTimeout === "function") clearTimeout(timer);
+        if (manualSubmissionActiveController === abortController) manualSubmissionActiveController = null;
+        if (manualSubmissionActiveTimer !== null && typeof clearTimeout === "function") {
+          clearTimeout(manualSubmissionActiveTimer);
+          manualSubmissionActiveTimer = null;
+        }
+      }
+    }
+
+    async function pollManualSubmissionOnce(targetId) {
+      const token = manualSubmissionWatch.token;
+      if (manualSubmissionWatch.targetId !== targetId) return "stale";
+      // Sin sondeos solapados: un intento vivo en la misma generación bloquea
+      // otro arranque hasta que termine o cambie el token.
+      if (manualSubmissionWatch.activeAttempt && manualSubmissionWatch.activeAttemptToken === token) return "stale";
+      manualSubmissionWatch.activeAttempt = true;
+      manualSubmissionWatch.activeAttemptToken = token;
+      let status = null;
+      try {
+        status = await fetchManualSubmissionStatus(targetId);
+      } catch (error) {
+        if (token !== manualSubmissionWatch.token) return "stale";
+        manualSubmissionWatch.activeAttempt = false;
+        manualSubmissionWatch.activeAttemptToken = null;
+        if (error && error.message === "auth") return "auth";
+        if (error && error.code === "manual_submission_unauthorized") {
+          stopManualSubmissionWatch();
+          renderManualSubmissionStatus(targetId, null);
+          return "unauthorized";
+        }
+        // Error transitorio: fin del sondeo automático, refresco manual.
+        stopManualSubmissionWatch();
+        renderManualSubmissionStatus(targetId, "pending", { variant: "error", refresh: true });
+        return "error";
+      }
+      if (token === manualSubmissionWatch.token) {
+        manualSubmissionWatch.activeAttempt = false;
+        manualSubmissionWatch.activeAttemptToken = null;
+      }
+      if (token !== manualSubmissionWatch.token) return "stale";
+      if (status === "pending" || status === "running") {
+        manualSubmissionWatch.attempts += 1;
+        if (manualSubmissionWatch.attempts >= manualSubmissionPollMaxAttempts) {
+          stopManualSubmissionWatch();
+          renderManualSubmissionStatus(targetId, status, { variant: "budget", refresh: true });
+          return "budget";
+        }
+        renderManualSubmissionStatus(targetId, status);
+        scheduleManualSubmissionPoll(targetId, manualSubmissionPollIntervalMs);
+        return status;
+      }
+      stopManualSubmissionWatch();
+      renderManualSubmissionStatus(targetId, status);
+      if (status === "confirmed") {
+        // Confirmación positiva: refresca el historial real y enlaza otra vez
+        // los botones de vista previa; un fallo de red aquí nunca oculta lo ya
+        // mostrado.
+        await reloadManualDetailHistory(targetId);
+      }
+      return status;
+    }
+
+    function writeManualDetailHistory(targetId, seq, items) {
+      // Solo la solicitud de historial iniciada en ultimo lugar escribe: la
+      // carga inicial lenta no puede sobrescribir un refresco posterior por
+      // confirmacion (generacion por solicitud, un unico camino autoritativo).
+      if (seq !== manualDetailHistoryRequestSeq) return false;
+      if (currentManualDetailTargetId() !== targetId) return false;
+      if (currentManualDetailVersionId()) return false;
+      const container = document.getElementById("manualTargetDetailHistory");
+      if (!container) return false;
+      container.innerHTML = manualHistoryMarkup(targetId, items || []);
+      return true;
+    }
+
+    async function reloadManualDetailHistory(targetId) {
+      const container = document.getElementById("manualTargetDetailHistory");
+      if (!container) return false;
+      if (currentManualDetailTargetId() !== targetId) return false;
+      const seq = ++manualDetailHistoryRequestSeq;
+      let response = null;
+      try {
+        response = await apiGet(`/api/v1/manual-backup-targets/${encodeURIComponent(targetId)}/versions`);
+      } catch (error) {
+        if (error.message === "auth") return false;
+        // Fallo de red o del API: el historial existente permanece visible y
+        // la carga inicial pendiente recupera su turno.
+        if (manualDetailHistoryRequestSeq === seq) manualDetailHistoryRequestSeq -= 1;
+        return false;
+      }
+      return writeManualDetailHistory(targetId, seq, response.items || []);
+    }
+
+    function manualBase64Url(value) {
+      const bytes = new TextEncoder().encode(value);
+      let binary = "";
+      for (let i = 0; i < bytes.length; i += 1) binary += String.fromCharCode(bytes[i]);
+      return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    }
+
+    async function submitManualBackup(targetId, contents, filename, changeTicket, note, options = {}) {
+      const fetchImpl = typeof options.fetchImpl === "function" ? options.fetchImpl : fetch;
+      const bytes = contents instanceof Uint8Array ? contents : new Uint8Array(contents);
+      if (!bytes.length) {
+        const error = new Error("Selecciona un archivo o pega la configuracion antes de subir.");
+        error.code = "no_contents";
+        throw error;
+      }
+      if (bytes.length > MANUAL_BACKUP_MAX_BYTES) {
+        const error = new Error(MANUAL_BACKUP_SIZE_MESSAGE);
+        error.code = "too_large";
+        throw error;
+      }
+      // Nota obligatoria no vacía (S3): el helper recorta y rechaza en blanco
+      // antes de cualquier transporte; el ticket sigue siendo opcional.
+      const trimmedNote = typeof note === "string" ? note.trim() : "";
+      if (!trimmedNote) {
+        const error = new Error(MANUAL_NOTE_REQUIRED_MESSAGE);
+        error.code = "note_required";
+        throw error;
+      }
+      const trimmedTicket = typeof changeTicket === "string" ? changeTicket.trim() : "";
+      const metadata = { filename };
+      if (trimmedTicket) metadata.change_ticket = trimmedTicket;
+      metadata.note = trimmedNote;
+      const resp = await fetchImpl(`/api/v1/manual-backup-targets/${encodeURIComponent(targetId)}/submissions`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/octet-stream",
+          "X-Manual-Backup-Metadata": manualBase64Url(JSON.stringify(metadata)),
+        },
+        body: bytes,
+      });
+      if (resp.status === 401) { window.location.href = "/login"; throw new Error("auth"); }
+      const payload = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        let message = typeof payload.error === "string" ? payload.error : `${resp.status} ${resp.statusText}`;
+        // El literal del contrato T2 se traduce a un aviso claro en español;
+        // los demas errores del API conservan su mensaje exacto.
+        if (payload.error === "note is required") message = MANUAL_NOTE_REQUIRED_MESSAGE;
+        const error = new Error(message);
+        error.status = resp.status;
+        throw error;
+      }
+      return payload;
+    }
+
+    async function saveManualTarget(targetId, payload, options = {}) {
+      const postImpl = typeof options.postImpl === "function" ? options.postImpl : apiPost;
+      const patchImpl = typeof options.patchImpl === "function" ? options.patchImpl : apiPatch;
+      if (targetId) return patchImpl(`/api/v1/manual-backup-targets/${encodeURIComponent(targetId)}`, payload);
+      return postImpl("/api/v1/manual-backup-targets", payload);
+    }
+
+    async function runManualRetention(targetId, options = {}) {
+      const postImpl = typeof options.postImpl === "function" ? options.postImpl : apiPost;
+      const result = await postImpl(`/api/v1/manual-backup-targets/${encodeURIComponent(targetId)}/retention-run`, {});
+      return result && result.job_id ? result.job_id : null;
+    }
+
+    function manualJobQueuedMessage(label, jobId) {
+      return `<span class="pill ok">En cola</span> ${escapeHtml(label)} Job <span class="mono" data-manual-job-id="${escapeHtml(String(jobId))}">${escapeHtml(String(jobId))}</span>`;
+    }
+
+    function manualTargetCardMarkup(target, isAdmin) {
+      const [grantLabel, grantValue] = isAdmin ? manualGrantSummary(target, true) : [];
+      return `
+        <li><a class="card manual-target-card" href="#/manualbackups/${encodeURIComponent(target.id)}">
+          <div class="manual-target-card-head">
+            <span class="title">${escapeHtml(target.name)}</span>
+            <span class="manual-target-arrow" aria-hidden="true">→</span>
+          </div>
+          <div>${manualTargetStatusPill(target)}</div>
+          ${isAdmin ? `<dl class="manual-target-card-meta">
+            <div><dt>Almacenamiento</dt><dd>${escapeHtml(manualStorageProfileName(target.storage_profile_id))}</dd></div>
+            <div><dt>Retención</dt><dd>${escapeHtml(manualRetentionPolicyName(target.retention_policy_id))}</dd></div>
+            <div><dt>${escapeHtml(grantLabel)}</dt><dd>${escapeHtml(grantValue)}</dd></div>
+          </dl>` : ""}
+        </a></li>`;
+    }
+
+    function manualCatalogStatus(count, total, isAdmin) {
+      if (!total) return isAdmin ? "Sin targets manuales" : "Sin targets manuales asignados";
+      if (!count) return "No hay destinos que coincidan con la búsqueda y el filtro.";
+      return count === 1 ? "1 destino" : `${count} destinos`;
+    }
+
+    async function reloadManualTargets() {
+      const response = await apiGet("/api/v1/manual-backup-targets");
+      state.manualTargets = response.items || [];
+      const content = document.getElementById("content");
+      if (content && state.currentView === "manualbackups") renderManualBackups(content);
+    }
+
+    function manualTargetUnavailableMarkup(isAdmin) {
+      return `${manualDetailCrumbMarkup()}
+          <div class="helper" role="status">${manualCatalogStatus(0, 0, isAdmin)}</div>`;
+    }
+
+    async function renderManualSnapshotDetail(content, targetId, versionId, isAdmin) {
+      const target = (state.manualTargets || []).find(item => String(item.id) === String(targetId));
+      if (!target) {
+        // Miss uniforme (target ausente o fuera de alcance): el mismo estado
+        // vacío acotado del detalle, sin volcar ningún dato del snapshot.
+        content.innerHTML = manualTargetUnavailableMarkup(isAdmin);
+        return;
+      }
+      // Solo se solicita el snapshot confirmado seleccionado; no sus bytes.
+      const seq = ++manualSnapshotDetailRequestSeq;
+      const isCurrent = () => seq === manualSnapshotDetailRequestSeq
+        && currentManualDetailTargetId() === String(targetId)
+        && currentManualDetailVersionId() === String(versionId);
+      content.innerHTML = `${manualSnapshotDetailCrumbMarkup(target)}
+        <div class="helper" role="status">Cargando snapshot…</div>`;
+      let version = null;
+      try {
+        version = await apiGet(`/api/v1/manual-backup-targets/${encodeURIComponent(targetId)}/versions/${encodeURIComponent(versionId)}`);
+      } catch (error) {
+        if (error.message === "auth" || !isCurrent()) return;
+        if (error.status !== 404) {
+          content.innerHTML = `${manualSnapshotDetailCrumbMarkup(target)}
+            <div class="helper" role="alert">No se pudo cargar el snapshot: ${escapeHtml(error.message)}</div>`;
+          return;
+        }
+      }
+      if (!isCurrent()) return;
+      if (!version || String(version.job_id) !== String(versionId)) {
+        // Miss acotado: sin lectura de bytes ni filtrado de datos; la vuelta
+        // es el historial del destino.
+        content.innerHTML = `${manualSnapshotDetailCrumbMarkup(target)}
+          <div class="helper" role="status">${MANUAL_SNAPSHOT_UNAVAILABLE_MESSAGE}</div>`;
+        return;
+      }
+      content.innerHTML = `${manualSnapshotDetailCrumbMarkup(target)}${manualSnapshotDetailMarkup(targetId, version)}`;
+      bindManualSnapshotDetail(targetId, version);
+    }
+
+    async function renderManualTargetDetail(content, targetId, isAdmin) {
+      const target = (state.manualTargets || []).find(item => String(item.id) === String(targetId));
+      if (!target) {
+        // Miss uniforme (target ausente o fuera de alcance): estado vacio
+        // acotado con vuelta a la lista, nunca un volcado de error.
+        abortManualPreview();
+        stopManualSubmissionWatch();
+        content.innerHTML = manualTargetUnavailableMarkup(isAdmin);
+        return;
+      }
+      abortManualPreview();
+      const isViewer = state.currentRole === "viewer";
+      const canUpload = !isViewer && target.enabled;
+      // Pestaña admin de configuración (S1): solo con la ruta exacta y solo
+      // para admin; un operador con el enlace profundo resuelve su historial
+      // normal y un hash malformado cae conservador al historial.
+      const settingsTab = Boolean(isAdmin && currentManualDetailSettingsTab());
+      if (settingsTab) {
+        // Al entrar a Configuración se detiene el estado de la última subida:
+        // sin sondeos ni escrituras tardías que toquen ni compitan con el
+        // panel recién renderizado.
+        stopManualSubmissionWatch();
+      }
+      const disabledNotice = target.enabled
+        ? ""
+        : '<div class="helper" role="status">Target deshabilitado: historial de solo lectura.</div>';
+      const headingMarkup = settingsTab => `
+        <div class="manual-detail-head">
+          <div class="manual-detail-title">
+            <div class="manual-detail-heading"><h2>${escapeHtml(target.name)}</h2>${manualTargetStatusPill(target)}</div>
+            <p class="manual-detail-subtitle">Respaldos manuales de configuración</p>
+          </div>
+          ${settingsTab
+            ? '<button type="submit" class="btn primary" id="manualEditSubmit" form="manualTargetEditForm">Guardar cambios</button>'
+            : canUpload ? '<button type="button" class="btn primary" id="manualNewVersionButton" aria-expanded="false" aria-controls="manualUploadDetails">+ Nueva versión</button>' : ""}
+        </div>`;
+      if (settingsTab) {
+        // Pestaña Configuración: solo el panel de gestión (etiquetas legibles,
+        // edición, retención y zona de eliminar con sus permisos existentes).
+        // Sin historial, sin subida, sin región de estado y sin lecturas de
+        // bytes; nada colapsado ni heredado del historial anterior.
+        content.innerHTML = `<div class="manual-settings-workspace">${manualDetailCrumbMarkup()}
+          ${headingMarkup(true)}
+          ${manualDetailTabsMarkup(target.id, true)}
+          ${manualTargetConfigMarkup(target)}</div>`;
+        bindManualDetail(target);
+        return;
+      }
+      // Espacio de trabajo de versiones: una sola cabecera con nombre y estado
+      // y, justo debajo, la navegación visible de pestañas (S1); la gestión
+      // admin vive en la pestaña Configuración, no colapsada en el historial,
+      // y el estado de subida sigue fuera del formulario (T5).
+      content.innerHTML = `${manualDetailCrumbMarkup()}
+          ${headingMarkup(false)}
+          ${isAdmin ? manualDetailTabsMarkup(target.id, false) : ""}
+        ${isViewer ? "" : manualTargetSubmissionStatusMarkup()}
+        ${disabledNotice}
+        ${canUpload ? manualUploadFormMarkup() : ""}
+        <section class="manual-history-zone">
+          <div id="manualTargetDetailHistory" class="helper" role="status">Cargando historial...</div>
+        </section>`;
+      bindManualDetail(target);
+      // Estado de la última subida al entrar/revisitar (veraz y sin ids de job).
+      if (!isViewer) void startManualSubmissionWatch(target.id, { delayMs: 0 });
+      const seq = ++manualDetailHistoryRequestSeq;
+      try {
+        const response = await apiGet(`/api/v1/manual-backup-targets/${encodeURIComponent(target.id)}/versions`);
+        writeManualDetailHistory(target.id, seq, response.items || []);
+      } catch (error) {
+        if (error.message === "auth") return;
+        if (isViewer) {
+          if (seq !== manualDetailHistoryRequestSeq || currentManualDetailTargetId() !== String(target.id)
+              || currentManualDetailVersionId()) return;
+          if (error.status === 404) {
+            content.innerHTML = manualTargetUnavailableMarkup(isAdmin);
+            return;
+          }
+        }
+        const historyContainer = document.getElementById("manualTargetDetailHistory");
+        if (historyContainer) historyContainer.innerHTML = `<div class="helper" role="alert">No se pudo cargar el historial: ${escapeHtml(error.message)}</div>`;
+      }
+    }
+
+    function manualSubmissionSendingMarkup() {
+      // Estado inmediato e indeterminado desde el clic (S2): nunca porcen-
+      // tajes inventados; el watcher lo sustituye por el estado real.
+      return `<div class="manual-progress"><span class="snap-spinner-sm" aria-hidden="true"></span><strong>${MANUAL_SUBMISSION_SENDING_MESSAGE}</strong></div>`;
+    }
+
+    function manualSubmissionRouteMatches(target) {
+      // Identidad exacta del detalle activo (ruta del target, sin segmento de
+      // snapshot ni pestaña de configuración): solo con ella se toca la
+      // región, el watcher o el formulario tras un await; navegar a otro
+      // destino, snapshot o pestaña admin nunca intercepta su estado.
+      return currentManualDetailTargetId() === String(target.id)
+        && !currentManualDetailVersionId()
+        && !currentManualDetailSettingsTab();
+    }
+
+    async function handleManualUploadSubmit(target) {
+      const form = document.getElementById("manualUploadForm");
+      const errorBox = document.getElementById("manualUploadError");
+      const statusBox = document.getElementById("manualUploadStatus");
+      const submitBtn = document.getElementById("manualUploadSubmit");
+      if (!form) return;
+      errorBox.textContent = "";
+      errorBox.style.display = "none";
+      statusBox.textContent = "";
+      const noteInput = document.getElementById("manualNote");
+      const note = typeof noteInput.value === "string" ? noteInput.value : "";
+      // Validación antes de cualquier transporte: sin nota nonblank no hay
+      // POST, no cambia ningún estado y el formulario conserva sus datos.
+      if (!note.trim()) {
+        errorBox.textContent = MANUAL_NOTE_REQUIRED_MESSAGE;
+        errorBox.style.display = "";
+        if (noteInput && typeof noteInput.focus === "function") noteInput.focus();
+        const validationError = new Error(MANUAL_NOTE_REQUIRED_MESSAGE);
+        validationError.code = "note_required";
+        throw validationError;
+      }
+      // Compuerta por destino antes de cualquier lectura asincrona: un
+      // segundo clic durante la lectura o el envío no interfiere.
+      const gateKey = String(target.id);
+      if (manualSubmissionInFlight && manualSubmissionInFlight.targetId === gateKey) {
+        return manualSubmissionInFlight.promise;
+      }
+      // La compuerta se instala antes del cuerpo asincrono: el cuerpo corre
+      // sincronamente hasta su primer await (lectura del archivo), asi que
+      // un segundo clic inmediato ya la encuentra ocupada.
+      manualSubmissionInFlight = { targetId: gateKey, promise: null };
+      const uploadPromise = (async () => {
+        const routeMatches = () => manualSubmissionRouteMatches(target);
+        // Estado del boton gestionado localmente: sin alert global; el fallo
+        // se muestra inline sobre el formulario vivo y los datos se conservan.
+        const originalHTML = submitBtn && typeof submitBtn.innerHTML === "string" ? submitBtn.innerHTML : "";
+        const originalDisabled = submitBtn ? Boolean(submitBtn.disabled) : false;
+        const setSubmitting = on => {
+          if (!submitBtn || typeof submitBtn.innerHTML !== "string") return;
+          if (on) {
+            submitBtn.disabled = true;
+            submitBtn.innerHTML = '<span class="btn-spinner"></span> Subiendo…';
+          } else {
+            submitBtn.disabled = originalDisabled;
+            submitBtn.innerHTML = originalHTML;
+          }
+        };
+        try {
+          setSubmitting(true);
+          // Detiene cualquier sondeo antiguo: su refresco no puede competir
+          // contra el envio ni contra un cambio de ruta mientras sube.
+          stopManualSubmissionWatch();
+          // Feedback indeterminado visible antes de leer o enviar (S2), en
+          // la única región de estado; se sustituye por el estado real.
+          setManualSubmissionStatusMarkup(target.id, manualSubmissionSendingMarkup());
+          const fileInput = document.getElementById("manualUploadFile");
+          const paste = document.getElementById("manualPasteText");
+          const pasteName = document.getElementById("manualPasteFilename");
+          const ticket = emptyToNull(document.getElementById("manualChangeTicket").value);
+          let bytes = null;
+          let filename = "";
+          const useText = document.getElementById("manualSourceText")?.checked;
+          if (!useText && fileInput.files && fileInput.files.length) {
+            const file = fileInput.files[0];
+            // Techo 16 MiB rechazado antes de leer cuando el archivo reporta
+            // su tamaño: nada enorme llega a consumir lectura (fallback
+            // post-lectura abajo).
+            if (typeof file.size === "number" && file.size > MANUAL_BACKUP_MAX_BYTES) {
+              throw new Error(MANUAL_BACKUP_SIZE_MESSAGE);
+            }
+            bytes = new Uint8Array(await file.arrayBuffer());
+            filename = file.name;
+          } else if (useText && paste.value.length) {
+            bytes = new TextEncoder().encode(paste.value);
+            filename = (pasteName && pasteName.value.trim()) || `manual-${target.name}`;
+          } else {
+            throw new Error(useText ? "Pega la configuración antes de subir." : "Selecciona un archivo antes de subir.");
+          }
+          if (bytes.length > MANUAL_BACKUP_MAX_BYTES) throw new Error(MANUAL_BACKUP_SIZE_MESSAGE);
+          const result = await submitManualBackup(target.id, bytes, filename, ticket, note);
+          // La subida ya está aceptada y no se aborta: solo con la identidad
+          // exacta del destino y del formulario vigente se renderiza el
+          // estado en cola, se reinicia el watcher o se limpia el formulario;
+          // navegar a otro destino/snapshot nunca detiene su watcher.
+          if (routeMatches()) {
+            renderManualSubmissionStatus(target.id, "pending", { variant: "queued" });
+            void startManualSubmissionWatch(target.id, { delayMs: 0 });
+            if (document.getElementById("manualUploadForm") === form) form.reset();
+          }
+          return result;
+        } catch (error) {
+          // Estado terminal local: región vacía y aviso inline solo sobre el
+          // formulario vivo; jamás se limpia la región de otro destino.
+          if (routeMatches()) renderManualSubmissionStatus(target.id, null);
+          if (document.getElementById("manualUploadForm") === form) {
+            const inlineError = document.getElementById("manualUploadError") || errorBox;
+            inlineError.textContent = error && error.message ? error.message : "No se pudo subir la version.";
+            inlineError.style.display = "";
+          }
+          throw error;
+        } finally {
+          setSubmitting(false);
+        }
+      })();
+      manualSubmissionInFlight.promise = uploadPromise;
+      try {
+        return await uploadPromise;
+      } finally {
+        if (manualSubmissionInFlight && manualSubmissionInFlight.targetId === gateKey) {
+          manualSubmissionInFlight = null;
+        }
+      }
+    }
+
+    async function handleManualEditSubmit(target) {
+      const errorBox = document.getElementById("manualEditError");
+      const submitBtn = document.getElementById("manualEditSubmit");
+      errorBox.textContent = "";
+      errorBox.style.display = "none";
+      try {
+        const payload = {
+          name: document.getElementById("manualEditName").value.trim(),
+          retention_policy_id: emptyToNull(document.getElementById("manualEditRetention").value),
+          enabled: document.getElementById("manualEditEnabled").checked,
+        };
+        if (Array.isArray(target.allowed_roles) || document.getElementById("manualEditConvert")?.checked) {
+          payload.allowed_roles = selectedManualRoles("manualEdit");
+        } else {
+          const users = document.getElementById("manualEditUsers");
+          if (users && users.value !== (target.allowed_usernames || []).join(", ")) {
+            payload.allowed_usernames = users.value.split(",").map(value => value.trim()).filter(Boolean);
+          }
+        }
+        await withBtnLoading(submitBtn, async () => {
+          await saveManualTarget(target.id, payload);
+          // La recarga re-renderiza la vista de la ruta vigente: guardar
+          // desde la pestaña Configuración redibuja la propia pestaña y el
+          // resultado se escribe sobre el panel vivo, nunca sobre un nodo
+          // capturado antes del guardado (S1).
+          await reloadManualTargets();
+        }, "Guardando...");
+        const statusBox = document.getElementById("manualEditStatus");
+        const editFormNow = document.getElementById("manualTargetEditForm");
+        const stillThisTarget = Boolean(editFormNow && editFormNow.dataset
+          && editFormNow.dataset.manualTarget === String(target.id));
+        if (statusBox && stillThisTarget) statusBox.innerHTML = '<span class="pill ok">Cambios guardados</span>';
+      } catch (error) {
+        // Fallo: aviso inline sobre el panel vivo; la pestaña queda tal cual
+        // y el error jamás aparece como éxito guardado.
+        const liveErrorBox = document.getElementById("manualEditError") || errorBox;
+        liveErrorBox.textContent = error && error.message ? error.message : "No se pudo guardar el target.";
+        liveErrorBox.style.display = "";
+      }
+    }
+
+    async function handleManualRetention(target) {
+      const errorBox = document.getElementById("manualEditError");
+      errorBox.textContent = "";
+      errorBox.style.display = "none";
+      try {
+        const jobId = await runManualRetention(target.id);
+        const statusBox = document.getElementById("manualEditStatus");
+        if (statusBox && jobId) statusBox.innerHTML = manualJobQueuedMessage("Retencion despachada.", jobId);
+      } catch (error) {
+        const liveErrorBox = document.getElementById("manualEditError") || errorBox;
+        liveErrorBox.textContent = error && error.message ? error.message : "No se pudo despachar la retencion.";
+        liveErrorBox.style.display = "";
+      }
+    }
+
+    // === Eliminación del destino manual (T2): acción admin con confirmación
+    // accesible y DELETE acotado con supresión de duplicados en vuelo. ===
+    const MANUAL_DELETE_FAILED = "manual-delete-failed";
+    const MANUAL_DELETE_NOTICES = {
+      hasVersions: "El destino todavía tiene versiones confirmadas: no se puede eliminar.",
+      hasActiveJobs: "El destino tiene trabajos en curso: espera a que finalicen antes de eliminarlo.",
+      missing: "Este destino ya no existe. Vuelve a la lista de destinos y actualízala.",
+      forbidden: "No tienes permiso para eliminar destinos.",
+      generic: "No se pudo eliminar el destino. Inténtalo de nuevo.",
+    };
+    let manualDeleteInFlight = null;
+
+    async function manualDeleteTargetRequest(path) {
+      const resp = await fetch(path, { method: "DELETE" });
+      if (resp.status === 401) { window.location.href = "/login"; throw new Error("auth"); }
+      if (resp.status === 204) return null;
+      let payload = null;
+      try { payload = await resp.json(); } catch (_) { payload = null; }
+      const error = new Error(MANUAL_DELETE_FAILED);
+      error.status = resp.status;
+      // Solo se conserva el código semantico del API (L3); los mensajes del
+      // servidor nunca llegan a la interfaz.
+      error.code = payload && typeof payload.code === "string" ? payload.code : null;
+      throw error;
+    }
+
+    async function deleteManualTarget(targetId, options = {}) {
+      // El destino es la llave de supresión: un DELETE idéntico en vuelo se
+      // reutiliza; jamás se emiten dos solicitudes iguales pendientes.
+      const key = String(targetId);
+      if (manualDeleteInFlight && manualDeleteInFlight.targetId === key) {
+        return manualDeleteInFlight.promise;
+      }
+      const deleteImpl = typeof options.deleteImpl === "function"
+        ? options.deleteImpl
+        : manualDeleteTargetRequest;
+      const promise = (async () => {
+        try {
+          // Solo la resolución del 204 sin cuerpo (deleteImpl resuelve) es
+          // éxito; todo estado HTTP fallido lanza sin hacer eco del servidor.
+          await deleteImpl(`/api/v1/manual-backup-targets/${encodeURIComponent(key)}`);
+          return { deleted: true };
+        } catch (error) {
+          if (error && error.message === "auth") throw error;
+          const wrapped = new Error(MANUAL_DELETE_FAILED);
+          wrapped.status = error && typeof error.status === "number" ? error.status : null;
+          wrapped.code = error && typeof error.code === "string" ? error.code : null;
+          throw wrapped;
+        }
+      })();
+      manualDeleteInFlight = { targetId: key, promise };
+      try {
+        return await promise;
+      } finally {
+        if (manualDeleteInFlight && manualDeleteInFlight.promise === promise) manualDeleteInFlight = null;
+      }
+    }
+
+    function manualDeleteTargetNotice(error) {
+      // Mensajes estáticos en español (L3): nunca se interpola la respuesta
+      // cruda del servidor.
+      const status = error && typeof error.status === "number" ? error.status : null;
+      const code = error && typeof error.code === "string" ? error.code : null;
+      if (status === 409 && code === "manual_backup_target_has_versions") return MANUAL_DELETE_NOTICES.hasVersions;
+      if (status === 409 && code === "manual_backup_target_has_active_jobs") return MANUAL_DELETE_NOTICES.hasActiveJobs;
+      if (status === 404) return MANUAL_DELETE_NOTICES.missing;
+      if (status === 403) return MANUAL_DELETE_NOTICES.forbidden;
+      return MANUAL_DELETE_NOTICES.generic;
+    }
+
+    function openManualTargetDeleteModal(target, triggerButton, options = {}) {
+      // El rol se revalida aquí: la zona de riesgo ya es admin-only, pero la
+      // apertura resiste sesiones degradadas mientras el detalle está abierto.
+      if (!target || state.currentRole !== "admin") return null;
+      const overlay = document.getElementById("modalOverlay");
+      if (!overlay) return null;
+      const previousFocus = triggerButton || document.activeElement;
+      overlay.innerHTML = `
+        <div class="modal manual-delete-target-modal" role="dialog" aria-modal="true" aria-labelledby="manualDeleteTitle" aria-describedby="manualDeleteHelp">
+          <div class="modal-header"><h3 id="manualDeleteTitle">Eliminar destino</h3><button type="button" class="close" id="manualDeleteClose" aria-label="Cerrar la confirmación de eliminación">&times;</button></div>
+          <div class="modal-body">
+            <p id="manualDeleteHelp">¿Eliminar el destino <strong id="manualDeleteTargetName"></strong>? Esta acción no se puede deshacer y solo es posible si el destino no tiene versiones confirmadas ni trabajos en curso.</p>
+            <p class="helper">Se elimina únicamente el destino en Vaultline. No se borra nada de Restic ni se toca el perfil de almacenamiento.</p>
+            <div id="manualDeleteError" class="form-error" role="alert" style="display:none;"></div>
+          </div>
+          <div class="modal-footer">
+            <button type="button" class="btn" id="manualDeleteCancel">Cancelar</button>
+            <button type="button" class="btn danger" id="manualDeleteConfirm">Eliminar destino</button>
+          </div>
+        </div>`;
+      overlay.classList.add("open");
+      const nameElement = document.getElementById("manualDeleteTargetName");
+      // El nombre del destino se nombra por textContent: nunca se interpola
+      // en el marcado del dialogo.
+      if (nameElement) nameElement.textContent = target.name;
+      let closed = false;
+      let pending = false;
+      const errorBox = document.getElementById("manualDeleteError");
+      const confirmButton = document.getElementById("manualDeleteConfirm");
+      const cancelButton = document.getElementById("manualDeleteCancel");
+      const closeButton = document.getElementById("manualDeleteClose");
+      // Mientras el DELETE está en vuelo la ventana no se descarta por ningún
+      // camino (Cancelar, ×, fondo o Escape): descartar antes ocultaría el
+      // aviso del fallo; los controles de cierre se deshabilitan visualmente.
+      const setPendingState = value => {
+        pending = value;
+        if (cancelButton) cancelButton.disabled = value;
+        if (closeButton) closeButton.disabled = value;
+      };
+      const setNotice = message => {
+        if (!errorBox) return;
+        errorBox.textContent = message;
+        errorBox.style.display = "";
+      };
+      const clearNotice = () => {
+        if (!errorBox) return;
+        errorBox.textContent = "";
+        errorBox.style.display = "none";
+      };
+      const close = force => {
+        if (closed || (pending && !force)) return;
+        closed = true;
+        overlay.classList.remove("open");
+        overlay.innerHTML = "";
+        overlay.onclick = null;
+        overlay.onkeydown = null;
+        if (previousFocus && typeof previousFocus.focus === "function") previousFocus.focus();
+      };
+      if (closeButton && typeof closeButton.addEventListener === "function") {
+        closeButton.addEventListener("click", () => close());
+      }
+      if (cancelButton && typeof cancelButton.addEventListener === "function") {
+        cancelButton.addEventListener("click", () => close());
+      }
+      overlay.onclick = event => { if (event.target === overlay) close(); };
+      // Cancelar con Escape nunca emite DELETE; close() retiene mientras el
+      // DELETE está pendiente.
+      overlay.onkeydown = event => {
+        if (event.key === "Escape") {
+          event.preventDefault();
+          close();
+        }
+      };
+      // El foco por defecto cae en Cancelar: la acción destructiva exige una
+      // elección explicita.
+      if (cancelButton && typeof cancelButton.focus === "function") cancelButton.focus();
+      if (!confirmButton || typeof confirmButton.addEventListener !== "function") return;
+      confirmButton.addEventListener("click", async () => {
+        if (pending || closed) return;
+        setPendingState(true);
+        const originalLabel = confirmButton.textContent;
+        confirmButton.disabled = true;
+        confirmButton.textContent = "Eliminando...";
+        clearNotice();
+        try {
+          // Solo 204 (resolución sin cuerpo) da éxito; nunca se asume tras
+          // un HTTP fallido.
+          const result = await deleteManualTarget(target.id, { deleteImpl: options.deleteImpl });
+          if (!result || !result.deleted) throw new Error(MANUAL_DELETE_FAILED);
+          const stillOnThisDetail = currentManualDetailTargetId() === String(target.id);
+          // El cierre forzado del exito ocurre con pending: ningún camino de
+          // descarte pudo cerrarla antes.
+          close(true);
+          // Si el usuario navego a otra ruta mientras la respuesta demoraba,
+          // la nueva ruta no se sobreescribe.
+          if (stillOnThisDetail) window.location.hash = "#/manualbackups";
+          if (state.currentView === "manualbackups") await reloadManualTargets();
+        } catch (error) {
+          setPendingState(false);
+          confirmButton.disabled = false;
+          confirmButton.textContent = originalLabel;
+          if (error && error.message === "auth") return;
+          setNotice(manualDeleteTargetNotice(error));
+        }
+      });
+    }
+
+    function bindManualDetail(target) {
+      const trigger = document.getElementById("manualNewVersionButton");
+      if (trigger && typeof trigger.addEventListener === "function") {
+        trigger.addEventListener("click", openManualUploadPanel);
+      }
+      const closePanel = document.getElementById("manualUploadClose");
+      if (closePanel && typeof closePanel.addEventListener === "function") {
+        closePanel.addEventListener("click", closeManualUploadPanel);
+      }
+      const form = document.getElementById("manualUploadForm");
+      if (form) {
+        const addTicket = document.getElementById("manualAddTicket");
+        const ticketField = document.getElementById("manualTicketField");
+        if (addTicket && ticketField) {
+          const showTicket = visible => {
+            ticketField.hidden = !visible;
+            addTicket.hidden = visible;
+            addTicket.setAttribute("aria-expanded", String(visible));
+          };
+          addTicket.addEventListener("click", () => {
+            showTicket(true);
+            document.getElementById("manualChangeTicket").focus();
+          });
+          form.addEventListener("reset", () => showTicket(false));
+        }
+        form.addEventListener("submit", event => {
+          event.preventDefault();
+          // Los fallos (validacion o transporte) se muestran inline; sin
+          // rechazos sin gestion y sin reenvios silenciosos.
+          handleManualUploadSubmit(target).catch(() => {});
+        });
+      }
+      const editForm = document.getElementById("manualTargetEditForm");
+      if (editForm) {
+        const convert = document.getElementById("manualEditConvert");
+        if (convert) {
+          const updateGrantMode = () => {
+            document.getElementById("manualEditRoles").hidden = !convert.checked;
+            const legacyUsers = document.getElementById("manualEditLegacyUsers");
+            if (legacyUsers) legacyUsers.hidden = convert.checked;
+          };
+          convert.addEventListener("change", updateGrantMode);
+          updateGrantMode();
+        }
+        editForm.addEventListener("submit", event => {
+          event.preventDefault();
+          void handleManualEditSubmit(target);
+        });
+        const retentionBtn = document.getElementById("manualRetentionRun");
+        if (retentionBtn && !retentionBtn.disabled) {
+          retentionBtn.addEventListener("click", () => { void handleManualRetention(target); });
+        }
+      }
+      const deleteTrigger = document.getElementById("manualDeleteTargetButton");
+      if (deleteTrigger && typeof deleteTrigger.addEventListener === "function") {
+        deleteTrigger.addEventListener("click", () => {
+          openManualTargetDeleteModal(target, deleteTrigger);
+        });
+      }
+    }
+
+    async function renderManualBackups(content) {
+      // Salir del detalle (o reentrar) cancela vista previa y watcher de estado.
+      abortManualPreview();
+      stopManualSubmissionWatch();
+      const isAdmin = state.currentRole === "admin";
+      const detailTargetId = currentManualDetailTargetId();
+      const detailVersionId = currentManualDetailVersionId();
+      if (detailTargetId) {
+        if (detailVersionId) {
+          // Ruta acotada de un solo snapshot (S4): resuelto contra la lista
+          // confirmada existente, sin rutas nuevas de backend.
+          await renderManualSnapshotDetail(content, detailTargetId, detailVersionId, isAdmin);
+          return;
+        }
+        // Modo detalle: solo ese target (S1/S2); la vuelta es el hash `#/manualbackups`.
+        // Cualquier ruta hermana invalida una resolución de snapshot en vuelo.
+        manualSnapshotDetailRequestSeq += 1;
+        await renderManualTargetDetail(content, detailTargetId, isAdmin);
+        return;
+      }
+      manualSnapshotDetailRequestSeq += 1;
+      const targets = state.manualTargets || [];
+      const cardsMarkup = items => items.map(target => manualTargetCardMarkup(target, isAdmin)).join("");
+      content.innerHTML = `
+        <div class="page-header manual-catalog-header">
+          <div><h2 id="manualCatalogTitle">Targets manuales</h2><div class="subtitle">Abre un destino para ver su historial. Si está deshabilitado, el historial sigue disponible en solo lectura.</div></div>
+          ${isAdmin ? `<button type="button" class="btn primary" id="manualCatalogAdd" aria-expanded="false" aria-controls="manualCatalogCreate">+ Agregar destino</button>` : ""}
+        </div>
+        ${isAdmin ? manualCreateFormMarkup() : ""}
+        <section class="manual-catalog" aria-labelledby="manualCatalogTitle">
+          ${targets.length ? `<div class="manual-catalog-toolbar">
+            <div class="field manual-catalog-search"><label for="manualCatalogSearch">Buscar por nombre</label><input id="manualCatalogSearch" type="search" placeholder="Nombre del destino" /></div>
+            <div class="field"><label for="manualCatalogFilter">Estado</label><select id="manualCatalogFilter">
+              <option value="all">Todos</option><option value="enabled">Habilitados</option><option value="disabled">Deshabilitados</option>
+            </select></div>
+            <button type="button" class="btn secondary" id="manualCatalogReset">Limpiar filtros</button>
+          </div>` : ""}
+          <div class="helper" id="manualCatalogStatus" role="status">${manualCatalogStatus(targets.length, targets.length, isAdmin)}</div>
+          <ul id="manualCatalogCards" class="manual-catalog-grid" role="list" aria-labelledby="manualCatalogTitle">${cardsMarkup(targets)}</ul>
+        </section>`;
+
+      const search = document.getElementById("manualCatalogSearch");
+      if (search) {
+        const filter = document.getElementById("manualCatalogFilter");
+        const cards = document.getElementById("manualCatalogCards");
+        const status = document.getElementById("manualCatalogStatus");
+        const updateResults = () => {
+          const query = search.value.trim().toLowerCase();
+          const matches = targets.filter(target =>
+            target.name.toLowerCase().includes(query) &&
+            (filter.value === "all" || (target.enabled ? "enabled" : "disabled") === filter.value)
+          );
+          cards.innerHTML = cardsMarkup(matches);
+          const message = manualCatalogStatus(matches.length, targets.length, isAdmin);
+          if (status.textContent !== message) status.textContent = message;
+        };
+        search.addEventListener("input", updateResults);
+        filter.addEventListener("change", updateResults);
+        document.getElementById("manualCatalogReset").addEventListener("click", () => {
+          search.value = "";
+          filter.value = "all";
+          updateResults();
+          search.focus();
+        });
+      }
+
+      const addButton = document.getElementById("manualCatalogAdd");
+      if (addButton) {
+        const panel = document.getElementById("manualCatalogCreate");
+        addButton.addEventListener("click", () => {
+          panel.hidden = !panel.hidden;
+          addButton.setAttribute("aria-expanded", String(!panel.hidden));
+          if (!panel.hidden) document.getElementById("manualCreateName").focus();
+        });
+      }
+
+      const createForm = document.getElementById("manualTargetCreateForm");
+      if (createForm) {
+        createForm.addEventListener("submit", async event => {
+          event.preventDefault();
+          const createError = document.getElementById("manualCreateError");
+          const createSubmit = document.getElementById("manualCreateSubmit");
+          createError.textContent = "";
+          createError.style.display = "none";
+          const showCreateError = error => {
+            createError.textContent = manualTargetCreateErrorMessage(error);
+            createError.style.display = "";
+          };
+          try {
+            const workerId = manualBackupWorkerId();
+            if (!workerId) throw new Error(MANUAL_BACKUP_EXECUTOR_UNAVAILABLE);
+            const payload = {
+              name: document.getElementById("manualCreateName").value.trim(),
+              worker_id: workerId,
+              storage_profile_id: document.getElementById("manualCreateStorage").value,
+              retention_policy_id: emptyToNull(document.getElementById("manualCreateRetention").value),
+              allowed_roles: selectedManualRoles("manualCreate"),
+              enabled: document.getElementById("manualCreateEnabled").checked,
+            };
+            const created = await withBtnLoading(createSubmit, async () => {
+              try {
+                const result = await saveManualTarget(null, payload);
+                await reloadManualTargets();
+                return result;
+              } catch (error) {
+                showCreateError(error);
+                return null;
+              }
+            }, "Creando target...");
+            if (created && created.id) window.location.hash = `#/manualbackups/${encodeURIComponent(created.id)}`;
+          } catch (error) {
+            showCreateError(error);
+          }
+        });
+      }
+    }
+    // === End manual backups (T6) ===
+
     async function renderAddWorkerCommands() {
       const overlay = document.getElementById("modalOverlay");
       if (!overlay) return;
@@ -2094,6 +3698,8 @@ docker compose up -d
         .join(", ");
       return `El worker seleccionado no anuncia ${runtime ? runtime.label : runtimeType}. El runtime guardado no se convertirá automáticamente; selecciona una opción compatible${supportedLabels ? ` (${supportedLabels})` : ""} antes de guardar.`;
     }
+
+
 
     function renderTargets(content) {
       const canManageTargets = state.currentRole === "admin";
@@ -7018,7 +8624,7 @@ docker compose up -d
     const JOBS_POLL_SLOW_MS = 2000;
     const JOBS_FILTER_DEBOUNCE_MS = 300;
     const JOB_COMMAND_OPTIONS = ["backup.run", "restore.run", "restore.dry_run", "retention.run", "snapshots.list", "snapshot.ls", "snapshot.dump", "snapshot.about", "stats.get", "storage.about", "inventory.refresh"];
-    const JOB_TRIGGER_OPTIONS = ["manual", "schedule", "automatic", "interactive"];
+    const JOB_TRIGGER_OPTIONS = ["manual", "manual_backups", "schedule", "automatic", "interactive"];
     const JOB_STATUS_OPTIONS = ["pending", "in_progress", "succeeded", "failed", "canceled", "unconfirmed"];
     let jobsPollTimer = null;
     let jobsPolling = false;
@@ -9898,7 +11504,16 @@ docker compose up -d
         // se vuelve a aplicar el objeto consolidado si traía datos.
         const dashboardJobs = await dashboardJobsRequest.catch(() => null);
         if (dashboardJobs && (dashboardJobs.jobs || dashboardJobs.stats)) applyDashboardJobs(dashboardJobs);
-        const pageData = loadPageData(routeView, true);
+        if (state.currentRole === "viewer") {
+          // Una visita directa carga desde setView (estado de carga y error).
+          // En otras vistas la consulta solo habilita el enlace, sin bloquearlas.
+          if (routeView !== "manualbackups") {
+            const catalog = loadPageData("manualbackups", true);
+            if (catalog) void catalog.then(renderSidebar, renderSidebar);
+          }
+        }
+        const pageData = state.currentRole === "viewer" && routeView === "manualbackups"
+          ? null : loadPageData(routeView, true);
         if (pageData) await pageData;
         renderVersionBanner();
         route();

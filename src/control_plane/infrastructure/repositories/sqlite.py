@@ -547,6 +547,9 @@ class SQLiteRepositoryBase:
                     updated_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS entra_settings (
+                    id INTEGER PRIMARY KEY CHECK (id = 1), ciphertext TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS settings (
                     id TEXT PRIMARY KEY,
                     restic_repository_base TEXT NOT NULL DEFAULT '',
@@ -3191,6 +3194,16 @@ class SQLiteDashboardReadSnapshotRepository(SQLiteRepositoryBase, DashboardReadS
 
 
 class SQLiteSettingsRepository(SQLiteRepositoryBase, SettingsRepository):
+    def get_entra(self):
+        with self._connect() as connection:
+            row = connection.execute("SELECT ciphertext FROM entra_settings WHERE id=1").fetchone()
+        return row[0] if row else None
+
+    def save_entra(self, ciphertext):
+        with self._connect() as connection:
+            connection.execute("INSERT OR REPLACE INTO entra_settings VALUES (1, ?)", (ciphertext,))
+            connection.commit()
+
     def get(self) -> Optional[SettingsRecord]:
         with self._connect() as connection:
             row = connection.execute("SELECT * FROM settings WHERE id = 'default'").fetchone()

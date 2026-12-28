@@ -25,6 +25,7 @@ from src.control_plane.application.services.manual_backup_download import (
 )
 from src.control_plane.auth import AuthService, ROLE_ADMIN, ROLE_OPERATOR, ROLE_VIEWER
 from src.control_plane.entra import ROOT as ENTRA_ROOT, handle_entra
+from src.control_plane.entra_settings import EntraSettings, PATH as ENTRA_SETTINGS
 from src.control_plane.application.ports.ports import JOB_LISTING_SORT_KEYS
 from src.control_plane.application.services.backup_audit_exports import render_backup_audit_export
 from src.control_plane.application.services.control_plane_service import (
@@ -658,6 +659,10 @@ class ControlPlaneRequestHandler(ManualBackupTransferHTTPMixin, ManualBackupDown
         try:
             if path == ENTRA_ROOT or path.startswith(ENTRA_ROOT + "/"):
                 return handle_entra(self, path, head_only)
+            if path == ENTRA_SETTINGS:
+                if self._require_auth(ROLE_ADMIN, api_mode=True, head_only=head_only):
+                    return self._auth_service().sso_settings.respond(self, head_only=head_only)
+                return
             if path in ("/login", "/login/"):
                 return self._write_file(UI_ROOT / "login.html", "text/html; charset=utf-8", head_only=head_only)
             if path in ("/change-password", "/change-password/"):
@@ -1810,6 +1815,8 @@ class ControlPlaneRequestHandler(ManualBackupTransferHTTPMixin, ManualBackupDown
                 return self._handle_manual_backup_target_update(parts[3])
             if not self._require_auth(ROLE_ADMIN, api_mode=True):
                 return
+            if path == ENTRA_SETTINGS:
+                return self._auth_service().sso_settings.respond(self, write=True)
             body = self._read_json_body() or {}
             if len(parts) == 4 and parts[:3] == ["api", "v1", "targets"]:
                 _reject_kubernetes_target_credentials(body)
@@ -2650,8 +2657,10 @@ def build_application() -> ControlPlaneApplication:
         targets=manual_backup_target_service,
         versions=manual_version_repository,
     )
+    auth = AuthService.from_runtime()
+    auth.sso_settings = EntraSettings(auth, control_plane_service.settings_repository, control_plane_service.secret_codec)
     app = ControlPlaneApplication(
-        auth_service=AuthService.from_runtime(),
+        auth_service=auth,
         control_plane_service=control_plane_service,
         tls_manager=_build_tls_manager(),
         scheduler=scheduler,

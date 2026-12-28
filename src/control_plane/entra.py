@@ -18,12 +18,21 @@ FLOW_COOKIE = "__Host-vl-flow"
 
 
 class Entra:
-    def __init__(self, ttl):
+    def __init__(self, ttl, config=None):
         self.enabled = False
         self.ttl = ttl
         self.lock = threading.Lock()
         self.pending = {}
         self.sessions = {}
+        self.app_roles = {}
+        if config is not None:
+            if config["enabled"]:
+                self.tenant, self.client, self.secret = config["tenant"], config["client"], config["secret"]
+                self.redirect = config["origin"] + ROOT + "/callback"
+                self.authority = "https://login.microsoftonline.com/" + self.tenant
+                self.roles, self.app_roles = config["groups"], config["app_roles"]
+                self.enabled = True
+            return
         if os.getenv("CONTROL_PLANE_ENTRA_ENABLED", "").lower() != "true":
             return
         try:
@@ -86,12 +95,14 @@ class Entra:
         claims = jwt.decode(raw, jwt.PyJWK.from_dict(key, algorithm="RS256").key, algorithms=["RS256"],
                             issuer=issuer, audience=self.client,
                             options={"strict_aud": True, "require": ["exp", "nbf", "iat", "sub"]})
-        groups = claims.get("groups")
+        groups, roles = claims.get("groups", []), claims.get("roles", [])
         if (claims["tid"] != self.tenant or claims["ver"] != "2.0" or claims["nonce"] != nonce
-                or not claims["sub"] or not isinstance(groups, list) or "hasgroups" in claims
-                or "groups" in claims.get("_claim_names", {})):
+                or not claims["sub"] or not isinstance(groups, list) or not isinstance(roles, list)
+                or (self.roles and ("hasgroups" in claims or "groups" in claims.get("_claim_names", {})))):
             raise ValueError
-        role, = {self.roles[g] for g in groups if g in self.roles}
+        matched = {self.roles[g] for g in groups if g in self.roles}
+        matched.update(self.app_roles[r] for r in roles if r in self.app_roles)
+        role, = matched
         username = f"entra:{self.tenant}:{UUID(claims['oid'])}"
         if username in users:
             raise ValueError

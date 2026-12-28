@@ -1,6 +1,8 @@
 import json
 import os
 import socket
+import tempfile
+from pathlib import Path
 import threading
 import time
 import unittest
@@ -15,6 +17,8 @@ import requests
 from cryptography.hazmat.primitives.asymmetric import rsa
 
 from src.control_plane.auth import AuthService, AuthUser
+from src.control_plane.infrastructure.repositories.sqlite import SQLiteSettingsRepository
+from src.control_plane.infrastructure.security.secret_codec import SecretCodec
 from src.control_plane.main import ControlPlaneRequestHandler
 from src.control_plane.application.services.manual_backup_targets import ManualBackupTargetService
 
@@ -106,6 +110,53 @@ class EntraTests(unittest.TestCase):
             self.assertTrue(logs.called)
             self.assertNotIn("private-code", str(logs.call_args_list))
             self.assertNotIn("private-state", str(logs.call_args_list))
+
+    def test_settings_admin_round_trip_and_role_assignment(self):
+        from src.control_plane.entra_settings import EntraSettings
+        with tempfile.TemporaryDirectory() as folder:
+            repo = SQLiteSettingsRepository(str(Path(folder) / "test.db"))
+            codec = SecretCodec.from_runtime(str(Path(folder) / "key"))
+            self.auth.sso_settings = EntraSettings(self.auth, repo, codec)
+            url = "/api/v1/settings/entra"
+            self.assertEqual(self.get(url).status_code, 401)
+            self.auth.users["reader"] = AuthUser("reader", "pw", "viewer")
+            def headers(name):
+                return {"Cookie": "cp_session=" + self.auth.issue_session_token(self.auth.users[name])}
+            admin = headers("rescue")
+            reader = headers("reader")
+            def save(payload, actor=admin):
+                return requests.patch(self.base + url, json=payload, headers=actor, timeout=5)
+            self.assertEqual(self.get(url, reader["Cookie"]).status_code, 403)
+            config = self.get(url, admin["Cookie"]).json()
+            self.assertNotIn("secret", config)
+            config.update(secret="lab-secret", app_roles={"Vaultline.Reader": "viewer"})
+            self.assertEqual(save(config, reader).status_code, 403)
+            result = save(config)
+            self.assertEqual(result.status_code, 200, result.text)
+            saved = result.json()
+            self.assertTrue(saved["has_secret"])
+            self.assertNotIn("lab-secret", result.text)
+            self.assertNotIn("lab-secret", repo.get_entra())
+            self.assertEqual(save(config).status_code, 409)
+            for bad in ({"clear_secret": True, "secret": "replacement"}, {"clear_secret": "false"},
+                        {"groups": {"bad": "admin"}}, {"app_roles": {"X": "root"}},
+                        {"origin": "http://unsafe.example"}, {"client": str(uuid4())}):
+                before = repo.get_entra()
+                self.assertEqual(save(dict(saved, **bad)).status_code, 400)
+                self.assertEqual(repo.get_entra(), before)
+            saved = save(dict(saved, secret="")).json()
+            self.auth.sso_settings = EntraSettings(self.auth, repo, codec)
+            self.assertEqual(self.auth.entra.secret, "lab-secret")
+            saved = self.get(url, admin["Cookie"]).json()
+            result = self.login(groups=[], roles=["Vaultline.Reader"])
+            token = result.cookies["cp_session"]
+            self.assertEqual(self.auth.parse_session_token(token)["role"], "viewer")
+            self.assertNotIn("cp_session", self.login(roles=["Vaultline.Reader"]).cookies)
+            self.assertNotIn("cp_session", self.login(groups=[], roles=["Vaultline.reader"]).cookies)
+            self.assertEqual(save(dict(saved, enabled=False)).status_code, 200)
+            self.assertFalse(self.get(ROOT).json()["enabled"])
+            self.assertIsNone(self.auth.parse_session_token(token))
+            self.assertEqual(self.get("/api/v1/auth/me", admin["Cookie"]).status_code, 200)
 
     def test_wrong_state_never_exchanges_code(self):
         start = self.get(ROOT + "/login")

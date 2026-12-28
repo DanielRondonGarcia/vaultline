@@ -500,6 +500,12 @@ class TargetStatsRepository(ABC):
 
 
 class SettingsRepository(ABC):
+    def get_entra(self) -> Optional[str]:
+        raise NotImplementedError
+
+    def save_entra(self, ciphertext: str) -> None:
+        raise NotImplementedError
+
     @abstractmethod
     def get(self) -> Optional[SettingsRecord]:
         raise NotImplementedError

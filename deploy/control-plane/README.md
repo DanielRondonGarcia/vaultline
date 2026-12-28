@@ -10,6 +10,17 @@ quieren backupear, en `deploy/worker/`.
 El formulario local sigue disponible en `/login`. Antes de habilitar SSO, prueba una cuenta
 administradora local de emergencia en una ventana privada. No cambies el volumen de datos.
 
+En **Settings → Identidad y acceso**, un administrador puede guardar el proveedor, el secreto
+y las asignaciones sin reiniciar el servicio. La configuración guardada en SQLite tiene prioridad
+sobre las variables de entorno. El secreto se cifra con la clave del Control Plane y no se devuelve
+al navegador. Conserva la clave junto con el respaldo protegido de la base de datos.
+
+Como alternativa a los grupos, en **Roles de aplicación** crea roles para usuarios y grupos
+con valores como `Vaultline.Reader`, `Vaultline.Operator` y `Vaultline.Admin`. En **Aplicaciones
+empresariales → Usuarios y grupos**, asigna cada rol. En Vaultline introduce los valores exactos
+del token `roles` en Lector, Operador o Administrador. El botón de sugerencias no crea roles
+en Microsoft. Si se reciben varios perfiles distintos se deniega el acceso.
+
 1. Publica el Control Plane mediante HTTPS. En el proxy, omite los parámetros de consulta
    del registro de acceso a la ruta de retorno: incluyen un código temporal. No registres cookies.
 2. En Microsoft Entra, abre **Registros de aplicaciones → Nuevo registro** y selecciona solo
@@ -42,7 +53,8 @@ El flujo requiere una sola instancia: el estado temporal (5 minutos) y las sesio
 residen en memoria. El cierre de sesión revoca la sesión de Vaultline, no la de Microsoft.
 Los grupos se evalúan al iniciar sesión; la sesión vence al expirar el token o el plazo local,
 lo que ocurra primero. Para recuperar acceso o invalidar todas las sesiones de Entra, configura
-`CONTROL_PLANE_ENTRA_ENABLED=false`, recrea el servicio e ingresa con la cuenta local.
+`CONTROL_PLANE_ENTRA_FORCE_LOCAL=true`, recrea el servicio e ingresa con la cuenta local.
+Esta opción prevalece sobre la interfaz hasta que la retires y vuelvas a crear el servicio.
 Los ensayos aislados con claves de prueba no sustituyen la validación en el directorio real.
 
 ## Archivos

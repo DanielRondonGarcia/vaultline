@@ -728,6 +728,16 @@ class InMemoryTargetStatsRepository(TargetStatsRepository):
 
 
 class InMemorySettingsRepository(SettingsRepository):
+    _entra = None
+
+    def get_entra(self):
+        with self._lock:
+            return self._entra
+
+    def save_entra(self, ciphertext):
+        with self._lock:
+            self._entra = ciphertext
+
     def __init__(self):
         self._item: Optional[SettingsRecord] = None
         self._lock = Lock()

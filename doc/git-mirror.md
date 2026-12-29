@@ -29,6 +29,27 @@ configuration edits; credentials are reread per run. Unset the variable and
 restart to disable. This lane does not require Worker Agent, Docker socket,
 worker storage profiles or database migrations.
 
+## Storage profiles and retention
+
+Select an existing **Storage** profile and **Retention** policy per repository.
+Static JSON sources also accept `storage_profile_id` and `retention_policy_id`.
+For profile-only installations omit both top-level `repository` and `password_file`.
+Existing entries without a profile continue to use the configured local repository.
+No selected policy means no automatic forget. A policy starts applying on the
+next successful backup, including older snapshots of that Git URL at that destination.
+
+Use a pre-initialized Restic repository accessible from the Control Plane.
+Local paths refer to its filesystem, not a worker. For rclone use
+`rclone:remote:path`, a matching single-remote rclone.conf file secret and
+a Restic password secret on the profile or in Settings. Settings base paths
+use a stable git-<URL hash> suffix. Worker mounts and plaintext profile passwords
+are not supported. File secrets are staged privately for each operation.
+
+Retention uses the existing keep rules with host `vaultline-git` and the
+canonical Git URL tag. Do not assign competing policies to aliases of the same
+repository. Prune performs repository-wide garbage collection; schedule it
+accordingly. A retention error keeps the confirmed snapshot ID visible.
+
 ## Run and monitor
 
 ### Optional administrator catalog
@@ -112,5 +133,4 @@ git -C /recovery/<mirror-name>.git fsck --full
 Replace the example mirror name with the restored directory name (the
 SHA-256 of the canonical source URL plus `.git`). Use `git show-ref` there to
 inspect refs; LFS objects are under `lfs/objects`. Do not fetch before checking
-the recovered state. Run retention separately on this dedicated repository;
-the acquisition process never forgets or prunes snapshots.
+the recovered state. Without a selected policy, manage retention separately.

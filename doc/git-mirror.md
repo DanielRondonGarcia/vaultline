@@ -123,6 +123,27 @@ periodic logical-size checks are not a filesystem hard limit.
 
 ## Recovery
 
+### Cross-provider recovery
+
+Create an **empty** GitHub or Azure Repos Git repository first. Do not
+initialize it with a README, license or .gitignore. Select the opposite
+provider from the backup. A new, empty destination is required; Vaultline
+does not create provider projects or repositories, overwrite existing refs,
+or modify the source. Review the destination visibility and disable unwanted
+CI triggers before restoring code.
+
+The Control Plane restores a temporary mirror from Restic and prepares a clean
+bare repository with branches and tags. It transfers reachable Git history
+and LFS objects, not pull-request refs, issues, permissions or provider settings.
+No worker, checkout or connection to the original remote is required. The
+original HEAD branch is sent first; verify the default branch in the destination
+SCM afterwards. The server can apply its own default-branch policy.
+
+Every reference is create-only. If an upload is interrupted, protected refs
+are rejected or the destination changes concurrently, inspect the remote before
+retrying. LFS uploads or some refs may already exist. Vaultline never rolls
+back by deleting remote data. A successful push requires matching remote refs.
+
 In **Backups Git**, select **Historial y copias**. Choose the current storage
 or **Destino local anterior** if migrating from a local deployment. Use the
 top row for the latest copy or a dated row for a specific version. **Código

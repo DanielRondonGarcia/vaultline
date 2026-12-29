@@ -36,6 +36,7 @@ class GitSource:
         else:
             raise ValueError("Expected github owner/repo or azure organization/project/repo")
         self.key = hashlib.sha256(self.url.encode()).hexdigest()
+        self.provider = provider
         # Mirrors share URL cache bytes, never the lifecycle of a catalog entry.
         self.snapshot_scope = self.key
 
@@ -83,12 +84,13 @@ class Budget:
                 if used > self.max_bytes:
                     raise BackupError("cache quota exceeded")
 
-    def run(self, args, env, *, capture=False, limit=None):
+    def run(self, args, env, *, capture=False, limit=None, stdin=None):
         self.check()
         with tempfile.TemporaryFile() as output:
             with subprocess.Popen(
                 args, cwd=self.root, env=env, start_new_session=os.name == "posix",
-                stdin=subprocess.DEVNULL, stdout=output if capture else subprocess.DEVNULL,
+                stdin=stdin if stdin is not None else subprocess.DEVNULL,
+                stdout=output if capture else subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             ) as process:
                 try:

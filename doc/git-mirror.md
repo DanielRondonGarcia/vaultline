@@ -120,6 +120,14 @@ periodic logical-size checks are not a filesystem hard limit.
 
 ## Recovery
 
+In **Backups Git**, select **Historial y copias**. Choose the current storage
+or **Destino local anterior** if migrating from a local deployment. Use the
+top row for the latest copy or a dated row for a specific version. **Código
+ZIP** exports files, **Mirror ZIP + LFS** exports the bare repository, and
+**Restaurar** creates a separate server-side directory after confirmation.
+Viewers only see dates and IDs. If a profile is changed to another profile,
+select the previous profile again to access its repository.
+
 Use `GET /api/v1/git-backups/{id}/snapshots?offset=0` for 25 rows at a time.
 The Control Plane resolves `latest` within the selected repository and Git
 source tag, never across the whole Restic store. Use a full snapshot ID for

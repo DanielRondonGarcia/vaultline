@@ -43,7 +43,14 @@ class GitView(unittest.TestCase):
                         posts.append(body.copy())
                         action = body.pop("action")
                         items[:] = [] if action == "delete" else [body]
-                    data = {"enabled": True, "items": items, "credentials": [{"alias": "team", "provider": "azure"}]}
+                    data = {"enabled": True, "items": items, "credentials": [{"alias": "team", "provider": "azure"}],
+                            "storage_profiles": [{"id": "cloud", "name": "Cloud Store"}],
+                            "retention_policies": [{"id": "daily", "name": "Daily"}], "legacy": True}
+                elif path.endswith("/snapshots"):
+                    data = {"total": 1, "items": [{"id": "a" * 64, "time": "2026-12-22T00:00:00Z"}]}
+                elif path.endswith("/restore"):
+                    self.assertEqual(request.method, "POST")
+                    data = {"directory": "recovered.git"}
                 elif path == "/api/v1/git-backups":
                     data = [{**item, "state": state} for item in items]
                 elif path == "/api/v1/git-backups/api/run":
@@ -59,18 +66,25 @@ class GitView(unittest.TestCase):
             page.locator("#gitProvider").select_option("azure")
             page.locator("#gitRepository").fill("org/Team Project/api")
             page.locator("#gitCredential").select_option("team")
+            page.locator("#gitStorage").select_option("cloud")
+            page.locator("#gitPolicy").select_option("daily")
             page.locator("#gitSave").click()
             page.locator('[data-git="edit"]').click()
             page.locator("#gitCron").fill("0 2 * * *")
             page.locator("#gitSave").click()
             page.get_by_text("0 2 * * *", exact=True).wait_for()
             self.assertEqual(posts[-1]["credential"], "team")
+            self.assertEqual(posts[-1]["storage_profile_id"], "cloud")
+            self.assertEqual(posts[-1]["retention_policy_id"], "daily")
             self.assertNotIn("token", json.dumps(posts))
             role = "viewer"
             page.set_viewport_size({"width": 390, "height": 844})
             page.reload()
             page.get_by_text("org/Team Project/api", exact=True).wait_for()
             self.assertEqual(page.locator("#gitAdd,[data-git]").count(), 0)
+            page.locator("[data-history]").click()
+            page.get_by_text("aaaaaaaaaaaa", exact=True).wait_for()
+            self.assertEqual(page.locator("#gitHistory a").count(), 0)
             self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= innerWidth"))
             role = "operator"
             page.reload()
@@ -81,6 +95,11 @@ class GitView(unittest.TestCase):
             role, state = "admin", "success"
             page.reload()
             page.on("dialog", lambda dialog: dialog.accept())
+            page.locator("[data-history]").click()
+            page.locator('#gitHistory a[href*="/latest/code"]').wait_for()
+            page.locator('#gitHistory a[href*="/' + "a" * 64 + '/mirror"]').wait_for()
+            page.locator("#gitHistory [data-restore]").last.click()
+            page.get_by_text("recovered.git", exact=False).wait_for()
             page.locator('[data-git="delete"]').click()
             page.get_by_text("No hay repositorios configurados.", exact=True).wait_for()
             self.assertEqual([post["action"] for post in posts], ["create", "update", "delete"])

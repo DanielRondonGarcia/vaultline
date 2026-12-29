@@ -15,6 +15,7 @@ from urllib.parse import parse_qs, urlparse
 from uuid import uuid4
 
 from src.control_plane.application.services.git_backups import GitBackups
+from src.control_plane.git_recovery_http import git_recovery
 
 try:
     from http.server import ThreadingHTTPSServer as NativeThreadingHTTPSServer
@@ -825,6 +826,8 @@ class ControlPlaneRequestHandler(ManualBackupTransferHTTPMixin, ManualBackupDown
                     },
                     head_only=head_only,
                 )
+            if len(parts) in (5, 7) and parts[:3] == ["api", "v1", "git-backups"] and parts[4] == "snapshots":
+                return git_recovery(self, parts, head_only)
             if path == "/api/v1/git-backups/catalog":
                 if not self._require_auth(ROLE_ADMIN, head_only=head_only, api_mode=True):
                     return
@@ -1734,6 +1737,8 @@ class ControlPlaneRequestHandler(ManualBackupTransferHTTPMixin, ManualBackupDown
                 )
                 return self._write_json(200, _to_jsonable(job))
 
+            if len(parts) == 7 and parts[:3] == ["api", "v1", "git-backups"] and parts[4] == "snapshots":
+                return git_recovery(self, parts)
             if path == "/api/v1/git-backups/catalog":
                 if not self._require_auth(ROLE_ADMIN, api_mode=True):
                     return

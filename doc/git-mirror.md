@@ -120,6 +120,28 @@ periodic logical-size checks are not a filesystem hard limit.
 
 ## Recovery
 
+Use `GET /api/v1/git-backups/{id}/snapshots?offset=0` for 25 rows at a time.
+The Control Plane resolves `latest` within the selected repository and Git
+source tag, never across the whole Restic store. Use a full snapshot ID for
+a repeatable selection. Append `?storage=legacy` to read the original local
+destination after assigning a profile. Changing profiles does not move data.
+
+Operators and administrators can append `/{snapshot}/code` or
+`/{snapshot}/mirror` to the snapshots endpoint to download a ZIP.
+Code is a Git archive of HEAD (including Git archive attributes); backed-up
+LFS pointers are materialized. Mirror includes Git refs, history and LFS objects.
+For a local restore POST an empty JSON object to `/{snapshot}/restore`.
+Find the returned directory under `<cache>/restored/` on the Control Plane.
+This never overwrites a previous restore, changes the working mirror or pushes
+to a provider. Copy the result to a safe location before clearing the cache.
+
+One recovery or backup runs at a time. A busy request returns 409.
+ZIP files are staged under the shared cache quota and transferred in bounded
+chunks. Temporary exports are removed after the transfer; local restores
+remain until the operator removes them. Allow space for both mirror and ZIP.
+Restic snapshot metadata is capped at 8 MiB per source; exceeding this limit
+fails closed rather than returning an incomplete history.
+
 Initialize a dedicated Restic repository before enabling backups. A successful
 run returns the Restic snapshot ID. With the same Restic destination and
 password file, restore into a new empty directory:

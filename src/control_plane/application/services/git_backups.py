@@ -4,12 +4,14 @@ import os
 import re
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from threading import Event, RLock
+from threading import Event, Lock, RLock
 
 from src.control_plane.infrastructure.git_mirror import BackupError, Budget, GitSource
 from src.control_plane.infrastructure.git_snapshot import snapshot
+from src.control_plane.infrastructure.git_recovery import GitRecovery
 from .scheduler_service import cron_matches, _parse_cron_expression
 from .git_storage import GitStorage
 
@@ -95,6 +97,8 @@ class GitBackups:
                     raise ValueError("Duplicate or excess Git source")
                 self._install(item, source)
         self.lock = RLock()
+        self.io = Lock()
+        self.reading = None
         self.closing = False
         self.cancel = Event()
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="cp-git")
@@ -157,7 +161,7 @@ class GitBackups:
         if action not in ("create", "update", "delete") or not isinstance(name, str):
             raise ValueError("Invalid action")
         with self.lock:
-            if not self.catalog_path or self.closing:
+            if not self.catalog_path or self.closing or self.reading == name:
                 return False
             if action == "create":
                 if name in self.sources or len(self.sources) >= 100:
@@ -226,7 +230,34 @@ class GitBackups:
                 if cron and cron_matches(cron, now):
                     self.submit(name, now)
 
+    @contextmanager
+    def recovery(self, name, storage):
+        # Allow the previous HTTP response to finish closing its staging tree.
+        if not self.io.acquire(timeout=1):
+            raise BlockingIOError
+        try:
+            with self.lock:
+                source = self.sources[name][0]
+                profile = self.bindings[name][0]
+                if storage == "legacy" and profile and self.destination:
+                    profile = None
+                elif storage != "current":
+                    raise LookupError
+                self.reading = name
+            self.cache.mkdir(parents=True, exist_ok=True, mode=0o700)
+            budget = Budget(self.cache, self.seconds, self.limit, self.cancel)
+            with self.storage.destination(profile, source.key) as destination:
+                yield GitRecovery(source, budget, destination)
+        finally:
+            with self.lock:
+                self.reading = None
+            self.io.release()
+
     def _execute(self, name):
+        with self.io:
+            self._backup(name)
+
+    def _backup(self, name):
         source, token_file, _ = self.sources[name]
         with self.lock:
             self.status[name].update(state="running", updated_at=utc_now())

@@ -6,6 +6,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from src.control_plane.infrastructure.git_access import access
 from src.control_plane.infrastructure.git_transfer import (
     GitTransfer, Occupied, PublicationUnconfirmed, destination,
 )
@@ -13,7 +14,8 @@ from src.control_plane.infrastructure.git_mirror import BackupError
 
 
 log = logging.getLogger(__name__)
-SCOPES = {"git-restore:github": "github", "git-restore:azure": "azure"}
+SCOPES = {"git-restore:github": "github", "git-restore:azure": "azure",
+          "git-restore:generic": "generic"}
 
 
 @dataclass(frozen=True)
@@ -35,11 +37,11 @@ class GitCrossRestore:
         self.service = service
         self.pending = {}
 
-    def credentials(self):
+    def credentials(self, records=None):
         if not self.service:
             return []
         return [{"id": s.id, "name": s.name, "provider": SCOPES[s.scope]}
-                for s in self.service.list_secrets()
+                for s in (self.service.list_secrets() if records is None else records)
                 if s.secret_type == "generic" and s.scope in SCOPES]
 
     def _consume(self, actor, source, storage, ref, body):
@@ -86,19 +88,20 @@ class GitCrossRestore:
             with tempfile.TemporaryDirectory(prefix="cross-", dir=self.lane.cache) as folder:
                 sid, mirror = reader.restore(ref, Path(folder))
                 token = self.service.secret_codec.decrypt(secret.ciphertext).strip()
-                if not token or any(c.isspace() for c in token):
+                if not token or (provider != "generic" and any(c.isspace() for c in token)):
                     raise ValueError
-                transfer = GitTransfer(reader.budget, mirror, target, target.environment(token))
-                result = dict(transfer.validate(), snapshot_id=sid, provider=provider, repository=repo)
-                if not publish:
-                    result["ticket"] = self._remember(Approval(time.monotonic() + 300, actor, scope,
-                                                              storage, sid, provider, repo, secret_id, version))
+                with access(target, token) as env:
+                    transfer = GitTransfer(reader.budget, mirror, target, env)
+                    result = dict(transfer.validate(), snapshot_id=sid, provider=provider, repository=repo)
+                    if not publish:
+                        result["ticket"] = self._remember(Approval(time.monotonic() + 300, actor, scope,
+                                                                  storage, sid, provider, repo, secret_id, version))
+                        return result
+                    log.info("Git restore started actor=%r source=%s snapshot=%s destination=%s",
+                             actor, name, sid, target.url)
+                    transfer.publish()
+                    log.info("Git restore verified source=%s snapshot=%s destination=%s", name, sid, target.url)
                     return result
-                log.info("Git restore started actor=%r source=%s snapshot=%s destination=%s",
-                         actor, name, sid, target.url)
-                transfer.publish()
-                log.info("Git restore verified source=%s snapshot=%s destination=%s", name, sid, target.url)
-                return result
 
 
 def cross_restore_http(handler, parts, storage, body):

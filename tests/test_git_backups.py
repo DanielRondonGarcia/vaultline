@@ -272,6 +272,47 @@ class AgentlessTests(unittest.TestCase):
         self.assertEqual(subprocess.check_output(["git", "-C", str(mirror), "show", "HEAD:README"]), b"updated")
         self.assertFalse(list(lane.cache.glob("export-*")))
 
+    def test_generic_git_scoped_catalog_backup_and_restore(self):
+        from src.control_plane.application.services import git_cross_restore as cross
+        from src.control_plane.infrastructure.git_recovery import GitRecovery
+        cp, lane = self.app.control_plane_service, self.app.git_backups
+        for index, url in enumerate(("https://scm.example.org/scm/repo/org/site.git",
+                                     "ssh://git@scm.example.org:2222/org/site.git")):
+            fields = (dict(private_key="-----BEGIN OPENSSH PRIVATE KEY-----dummy-key", host_key="ssh-ed25519 AAAA")
+                      if index else dict(username="bot", password="dummy-key"))
+            value = json.dumps(dict(url=url, **fields))
+            name = "site" + str(index)
+            read = cp.create_secret(name, "git-read:generic", "generic", value)
+            write = cp.create_secret(name + "-write", "git-restore:generic", "generic", value)
+            body = dict(action="create", id=name, provider="generic", repository=url, credential=read.id, cron=None)
+            for bad in (dict(body, credential=write.id), dict(body, repository=url + "2")):
+                self.assertEqual(self.request("admin", catalog=True, body=bad)[0], 400)
+            self.assertEqual(self.request("admin", catalog=True, body=body)[0], 200)
+            catalog = lane.catalog()
+            self.assertNotIn("dummy-key", str(catalog) + lane.catalog_path.read_text())
+            self.assertIn(read.id, [entry["alias"] for entry in catalog["credentials"]])
+            self.assertIn(write.id, [entry["id"] for entry in catalog["restore_credentials"]])
+            with patch.object(git_backups, "snapshot", return_value="abc12345") as backup:
+                lane._execute(name)
+                self.assertEqual(backup.call_args.args[1], value)
+                cp.update_secret(read.id, plaintext=json.dumps(dict(url=url + "2", **fields)))
+                lane._execute(name)
+                self.assertEqual(lane.status[name]["state"], "failed")
+                backup.assert_called_once()
+            with patch.object(GitRecovery, "restore", return_value=("a"*64, self.root)), \
+                    patch.object(cross, "GitTransfer") as transfer:
+                transfer.return_value.validate.return_value = {"branches": 1, "tags": 0, "branch": "main"}
+                target = dict(provider="generic", repository=url, secret_id=write.id)
+                for bad in (dict(target, secret_id=read.id), dict(target, repository=url + "2")):
+                    self.assertEqual(self.recovery("/latest/cross-check", "admin", "POST", body=bad)[0], 400)
+                self.assertFalse(transfer.called)
+                status, plan = self.recovery("/latest/cross-check", "admin", "POST", body=target)
+                self.assertEqual(status, 200, plan)
+                status, _ = self.recovery("/" + plan["snapshot_id"] + "/cross-restore", "admin", "POST",
+                                          body=dict(ticket=plan["ticket"], confirm=url))
+                self.assertEqual(status, 200)
+                transfer.return_value.publish.assert_called_once()
+
     def test_cross_restore_admin_scope_confirmation_and_recheck(self):
         cp = self.app.control_plane_service
         secret = cp.create_secret("Azure backup", "git-restore:azure", "generic", "dummy-write")
@@ -337,9 +378,24 @@ class AgentlessTests(unittest.TestCase):
         git("tag", "release")
         git("update-ref", "refs/pull/7/head", "HEAD")
         expected = git("rev-parse", "HEAD")
+        generic = "https://scm.example.org/org/source.git"
+        read = cp.create_secret("reader", "git-read:generic", "generic",
+                                json.dumps(dict(url=generic, username="reader", password="fixture")))
+        lane.change(dict(action="create", id="other", repository=generic, provider="generic",
+                         credential=read.id, cron=None))
         new_target = cross.destination
         def local_destination(*args):
             target = new_target(*args)
+            if target.provider == "generic":
+                original = target.environment
+                def local_env(*args, **kwargs):
+                    settings = original(*args, **kwargs)
+                    target.url = remote.as_uri()
+                    settings.update(GIT_ALLOW_PROTOCOL="file", GIT_CONFIG_COUNT="0")
+                    settings.pop("GIT_SSH_COMMAND", None)
+                    return settings
+                target.environment = local_env
+                return target
             target.url = remote.as_uri()
             settings = target.environment("")
             settings.update(GIT_ALLOW_PROTOCOL="file", GIT_CONFIG_COUNT="0")
@@ -348,17 +404,22 @@ class AgentlessTests(unittest.TestCase):
 
         with patch.object(cp, "dispatch_backup_for_target") as dispatch, \
                 patch.object(cross, "destination", side_effect=local_destination):
-            for name in ("gh", "az"):
+            for name in ("gh", "az", "other"):
                 mirror = lane.cache / (lane.sources[name][0].key + ".git")
                 git("clone", "--mirror", str(checkout), str(mirror))
                 git("remote", "set-url", "origin", "https://offline.invalid", cwd=mirror)
                 with patch("src.control_plane.infrastructure.git_snapshot.acquire", return_value=mirror):
                     lane._execute(name)
                 mirror.rename(self.root / (name + ".offline"))
-                for provider, repository in (("azure", "org/team/recovered"), ("github", "org/recovered")):
+                targets = [("azure", "org/team/recovered"), ("github", "org/recovered")]
+                if name == "other":
+                    targets = [("generic", "https://scm.example.org/org/recovered.git")]
+                for provider, repository in targets:
                     remote = self.root / (name + provider + ".git")
                     git("init", "--bare", str(remote))
-                    secret = cp.create_secret(name + provider, "git-restore:" + provider, "generic", "lab-token")
+                    value = (json.dumps(dict(url=repository, username="writer", password="fixture"))
+                             if provider == "generic" else "lab-token")
+                    secret = cp.create_secret(name + provider, "git-restore:" + provider, "generic", value)
                     request = dict(provider=provider, repository=repository, secret_id=secret.id)
                     status, plan = self.recovery("/latest/cross-check", "admin", "POST", name, request)
                     self.assertEqual(status, 200, plan)

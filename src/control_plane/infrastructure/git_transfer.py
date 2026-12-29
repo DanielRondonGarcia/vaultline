@@ -15,10 +15,10 @@ class PublicationUnconfirmed(BackupError):
 
 
 def destination(origin, provider, repository):
-    if not isinstance(repository, str) or repository.lower().endswith(".git"):
+    if not isinstance(repository, str) or (provider != "generic" and repository.lower().endswith(".git")):
         raise ValueError("Expected a repository name")
     target = GitSource(provider, repository)
-    if target.url.casefold() == origin.url.casefold():
+    if target.url.casefold().removesuffix(".git") == origin.url.casefold().removesuffix(".git"):
         raise ValueError("Choose a different repository")
     return target
 

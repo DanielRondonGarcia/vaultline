@@ -1,0 +1,130 @@
+"""Control Plane Git acquisition. No working tree, inherited credentials or shell."""
+import base64
+import hashlib
+import os
+import re
+import shutil
+import signal
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+from urllib.parse import quote
+
+
+class BackupError(Exception):
+    """Only fixed diagnostic codes may cross the API boundary."""
+
+
+def child_environment():
+    return {key: os.environ[key] for key in ("PATH", "SYSTEMROOT", "TEMP", "TMP", "LANG")
+            if key in os.environ}
+
+
+class GitSource:
+    def __init__(self, provider: str, repository: str):
+        parts = repository.split("/")
+        if not all(re.fullmatch(r"[A-Za-z0-9_. -]{1,150}", part)
+                   and part.strip(" .") and part == part.strip() for part in parts):
+            raise ValueError("Invalid Git repository name")
+        if provider == "github" and len(parts) == 2 and " " not in repository:
+            self.url = f"https://github.com/{repository}.git"
+        elif provider == "azure" and len(parts) == 3:
+            org, project, repo = map(quote, parts)
+            self.url = f"https://dev.azure.com/{org}/{project}/_git/{repo}"
+        else:
+            raise ValueError("Expected github owner/repo or azure organization/project/repo")
+        self.key = hashlib.sha256(self.url.encode()).hexdigest()
+
+    def environment(self, token: str):
+        env = child_environment()
+        env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+                   GIT_TERMINAL_PROMPT="0", GIT_ALLOW_PROTOCOL="https",
+                   GIT_LFS_SKIP_SMUDGE="1", GIT_NO_REPLACE_OBJECTS="1")
+        options = {
+            "credential.helper": "", "http.followRedirects": "false",
+            "core.hooksPath": os.devnull, "gc.auto": "0", "pack.threads": "1",
+            "fetch.fsckObjects": "true", "lfs.concurrenttransfers": "2",
+            "lfs.url": self.url + "/info/lfs", "lfs.skipdownloaderrors": "false",
+        }
+        if token:
+            auth = base64.b64encode(f"vaultline:{token}".encode()).decode()
+            options[f"http.{self.url}.extraHeader"] = "Authorization: Basic " + auth
+        env["GIT_CONFIG_COUNT"] = str(len(options))
+        for index, (key, value) in enumerate(options.items()):
+            env[f"GIT_CONFIG_KEY_{index}"] = key
+            env[f"GIT_CONFIG_VALUE_{index}"] = value
+        return env
+
+
+class Budget:
+    """One wall clock deadline across Git, LFS and Restic; single cache owner."""
+    def __init__(self, root: Path, seconds: float, max_bytes: int, stop=None):
+        self.root = root
+        self.deadline = time.monotonic() + seconds
+        self.max_bytes = max_bytes
+        self.stop = stop
+
+    def check(self):
+        if self.stop is not None and self.stop.is_set():
+            raise BackupError("cancelled")
+        if time.monotonic() >= self.deadline:
+            raise BackupError("timeout")
+        used = 0
+        for folder, _, files in os.walk(self.root):
+            for name in files:
+                try:
+                    used += os.stat(os.path.join(folder, name), follow_symlinks=False).st_size
+                except FileNotFoundError:
+                    continue  # packfiles can be renamed during fetch
+                if used > self.max_bytes:
+                    raise BackupError("cache quota exceeded")
+
+    def run(self, args, env, *, capture=False):
+        self.check()
+        with tempfile.TemporaryFile() as output:
+            with subprocess.Popen(
+                args, cwd=self.root, env=env, start_new_session=os.name == "posix",
+                stdin=subprocess.DEVNULL, stdout=output if capture else subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            ) as process:
+                try:
+                    while True:
+                        try:
+                            process.wait(timeout=max(0.01, min(2, self.deadline - time.monotonic())))
+                            break
+                        except subprocess.TimeoutExpired:
+                            self.check()
+                finally:
+                    if process.poll() is None:
+                        if os.name == "posix":
+                            os.killpg(process.pid, signal.SIGKILL)
+                        else:
+                            process.kill()
+                self.check()
+                if process.returncode:
+                    raise BackupError(f"{args[0]} failed")
+                if capture:
+                    output.seek(0)
+                    return output.read(65536)
+
+
+def acquire(source: GitSource, token: str, budget: Budget) -> Path:
+    mirror = budget.root / (source.key + ".git")
+    if mirror.is_symlink():
+        raise BackupError("invalid cache")
+    env = source.environment(token)
+    git = ["git", "-C", str(mirror)]
+    try:
+        if not mirror.exists():
+            budget.run(["git", "clone", "--mirror", "--", source.url, str(mirror)], env)
+        else:
+            budget.run(git + ["fetch", "--prune", "--no-recurse-submodules",
+                              source.url, "+refs/*:refs/*"], env)
+        budget.run(git + ["lfs", "fetch", "--all", "origin"], env)
+        return mirror
+    except Exception:
+        # Interrupted fetches can leave stale locks. Never reuse a partial mirror.
+        if mirror.is_dir():
+            shutil.rmtree(mirror)
+        raise

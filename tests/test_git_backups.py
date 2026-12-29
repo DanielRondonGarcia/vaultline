@@ -22,6 +22,8 @@ class AgentlessTests(unittest.TestCase):
         self.token = self.root / "token"
         self.token.write_text("dummy-secret")
         self.config = {
+            "catalog_dir": str(self.root / "catalog"),
+            "credentials": {"team": {"provider": "azure", "token_file": str(self.token)}},
             "cache": str(self.root / "cache"),
             "repository": str(self.root / "backup"),
             "password_file": str(self.root / "password"),
@@ -52,7 +54,7 @@ class AgentlessTests(unittest.TestCase):
         threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True).start()
         self.addCleanup(server.shutdown)
 
-    def request(self, role, source=None):
+    def request(self, role, source=None, *, catalog=False, body=None):
         headers = {"Content-Type": "application/json"}
         auth = self.app.auth_service
         if role:
@@ -60,7 +62,11 @@ class AgentlessTests(unittest.TestCase):
         conn = http.client.HTTPConnection(*self.address, timeout=5)
         path = "/api/v1/git-backups"
         try:
-            if source:
+            if catalog and body is not None:
+                conn.request("POST", path + "/catalog", json.dumps(body), headers)
+            elif catalog:
+                conn.request("GET", path + "/catalog", headers=headers)
+            elif source:
                 conn.request("POST", path + "/" + source + "/run", "{}", headers)
             else:
                 conn.request("GET", path, headers=headers)
@@ -101,6 +107,43 @@ class AgentlessTests(unittest.TestCase):
         self.assertEqual([item["state"] for item in data], ["success", "success"])
         self.assertNotIn("dummy-secret", str(data))
         self.assertNotIn(str(self.root), str(data))
+
+    def test_catalog_crud_restart_and_role_boundaries(self):
+        item = {"id": "team-api", "provider": "azure", "repository": "org/Team Project/api",
+                "credential": "team", "cron": "0 1 * * *"}
+        def change(action, data, role="admin"):
+            return self.request(role, catalog=True, body={"action": action, **data})
+
+        for role in ("operator", "viewer"):
+            self.assertEqual(self.request(role, catalog=True)[0], 403)
+            self.assertEqual(change("create", item, role)[0], 403)
+        self.assertEqual(change("create", item)[0], 200)
+        code, catalog = self.request("admin", catalog=True)
+        self.assertEqual(code, 200)
+        self.assertEqual(catalog["items"], [item])
+        self.assertNotIn(str(self.root), str(catalog))
+        self.assertNotIn("dummy-secret", str(catalog))
+        self.assertNotIn("credential", str(self.request("viewer")[1]))
+        persisted = self.root / "catalog" / "git-sources.json"
+        before = persisted.read_bytes()
+        self.assertNotIn(b"token_file", before)
+        for bad in [dict(item, cron="bad"), dict(item, token_file="x"),
+                    dict(item, provider="github", repository="org/site"), dict(item, credential="bad")]:
+            self.assertEqual(change("update", bad)[0], 400)
+        self.assertEqual(change("create", item)[0], 409)
+        self.assertEqual(change("delete", {"id": "gh"})[0], 409)
+        with patch.object(git_backups.os, "replace", side_effect=OSError("private path")):
+            self.assertEqual(change("delete", {"id": "team-api"})[0], 503)
+        self.assertEqual(self.request("admin", catalog=True)[1]["items"], [item])
+        self.assertEqual(persisted.read_bytes(), before)
+        self.assertEqual(change("update", dict(item, cron=None))[0], 200)
+        reloaded = git_backups.GitBackups(self.config)
+        self.addCleanup(reloaded.stop)
+        self.assertIsNone(reloaded.sources["team-api"][2])
+        self.assertEqual(reloaded.sources["team-api"][1], self.token.resolve())
+        self.assertEqual(change("delete", {"id": "team-api"})[0], 200)
+        self.assertEqual(json.loads(persisted.read_text()), [])
+        self.assertEqual(self.request("operator", "team-api")[0], 404)
 
     def test_failure_is_sanitized(self):
         with patch.object(git_backups, "snapshot", side_effect=OSError("dummy-secret")):

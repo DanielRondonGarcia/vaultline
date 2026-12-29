@@ -31,6 +31,33 @@ worker storage profiles or database migrations.
 
 ## Run and monitor
 
+### Optional administrator catalog
+
+To allow administrators to manage repositories, add these fields to the
+top level of the configuration and restart the Control Plane:
+
+```json
+{
+  "catalog_dir": "/var/lib/vaultline/git-catalog",
+  "credentials": {
+    "github-read": {"provider": "github", "token_file": "/run/secrets/github"},
+    "azure-read": {"provider": "azure", "token_file": "/run/secrets/azure"}
+  }
+}
+```
+
+Mount a dedicated, persistent, writable directory for the catalog outside
+the cache and Restic repository. Reserve `git-sources.json` for this single
+instance. Keep the main configuration and token mounts read-only. Set
+`"sources": []` for a purely UI-managed catalog; entries in `sources` are
+always deployment-managed. The combined maximum is 100. Without `catalog_dir`,
+the existing file-based deployment continues unchanged.
+
+Admin-only GET/POST `/api/v1/git-backups/catalog` lists aliases and managed
+items or applies a create/update/delete action. The UI cannot supply paths
+or tokens. Removing an entry stops future runs, not existing snapshots or
+cached data. Editing an entry resets its displayed last-run state.
+
 Using a signed-in Control Plane session:
 
 - Viewer: `GET /api/v1/git-backups` lists the last state per ID, timestamp,

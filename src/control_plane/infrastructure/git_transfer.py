@@ -2,6 +2,7 @@
 import os
 import re
 import tempfile
+from urllib.parse import urlsplit
 
 from .git_mirror import BackupError, GitSource, child_environment
 
@@ -14,11 +15,22 @@ class PublicationUnconfirmed(BackupError):
     pass
 
 
+def _address(source):
+    url = urlsplit(source.url)
+    port = url.port or (22 if url.scheme == "ssh" else 443)
+    path = url.path
+    if url.hostname in ("github.com", "dev.azure.com"):
+        path = path.casefold()
+        if url.hostname == "github.com":
+            path = path.removesuffix(".git")
+    return url.scheme, url.hostname, port, path
+
+
 def destination(origin, provider, repository):
     if not isinstance(repository, str) or (provider != "generic" and repository.lower().endswith(".git")):
         raise ValueError("Expected a repository name")
     target = GitSource(provider, repository)
-    if target.url.casefold().removesuffix(".git") == origin.url.casefold().removesuffix(".git"):
+    if _address(target) == _address(origin):
         raise ValueError("Choose a different repository")
     return target
 

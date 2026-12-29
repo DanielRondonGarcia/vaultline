@@ -20,7 +20,8 @@ class GenericGitTests(unittest.TestCase):
         with self.assertRaises(ValueError), access(GitSource("generic", url + "2"), value):
             self.fail()
         with self.assertRaises(ValueError):
-            destination(source, "generic", url[:-4])
+            destination(source, "generic", url.replace("scm.", "SCM."))
+        self.assertEqual(destination(source, "generic", url[:-4]).url, url[:-4])
         self.assertEqual(destination(GitSource("github", "org/repo"), "generic", url).url, url)
 
     def test_ssh_pins_host_and_discards_private_material(self):
@@ -47,3 +48,11 @@ class GenericGitTests(unittest.TestCase):
                     "ssh://user@host/../x", "ssh://host/a", "ssh://u@host:0/a", "https://h/a\n"):
             with self.subTest(url=url), self.assertRaises(ValueError):
                 GitSource("generic", url)
+
+    def test_ssh_paths_are_not_hosted_provider_slugs(self):
+        base = "ssh://git@scm.example.org/team/"
+        source = GitSource("generic", base + "deploy.git")
+        for name in ("deploy", "Deploy.git"):
+            self.assertEqual(destination(source, "generic", base + name).url, base + name)
+        with self.assertRaises(ValueError):
+            destination(source, "generic", "ssh://git@SCM.example.org:22/team/deploy.git")

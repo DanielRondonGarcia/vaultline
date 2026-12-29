@@ -9675,6 +9675,9 @@ docker compose up -d
       }
     }
 
+    const genericGitHint = "URL exacta del secreto: https://servidor/ruta/repo.git o ssh://git@servidor:2222/ruta/repo.git";
+    const gitLabel = provider => provider === "generic" ? "Otro · Git genérico" : provider === "azure" ? "Azure DevOps" : "GitHub";
+
     async function renderGitBackups(content) {
       const admin = state.currentRole === "admin";
       const canRun = admin || state.currentRole === "operator";
@@ -9698,7 +9701,7 @@ docker compose up -d
             <div class="field"><label for="gitSearch">Buscar repositorio o ID</label>
               <input type="search" id="gitSearch" placeholder="Organización, proyecto o repositorio"></div>
             <div class="field"><label for="gitFilter">Proveedor</label>
-              <select id="gitFilter"><option value="">Todos</option><option value="github">GitHub</option><option value="azure">Azure DevOps</option></select></div>
+              <select id="gitFilter"><option value="">Todos</option><option value="github">GitHub</option><option value="azure">Azure DevOps</option><option value="generic">Otro · Git genérico</option></select></div>
           </div>
           <div class="helper" id="gitMessage" role="status">Cargando repositorios…</div>
           <div class="git-grid" id="gitList"></div>
@@ -9723,7 +9726,7 @@ docker compose up -d
           const edit = admin && managed(row.id);
           const color = row.state === "success" ? "ok" : row.state === "failed" ? "danger" : "";
           return `<article class="card" data-source="${escapeHtml(row.id)}">
-            <div class="git-line"><span class="eyebrow">${row.provider === "azure" ? "Azure DevOps" : "GitHub"}</span>
+            <div class="git-line"><span class="eyebrow">${gitLabel(row.provider)}</span>
               <span class="pill ${color}">${labels[row.state] || "Desconocido"}</span></div>
             <div class="title">${escapeHtml(row.repository)}</div>
             <div class="meta">ID: ${escapeHtml(row.id)}${admin && !edit ? " · Definido por el servidor" : ""}</div>
@@ -9807,14 +9810,14 @@ docker compose up -d
           <div class="card">
             <div class="git-line"><strong id="scmTitle">Restaurar en otro repositorio</strong>
               <button class="btn ghost sm" id="scmClose">Cerrar</button></div>
-            <div class="meta">Origen · ${row.provider === "github" ? "GitHub" : "Azure DevOps"} · ${escapeHtml(row.repository)}</div>
+            <div class="meta">Origen · ${gitLabel(row.provider)} · ${escapeHtml(row.repository)}</div>
             <div class="support">Copia · ${ref === "latest" ? "Última disponible al validar" : escapeHtml(ref.slice(0, 12))}</div>
             <p class="support">Crea primero otro repositorio vacío, sin README ni archivos iniciales.
               Comprueba su visibilidad y sus automatizaciones. No se modificará el origen.</p>
             <form id="scmForm">
               <fieldset id="scmInputs">
                 <div class="field"><label for="scmProvider">Proveedor de destino</label>
-                  <select id="scmProvider"><option value="github">GitHub</option><option value="azure">Azure DevOps</option></select></div>
+                  <select id="scmProvider"><option value="github">GitHub</option><option value="azure">Azure DevOps</option><option value="generic">Otro · Git genérico</option></select></div>
                 <div id="scmFields"></div>
               </fieldset>
             </form>
@@ -9830,12 +9833,16 @@ docker compose up -d
           const destination = selector.selectedOptions[0].text;
           const aliases = (catalog.restore_credentials || []).filter(item => item.provider === selector.value);
           status("");
+          const generic = selector.value === "generic";
           field("Fields").innerHTML = `
+                ${generic ? `<div class="field"><label for="scmRepo">URL de clonación del destino</label>
+                  <input type="url" id="scmRepo" required maxlength="1024" autocomplete="off">
+                  <span class="hint">${genericGitHint}</span></div>` : `
                 <div class="field"><label for="scmOwner">${azure ? "Organización" : "Usuario u organización"}</label>
                   <input id="scmOwner" required maxlength="150" autocomplete="off"></div>
                 ${azure ? '<div class="field"><label for="scmProject">Proyecto</label><input id="scmProject" required maxlength="150" autocomplete="off"></div>' : ""}
                 <div class="field"><label for="scmRepo">Repositorio de destino</label>
-                  <input id="scmRepo" required maxlength="150" placeholder="Nombre sin URL ni sufijo .git" autocomplete="off"></div>
+                  <input id="scmRepo" required maxlength="150" placeholder="Nombre sin URL ni sufijo .git" autocomplete="off"></div>`}
                 <div class="field"><label for="scmSecret">Credencial de escritura · ${destination}</label>
                   <select id="scmSecret" required><option value="">Selecciona un secreto</option></select></div>
                 ${aliases.length ? "" : `<div class="helper">Crea un secreto de tipo «Restauración Git · ${destination}» en <a href="#/secrets">Secretos</a>.</div>`}
@@ -9853,11 +9860,13 @@ docker compose up -d
           if (field("Inputs").disabled) return;
           const provider = selector.value;
           const destination = selector.selectedOptions[0].text;
-          const ids = provider === "azure" ? ["Owner", "Project", "Repo"] : ["Owner", "Repo"];
+          const ids = provider === "generic" ? ["Repo"] : provider === "azure" ? ["Owner", "Project", "Repo"] : ["Owner", "Repo"];
           const parts = ids.map(id => field(id).value.trim());
-          if (parts.some(part => !part || part.includes("/"))) return status("Usa nombres individuales, no una URL.");
+          if (provider !== "generic" && parts.some(part => !part || part.includes("/"))) return status("Usa nombres individuales, no una URL.");
           const repository = parts.join("/");
-          if (provider === row.provider && repository.toLowerCase() === row.repository.toLowerCase())
+          const sameRepo = provider === "generic" ? repository === row.repository
+            : repository.toLowerCase() === row.repository.toLowerCase();
+          if (provider === row.provider && sameRepo)
             return status("Elige un repositorio distinto del origen.");
           const secret_id = field("Secret").value;
           field("Inputs").disabled = true;
@@ -9994,7 +10003,7 @@ docker compose up -d
             <strong>${editing ? "Editar repositorio" : "Nuevo repositorio"}</strong>
             <div class="git-fields">
               <div class="field"><label for="gitId">ID único</label><input id="gitId" required maxlength="64" pattern="[a-zA-Z0-9_\\-]+" ${editing ? "readonly" : ""} placeholder="equipo-api"></div>
-              <div class="field"><label for="gitProvider">Proveedor</label><select id="gitProvider"><option value="github">GitHub</option><option value="azure">Azure DevOps</option></select></div>
+              <div class="field"><label for="gitProvider">Proveedor</label><select id="gitProvider"><option value="github">GitHub</option><option value="azure">Azure DevOps</option><option value="generic">Otro · Git genérico</option></select></div>
               <div class="field"><label for="gitRepository">Repositorio</label><input id="gitRepository" required aria-describedby="gitHint"><span class="hint" id="gitHint"></span></div>
               <div class="field"><label for="gitCredential">Credencial de lectura</label><select id="gitCredential"></select></div>
               <div class="field"><label for="gitStorage">Destino · Storage Profile</label><select id="gitStorage"></select>
@@ -10023,13 +10032,16 @@ docker compose up -d
         function providerChanged() {
           const provider = el("Provider").value;
           const azure = provider === "azure";
-          el("Hint").textContent = azure ? "organización/proyecto/repositorio" : "propietario/repositorio";
+          const generic = provider === "generic";
+          el("Repository").type = generic ? "url" : "text";
+          el("Hint").textContent = generic ? genericGitHint : azure ? "organización/proyecto/repositorio" : "propietario/repositorio";
           const select = el("Credential");
-          select.required = azure;
-          select.replaceChildren(new Option(azure ? "Selecciona un alias de Azure" : "Sin token · GitHub público", ""));
+          select.required = azure || generic;
+          select.replaceChildren(new Option(generic ? "Selecciona un secreto de lectura" : azure ? "Selecciona un alias de Azure" : "Sin token · GitHub público", ""));
           for (const entry of catalog.credentials) {
-            if (entry.provider === provider) select.add(new Option(entry.alias, entry.alias));
+            if (entry.provider === provider) select.add(new Option(entry.name || entry.alias, entry.alias));
           }
+          if (generic && select.length === 1) el("Hint").textContent = "En Secretos crea «Lectura Git · Otro · Git genérico» para esta URL.";
           if (azure && select.length === 1) select.options[0].text = "Falta configurar un alias de Azure";
         }
         el("Provider").onchange = providerChanged;
@@ -10591,6 +10603,47 @@ docker compose up -d
       }
     }
 
+    function genericGitScope(scope) {
+      return scope === "git-read:generic" || scope === "git-restore:generic";
+    }
+
+    function gitSecretFields(container, prefix) {
+      container.innerHTML = `
+        <div class="field"><label for="${prefix}Url">URL de clonación autorizada</label>
+          <input id="${prefix}Url" required type="url" maxlength="1024" autocomplete="off" pattern="(https|ssh)://.+">
+          <span class="hint">${genericGitHint}. Solo servidores de confianza.</span></div>
+        <div id="${prefix}Access" class="field"></div>`;
+      const url = container.querySelector("#" + prefix + "Url");
+      const fields = container.querySelector("#" + prefix + "Access");
+      const field = name => container.querySelector("#" + prefix + name);
+      let ssh;
+      function change() {
+        const next = url.value.startsWith("ssh://");
+        if (ssh === next) return;
+        ssh = next;
+        fields.innerHTML = ssh ? `
+          <label for="${prefix}Host">Clave pública del servidor SSH</label>
+          <input id="${prefix}Host" required placeholder="ssh-ed25519 AAAA…" autocomplete="off">
+          <span class="hint">Verifica la clave por un canal independiente. Pega solo el algoritmo y la clave, sin comentarios.</span>
+          <label for="${prefix}Key">Clave privada SSH sin frase de paso</label>
+          <textarea required id="${prefix}Key" rows="5" autocomplete="off" spellcheck="false"></textarea>` : `
+          <label for="${prefix}User">Usuario HTTPS</label>
+          <input id="${prefix}User" required autocomplete="off">
+          <label for="${prefix}Password">Contraseña o token</label>
+          <input type="password" id="${prefix}Password" required autocomplete="new-password">`;
+      }
+      url.oninput = change;
+      change();
+      return () => {
+        for (const item of container.querySelectorAll("input,textarea")) {
+          if (!item.reportValidity()) return "";
+        }
+        return JSON.stringify({url: url.value.trim(), ...(ssh
+          ? {host_key: field("Host").value.trim(), private_key: field("Key").value.trim()}
+          : {username: field("User").value.trim(), password: field("Password").value})});
+      };
+    }
+
     function renderSecrets(content) {
       const fileSecrets = state.secrets.filter(s => s.secret_type === "file");
       const fileSecretOptions = fileSecrets.map(s => `<option value="${escapeHtml(s.id)}">${escapeHtml(s.name)}</option>`).join("");
@@ -10602,8 +10655,11 @@ docker compose up -d
               <div class="field"><label for="secName">Nombre</label><input id="secName" placeholder="rclone-s3-prod" required /></div>
               <div class="field"><label for="secType">Tipo</label><select id="secType"><option value="rclone">rclone (.conf)</option><option value="env">env (var de entorno)</option><option value="generic">generic (texto libre)</option>
                 <option value="git-restore:github">Restauración Git · GitHub</option>
-                <option value="git-restore:azure">Restauración Git · Azure DevOps</option></select></div>
+                <option value="git-restore:azure">Restauración Git · Azure DevOps</option>
+                <option value="git-read:generic">Lectura Git · Otro · Git genérico</option>
+                <option value="git-restore:generic">Restauración Git · Otro · Git genérico</option></select></div>
             </div>
+            <div id="secGitFields"></div>
             <div class="field full">
               <label for="secPlaintext" id="secPlaintextLabel">Pega aqui el rclone.conf</label>
               <textarea id="secPlaintext" style="min-height:200px" placeholder="[miprod-s3]&#10;type = s3&#10;provider = Minio&#10;env_auth = false&#10;access_key_id = ...&#10;secret_access_key = ...&#10;endpoint = https://s3.example.com&#10;region = us-east-1"></textarea>
@@ -10636,7 +10692,15 @@ docker compose up -d
       const secPlaintextLabel = document.getElementById("secPlaintextLabel");
       const secPlaintext = document.getElementById("secPlaintext");
       const secHint = document.getElementById("secHint");
+      const gitFields = document.getElementById("secGitFields");
+      let readGitSecret;
       function updateSecPlaceholder() {
+        gitFields.replaceChildren();
+        const generic = genericGitScope(secType.value);
+        if (generic) secPlaintext.value = "";
+        secPlaintext.parentElement.style.display = generic ? "none" : "";
+        readGitSecret = generic ? gitSecretFields(gitFields, "secGit") : null;
+        if (generic) return;
         if (secType.value === "rclone") {
           secPlaintextLabel.textContent = "Pega aqui el rclone.conf";
           secPlaintext.placeholder = "[miprod-s3]\ntype = s3\nprovider = Minio\nenv_auth = false\naccess_key_id = ...\nsecret_access_key = ...\nendpoint = https://s3.example.com\nregion = us-east-1";
@@ -10662,17 +10726,20 @@ docker compose up -d
           e.preventDefault();
           await withBtnLoading(e.submitter, async () => {
             const uiType = document.getElementById("secType").value;
-            const recovery = uiType.startsWith("git-restore:");
+            const recovery = uiType.startsWith("git-restore:") || genericGitScope(uiType);
+            const plaintext = readGitSecret ? readGitSecret() : secPlaintext.value;
+            if (readGitSecret && !plaintext) return;
             const backendType = recovery ? "generic" : uiType === "rclone" ? "file" : uiType;
             await apiPost("/api/v1/secrets", {
               ...(recovery ? {scope: uiType} : {}),
               name: document.getElementById("secName").value.trim(),
               secret_type: backendType,
-              plaintext: document.getElementById("secPlaintext").value,
+              plaintext,
             });
             await refreshAll();
             document.getElementById("secName").value = "";
             document.getElementById("secPlaintext").value = "";
+            if (readGitSecret && gitFields.isConnected) updateSecPlaceholder();
           }, "Creando...").catch(() => {});
         });
       }
@@ -10738,7 +10805,10 @@ docker compose up -d
 
         const replaceToggle = document.getElementById("secReplaceToggle");
         const replaceField = document.getElementById("secReplaceField");
+        replaceField.style.display = "none";
 
+        const generic = genericGitScope(state.secrets.find(s => s.id === id)?.scope);
+        let replacement;
         function closeSecretEditModal() {
           overlay.classList.remove("open");
           overlay.innerHTML = "";
@@ -10750,11 +10820,14 @@ docker compose up -d
         overlay.addEventListener("click", (e) => { if (e.target === overlay) closeSecretEditModal(); });
 
         replaceToggle.addEventListener("change", () => {
+          replaceField.style.display = replaceToggle.checked ? "" : "none";
           if (replaceToggle.checked) {
             replaceField.classList.remove("hidden");
+            if (generic) replacement = gitSecretFields(replaceField, "editGit");
           } else {
             replaceField.classList.add("hidden");
-            document.getElementById("secEditPlaintext").value = "";
+            if (generic) replaceField.replaceChildren();
+            else document.getElementById("secEditPlaintext").value = "";
           }
         });
 
@@ -10763,7 +10836,7 @@ docker compose up -d
           const newName = document.getElementById("secEditName").value.trim();
           const patch = { name: newName };
           if (replaceToggle.checked) {
-            const plaintext = document.getElementById("secEditPlaintext").value;
+            const plaintext = generic ? replacement() : document.getElementById("secEditPlaintext").value;
             if (!plaintext) { alert("Debes ingresar el nuevo valor del secreto"); return; }
             patch.plaintext = plaintext;
           }

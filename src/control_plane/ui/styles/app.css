@@ -258,6 +258,13 @@
   font-size: 13px;
   color: var(--muted-foreground);
 }
+.topbar .user-chip .user-profile {
+  display: grid;
+  text-align: right;
+  max-width: min(42vw, 360px);
+  line-height: 1.3;
+}
+.topbar .user-profile > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .topbar .user-chip .name { color: var(--foreground); font-weight: 600; }
 
 .content {

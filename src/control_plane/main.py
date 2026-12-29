@@ -24,6 +24,8 @@ from src.control_plane.application.services.manual_backup_download import (
     build_manual_backup_download_service,
 )
 from src.control_plane.auth import AuthService, ROLE_ADMIN, ROLE_OPERATOR, ROLE_VIEWER
+from src.control_plane.entra import ROOT as ENTRA_ROOT, entra_requester, handle_entra
+from src.control_plane.entra_settings import EntraSettings, PATH as ENTRA_SETTINGS
 from src.control_plane.application.ports.ports import JOB_LISTING_SORT_KEYS
 from src.control_plane.application.services.backup_audit_exports import render_backup_audit_export
 from src.control_plane.application.services.control_plane_service import (
@@ -592,6 +594,17 @@ class LiveWorkerLane:
 class ControlPlaneRequestHandler(ManualBackupTransferHTTPMixin, ManualBackupDownloadHTTPMixin, ManualBackupTargetsHTTPMixin, BaseHTTPRequestHandler):
     server_version = "docker-volume-backup-control-plane/0.1"
 
+    def handle_one_request(self):
+        self._log_identity = None
+        return super().handle_one_request()
+
+    def _requested_by(self, body):
+        actor = entra_requester(getattr(self, "_log_identity", None))
+        if actor:
+            return actor
+        source = body.get("requested_by") or "api"
+        return "api" if not isinstance(source, str) or source.startswith("Entra:") else source
+
     def _auth_service(self) -> AuthService:
         return self.server.application.auth_service
 
@@ -655,6 +668,12 @@ class ControlPlaneRequestHandler(ManualBackupTransferHTTPMixin, ManualBackupDown
         path = urlparse(self.path).path
         parts = self._path_parts(path)
         try:
+            if path == ENTRA_ROOT or path.startswith(ENTRA_ROOT + "/"):
+                return handle_entra(self, path, head_only)
+            if path == ENTRA_SETTINGS:
+                if self._require_auth(ROLE_ADMIN, api_mode=True, head_only=head_only):
+                    return self._auth_service().sso_settings.respond(self, head_only=head_only)
+                return
             if path in ("/login", "/login/"):
                 return self._write_file(UI_ROOT / "login.html", "text/html; charset=utf-8", head_only=head_only)
             if path in ("/change-password", "/change-password/"):
@@ -752,6 +771,7 @@ class ControlPlaneRequestHandler(ManualBackupTransferHTTPMixin, ManualBackupDown
                     200,
                     {
                         "username": session["username"],
+                        **{key: session[key] for key in ("display_name", "email") if key in session},
                         "role": session["role"],
                         "must_change_password": bool(session.get("must_change_password")),
                     },
@@ -913,7 +933,7 @@ class ControlPlaneRequestHandler(ManualBackupTransferHTTPMixin, ManualBackupDown
                     return
                 return self._write_json(
                     200,
-                    self._control_plane_service().storage_about(parts[3]),
+                    self._control_plane_service().storage_about(parts[3], requested_by=self._requested_by({})),
                     head_only=head_only,
                 )
             if path == "/api/v1/retention-policies":
@@ -1147,6 +1167,8 @@ class ControlPlaneRequestHandler(ManualBackupTransferHTTPMixin, ManualBackupDown
                 session = self._current_session()
                 if session is None:
                     return self._write_json(401, {"error": "authentication required"})
+                if session.get("provider") == "entra":
+                    return self._write_json(403, {"error": "Password managed by Microsoft Entra ID"})
                 updated_user = self._auth_service().change_password(
                     username=session["username"],
                     current_password=body.get("current_password", ""),
@@ -1164,6 +1186,10 @@ class ControlPlaneRequestHandler(ManualBackupTransferHTTPMixin, ManualBackupDown
                     extra_headers={"Set-Cookie": self._build_session_cookie(token)},
                 )
             if path == "/api/v1/auth/logout":
+                token = cookies.SimpleCookie(self.headers.get("Cookie", "")).get("cp_session")
+                if token and token.value.startswith("entra-"):
+                    self._current_session()
+                    self._auth_service().entra.logout(token.value)
                 return self._write_json(
                     200,
                     {"ok": True},
@@ -1228,7 +1254,7 @@ class ControlPlaneRequestHandler(ManualBackupTransferHTTPMixin, ManualBackupDown
                     target_id=parts[3],
                     snapshot_id=body.get("snapshot_id"),
                     request_id=body.get("request_id"),
-                    requested_by="api",
+                    requested_by=self._requested_by({}),
                 )
                 return self._write_json(202, result)
             if len(parts) == 5 and parts[:3] == ["api", "v2", "targets"] and parts[4] in {"browse", "search", "dump"}:
@@ -1245,7 +1271,7 @@ class ControlPlaneRequestHandler(ManualBackupTransferHTTPMixin, ManualBackupDown
                     archive=body.get("archive") == "zip"
                     or body.get("archive", body.get("format") == "zip" or body.get("zip", False)),
                     max_output_bytes=body.get("max_output_bytes"),
-                    requested_by="api",
+                    requested_by=self._requested_by({}),
                 )
                 return self._write_json(202, result)
             if len(parts) == 5 and parts[:3] == ["api", "v2", "jobs"] and parts[4] == "cancel":
@@ -1594,7 +1620,7 @@ class ControlPlaneRequestHandler(ManualBackupTransferHTTPMixin, ManualBackupDown
                     worker_id=parts[3],
                     command=body["command"],
                     payload=body.get("payload") or {},
-                    requested_by=body.get("requested_by") or "api",
+                    requested_by=self._requested_by(body),
                     target_id=body.get("target_id"),
                     trigger=body.get("trigger") or "manual",
                 )
@@ -1699,7 +1725,7 @@ class ControlPlaneRequestHandler(ManualBackupTransferHTTPMixin, ManualBackupDown
                     return
                 job = self._control_plane_service().dispatch_backup_for_target(
                     parts[3],
-                    requested_by=body.get("requested_by") or "api",
+                    requested_by=self._requested_by(body),
                     backup_mode=body.get("backup_mode"),
                 )
                 return self._write_json(202, self._control_plane_service().public_job_view(job))
@@ -1718,7 +1744,7 @@ class ControlPlaneRequestHandler(ManualBackupTransferHTTPMixin, ManualBackupDown
                     return
                 job = self._control_plane_service().dispatch_snapshot_sync_for_target(
                     parts[3],
-                    requested_by=body.get("requested_by") or "api",
+                    requested_by=self._requested_by(body),
                 )
                 return self._write_json(202, self._control_plane_service().public_job_view(job))
 
@@ -1727,6 +1753,7 @@ class ControlPlaneRequestHandler(ManualBackupTransferHTTPMixin, ManualBackupDown
                     return
                 result = self._control_plane_service().dispatch_snapshot_ls(
                     parts[3],
+                    requested_by=self._requested_by({}),
                     snapshot_id=body.get("snapshot_id", ""),
                     path=body.get("path", ""),
                 )
@@ -1737,6 +1764,7 @@ class ControlPlaneRequestHandler(ManualBackupTransferHTTPMixin, ManualBackupDown
                     return
                 result = self._control_plane_service().dispatch_snapshot_dump(
                     parts[3],
+                    requested_by=self._requested_by({}),
                     snapshot_id=body.get("snapshot_id", ""),
                     path=body.get("path", ""),
                 )
@@ -1747,7 +1775,7 @@ class ControlPlaneRequestHandler(ManualBackupTransferHTTPMixin, ManualBackupDown
                     return
                 job = self._control_plane_service().dispatch_stats_for_target(
                     parts[3],
-                    requested_by=body.get("requested_by") or "api",
+                    requested_by=self._requested_by(body),
                 )
                 return self._write_json(202, self._control_plane_service().public_job_view(job))
 
@@ -1756,7 +1784,7 @@ class ControlPlaneRequestHandler(ManualBackupTransferHTTPMixin, ManualBackupDown
                     return
                 job = self._control_plane_service().dispatch_retention_for_target(
                     parts[3],
-                    requested_by=body.get("requested_by") or "api",
+                    requested_by=self._requested_by(body),
                 )
                 return self._write_json(202, self._control_plane_service().public_job_view(job))
 
@@ -1765,7 +1793,7 @@ class ControlPlaneRequestHandler(ManualBackupTransferHTTPMixin, ManualBackupDown
                     return
                 job = self._control_plane_service().dispatch_restore_for_target(
                     target_id=parts[3],
-                    requested_by=body.get("requested_by") or "api",
+                    requested_by=self._requested_by(body),
                     restore_source=body.get("restore_source"),
                     restore_target_path=body.get("restore_target_path"),
                     dry_run=parts[5] == "dry-run",
@@ -1802,6 +1830,8 @@ class ControlPlaneRequestHandler(ManualBackupTransferHTTPMixin, ManualBackupDown
                 return self._handle_manual_backup_target_update(parts[3])
             if not self._require_auth(ROLE_ADMIN, api_mode=True):
                 return
+            if path == ENTRA_SETTINGS:
+                return self._auth_service().sso_settings.respond(self, write=True)
             body = self._read_json_body() or {}
             if len(parts) == 4 and parts[:3] == ["api", "v1", "targets"]:
                 _reject_kubernetes_target_credentials(body)
@@ -2285,7 +2315,16 @@ class ControlPlaneRequestHandler(ManualBackupTransferHTTPMixin, ManualBackupDown
         return self._write_json(202, {"ok": True})
 
     def log_message(self, format, *args):
-        logger.info("%s - %s", self.address_string(), format % args)
+        identity = getattr(self, "_log_identity", None)
+        actor = entra_requester(identity)
+        source = self.address_string()
+        if actor:
+            source += f" - {actor} [{identity['username']}]"
+        # The HTTP parser can reject the request line before assigning path.
+        if ENTRA_ROOT in getattr(self, "requestline", "") or ENTRA_ROOT in getattr(self, "path", ""):
+            logger.info("%s - Entra authentication request", source)
+            return
+        logger.info("%s - %s", source, format % args)
 
     def _read_json_body(self):
         content_length = int(self.headers.get("Content-Length", "0"))
@@ -2450,7 +2489,8 @@ class ControlPlaneRequestHandler(ManualBackupTransferHTTPMixin, ManualBackupDown
         morsel = cookie.get("cp_session")
         if morsel is None:
             return None
-        return self._auth_service().parse_session_token(morsel.value)
+        self._log_identity = self._auth_service().parse_session_token(morsel.value)
+        return self._log_identity
 
     def _require_auth(self, required_role: str, head_only: bool = False, api_mode: bool = False):
         session = self._current_session()
@@ -2638,8 +2678,10 @@ def build_application() -> ControlPlaneApplication:
         targets=manual_backup_target_service,
         versions=manual_version_repository,
     )
+    auth = AuthService.from_runtime()
+    auth.sso_settings = EntraSettings(auth, control_plane_service.settings_repository, control_plane_service.secret_codec)
     app = ControlPlaneApplication(
-        auth_service=AuthService.from_runtime(),
+        auth_service=auth,
         control_plane_service=control_plane_service,
         tls_manager=_build_tls_manager(),
         scheduler=scheduler,

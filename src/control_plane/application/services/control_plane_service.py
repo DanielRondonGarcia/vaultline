@@ -1902,14 +1902,14 @@ class ControlPlaneService:
         )
         return self.fetch_jobs_for_worker(worker_id, priority_commands=interactive)
 
-    def dispatch_snapshot_ls(self, target_id: str, snapshot_id: str, path: str = "") -> Dict[str, Any]:
+    def dispatch_snapshot_ls(self, target_id: str, snapshot_id: str, path: str = "", requested_by: str = "api") -> Dict[str, Any]:
         target = self._require_target(target_id)
         payload = self._build_snapshot_ls_payload(target, snapshot_id, path)
         job = self.dispatch_job(
             worker_id=target.worker_id,
             command="snapshot.ls",
             payload=payload,
-            requested_by="api",
+            requested_by=requested_by,
             target_id=target.id,
             trigger="manual",
         )
@@ -1977,14 +1977,14 @@ class ControlPlaneService:
             )
         return response
 
-    def dispatch_snapshot_dump(self, target_id: str, snapshot_id: str, path: str) -> Dict[str, Any]:
+    def dispatch_snapshot_dump(self, target_id: str, snapshot_id: str, path: str, requested_by: str = "api") -> Dict[str, Any]:
         target = self._require_target(target_id)
         payload = self._build_snapshot_dump_payload(target, snapshot_id, path)
         job = self.dispatch_job(
             worker_id=target.worker_id,
             command="snapshot.dump",
             payload=payload,
-            requested_by="api",
+            requested_by=requested_by,
             target_id=target.id,
             trigger="manual",
         )
@@ -1997,7 +1997,7 @@ class ControlPlaneService:
             "error": result_summary.get("stderr", "") if result.get("status") != "succeeded" else "",
         }
 
-    def storage_about(self, profile_id: str) -> Dict[str, Any]:
+    def storage_about(self, profile_id: str, requested_by: str = "api") -> Dict[str, Any]:
         """Query the selected storage profile's configured rclone remote.
 
         Resolves the profile-scoped rclone.conf secret, dispatches one durable
@@ -2034,7 +2034,7 @@ class ControlPlaneService:
             worker_id=worker.id,
             command="storage.about",
             payload=payload,
-            requested_by="api",
+            requested_by=requested_by,
             trigger="interactive",
         )
         result = self._wait_for_job_completion(job.id, timeout_seconds=60)

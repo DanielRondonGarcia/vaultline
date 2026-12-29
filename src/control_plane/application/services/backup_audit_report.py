@@ -173,6 +173,10 @@ def _target_view(target: Any, workers: dict[str, Any], policies: dict[str, Any],
     return {
         "target_id": str(getattr(target, "id", "")),
         "service": str(getattr(target, "name", "")),
+        "entra_requesters": sorted({
+            actor for job in jobs
+            if isinstance(actor := getattr(job, "requested_by", None), str) and actor.startswith("Entra: ")
+        }),
         "server": {
             "id": str(getattr(worker, "id", "")) if worker else None,
             "name": str(getattr(worker, "name", "")) if worker else None,

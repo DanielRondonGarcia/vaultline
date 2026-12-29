@@ -10,6 +10,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Optional
 
+from src.control_plane.entra import Entra
+
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +45,7 @@ class AuthService:
         self.users = users
         self.session_secret = session_secret
         self.session_ttl_seconds = session_ttl_seconds
+        self.entra = Entra(session_ttl_seconds)
         self.users_file_path = users_file_path
 
     @classmethod
@@ -79,6 +82,8 @@ class AuthService:
         return f"{payload_b64}.{_b64encode(signature)}"
 
     def parse_session_token(self, token: str) -> Optional[Dict[str, str]]:
+        if token and token.startswith("entra-") and "." not in token:
+            return self.entra.lookup(token, self.users)
         if not token or "." not in token:
             return None
         payload_part, signature_part = token.split(".", 1)

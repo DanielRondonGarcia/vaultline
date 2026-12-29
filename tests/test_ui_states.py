@@ -3100,12 +3100,81 @@ process.stdout.write(JSON.stringify({ cases, success }));
         self.assertIsNotNone(workers)
         self.assertIn("openRenewWorkerModal(btn.dataset.renewEnrollment)", workers.group(0))
 
+    @unittest.skipUnless(shutil.which("node"), "Node.js required")
+    def test_entra_callback_preview(self):
+        helper = re.search(r"function bindEntraCallback\(.*?\n    \}", self.source, re.S)
+        self.assertIsNotNone(helper)
+        script = helper.group(0) + """
+        const assert = require("node:assert/strict");
+        const window = { location: new URL("http://127.0.0.1:18470/#/settings") };
+        const fields = { origin: { value: "" }, callback: {} }, copy = {}, hint = {};
+        function expect(base) {
+          assert.equal(fields.callback.value, base + "/api/v1/auth/entra/callback");
+          assert.equal(copy.disabled, false);
+          assert.equal(hint.hidden, base.startsWith("https:"));
+        }
+        const submitted = bindEntraCallback(fields, copy, hint, "");
+        expect("http://localhost:18470");
+        assert.equal(fields.origin.value, "http://localhost:18470");
+        assert.equal(submitted(), "http://localhost:18470");
+        fields.origin.value = "https://public.example:8443/";
+        fields.origin.oninput();
+        expect("https://public.example:8443");
+        assert.equal(submitted(), "https://public.example:8443");
+        fields.origin.value = "https://public.example/path";
+        fields.origin.oninput();
+        assert.equal(copy.disabled, true);
+        assert.equal(fields.callback.value, "");
+        fields.origin.value = "";
+        fields.origin.oninput();
+        expect("http://localhost:18470");
+        assert.equal(submitted(), "http://localhost:18470");
+        window.location = new URL("http://localhost:8080/");
+        bindEntraCallback(fields, copy, hint, "");
+        assert.equal(fields.origin.value, "http://localhost:8080");
+        fields.origin.value = "";
+        window.location = new URL("http://[::1]:18470/#/settings");
+        const getOrigin = bindEntraCallback(fields, copy, hint, "");
+        expect("http://[::1]:18470");
+        assert.equal(getOrigin(), "");
+        bindEntraCallback(fields, copy, hint, "https://global.example/");
+        expect("https://global.example");
+        assert.equal(fields.origin.value, "https://global.example");
+        fields.origin.value = "https://saved.example";
+        bindEntraCallback(fields, copy, hint, "https://global.example/");
+        expect("https://saved.example");
+        """
+        subprocess.run(["node", "-e", script], check=True)
+
+    def test_entra_display_identity(self):
+        self.assertIn("state.currentUser = me.username", self.source)
+        self.assertIn("escapeHtml(state.displayName", self.source)
+        self.assertIn("escapeHtml(state.userEmail)", self.source)
+        self.assertIn("escapeHtml(job.requested_by)", self.source)
+
+    def test_entra_activation_target(self):
+        self.assertLess(self.source.index('class="btn entra-activation"'), self.source.index('>Guardar SSO</button>'))
+        self.assertIn('<label class="btn entra-activation"><input type="checkbox" name="enabled"', self.source)
+        self.assertNotRegex(self.css, r"#entraForm \.entra-activation \{[^}]*(height|font-size):")
+        self.assertRegex(self.css, r"\.entra-activation input \{[^}]*width: 18px;[^}]*height: 18px")
+
+    def test_entra_roles_are_fixed(self):
+        self.assertNotIn("entraDefaults", self.source)
+        self.assertNotIn("GUID del grupo", self.source)
+        self.assertIn('readonly value="${sample}"', self.source)
+
     def test_settings_submenus_group_options_and_switch_panels_accessibly(self):
         for marker in (
             'role="tablist" aria-label="Secciones de configuración"',
             'data-settings-tab="backups"',
             'data-settings-tab="control-plane"',
             'data-settings-tab="notifications"',
+            'data-settings-tab="entra"',
+            'data-settings-panel="entra"',
+            'Vaultline.Reader',
+            'Vaultline.Operator',
+            'Vaultline.Admin',
+            'Roles de aplicación',
             'data-settings-panel="backups"',
             'data-settings-panel="control-plane"',
             'data-settings-panel="notifications"',

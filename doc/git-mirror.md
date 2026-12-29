@@ -58,6 +58,14 @@ items or applies a create/update/delete action. The UI cannot supply paths
 or tokens. Removing an entry stops future runs, not existing snapshots or
 cached data. Editing an entry resets its displayed last-run state.
 
+Open **Backups Git** (`#/gitbackups`) and choose **Agregar repositorio**.
+Enter a unique ID, provider, repository name, credential alias and optional
+five-field cron. Use **Guardar** to apply immediately. **Ejecutar** starts one
+backup without changing the schedule. The view refreshes active runs every
+three seconds while visible. Use **Actualizar** to see runs started elsewhere.
+Viewers can filter and inspect snapshots; operators can also start runs.
+Only administrators can edit or remove catalog entries.
+
 Using a signed-in Control Plane session:
 
 - Viewer: `GET /api/v1/git-backups` lists the last state per ID, timestamp,

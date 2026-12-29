@@ -2,6 +2,7 @@
 import base64
 import hashlib
 import os
+import re
 import secrets
 import threading
 import time
@@ -15,6 +16,15 @@ import requests
 ROOT = "/api/v1/auth/entra"
 FLOW_COOKIE = "__Host-vl-flow"
 APP_ROLES = {"Vaultline.Reader": "viewer", "Vaultline.Operator": "operator", "Vaultline.Admin": "admin"}
+
+
+def is_local_http(origin):
+    if not re.fullmatch(r"http://localhost(?::[0-9]{1,5})?", origin):
+        return False
+    try:
+        return urlsplit(origin).port != 0
+    except ValueError:
+        return False
 
 
 class Entra:
@@ -37,11 +47,13 @@ class Entra:
             self.tenant = str(UUID(os.environ["CONTROL_PLANE_ENTRA_TENANT_ID"]))
             self.client = str(UUID(os.environ["CONTROL_PLANE_ENTRA_CLIENT_ID"]))
             self.secret = os.environ["CONTROL_PLANE_ENTRA_CLIENT_SECRET"].strip()
-            origin = urlsplit(os.environ["CONTROL_PLANE_PUBLIC_URL"])
-            if (origin.scheme != "https" or not origin.hostname or origin.username is not None
+            public_url = os.environ["CONTROL_PLANE_PUBLIC_URL"]
+            origin = urlsplit(public_url)
+            if ((origin.scheme != "https" and not is_local_http(public_url.removesuffix("/")))
+                    or not origin.hostname or origin.username is not None
                     or origin.path not in ("", "/") or origin.query or origin.fragment or not self.secret):
                 return
-            self.redirect = "https://" + origin.netloc + ROOT + "/callback"
+            self.redirect = origin.scheme + "://" + origin.netloc + ROOT + "/callback"
             self.authority = "https://login.microsoftonline.com/" + self.tenant
             self.enabled = True
         except (KeyError, ValueError):

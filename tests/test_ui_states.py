@@ -3113,19 +3113,26 @@ process.stdout.write(JSON.stringify({ cases, success }));
           assert.equal(copy.disabled, false);
           assert.equal(hint.hidden, base.startsWith("https:"));
         }
-        bindEntraCallback(fields, copy, hint, "");
-        expect("http://127.0.0.1:18470");
-        assert.equal(fields.origin.value, "");
+        const submitted = bindEntraCallback(fields, copy, hint, "");
+        expect("http://localhost:18470");
+        assert.equal(fields.origin.value, "http://localhost:18470");
+        assert.equal(submitted(), "http://localhost:18470");
         fields.origin.value = "https://public.example:8443/";
         fields.origin.oninput();
         expect("https://public.example:8443");
+        assert.equal(submitted(), "https://public.example:8443");
         fields.origin.value = "https://public.example/path";
         fields.origin.oninput();
         assert.equal(copy.disabled, true);
         assert.equal(fields.callback.value, "");
         fields.origin.value = "";
         fields.origin.oninput();
-        expect("http://127.0.0.1:18470");
+        expect("http://localhost:18470");
+        assert.equal(submitted(), "http://localhost:18470");
+        window.location = new URL("http://localhost:8080/");
+        bindEntraCallback(fields, copy, hint, "");
+        assert.equal(fields.origin.value, "http://localhost:8080");
+        fields.origin.value = "";
         window.location = new URL("http://[::1]:18470/#/settings");
         const getOrigin = bindEntraCallback(fields, copy, hint, "");
         expect("http://[::1]:18470");
@@ -3138,6 +3145,12 @@ process.stdout.write(JSON.stringify({ cases, success }));
         expect("https://saved.example");
         """
         subprocess.run(["node", "-e", script], check=True)
+
+    def test_entra_activation_target(self):
+        self.assertLess(self.source.index('class="btn entra-activation"'), self.source.index('>Guardar SSO</button>'))
+        self.assertIn('<label class="btn entra-activation"><input type="checkbox" name="enabled"', self.source)
+        self.assertNotRegex(self.css, r"#entraForm \.entra-activation \{[^}]*(height|font-size):")
+        self.assertRegex(self.css, r"\.entra-activation input \{[^}]*width: 18px;[^}]*height: 18px")
 
     def test_entra_roles_are_fixed(self):
         self.assertNotIn("entraDefaults", self.source)

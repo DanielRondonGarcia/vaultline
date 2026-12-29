@@ -7,7 +7,7 @@ from threading import Lock
 from urllib.parse import urlsplit
 from uuid import UUID
 
-from src.control_plane.entra import APP_ROLES, Entra
+from src.control_plane.entra import APP_ROLES, Entra, is_local_http
 
 PATH = "/api/v1/settings/entra"
 
@@ -48,11 +48,11 @@ class EntraSettings:
             return 409, {"error": "La configuración cambió. Recarga la página."}
         tenant, client, origin = (data[k].strip() for k in ("tenant", "client", "origin"))
         origin = origin.rstrip("/")
-        if origin:
+        if origin and not is_local_http(origin):
             parsed = urlsplit(origin)
             if (not re.fullmatch(r"https://[A-Za-z0-9.-]+(:[0-9]+)?", origin)
                     or not parsed.hostname or parsed.port == 0):
-                raise ValueError
+                return 400, {"error": "Usa una URL HTTPS sin ruta. HTTP solo se permite en localhost."}
         tenant = str(UUID(tenant)) if tenant else ""
         client = str(UUID(client)) if client else ""
         if data.get("groups", {}) != {} or data.get("app_roles", APP_ROLES) != APP_ROLES:
@@ -88,7 +88,7 @@ class EntraSettings:
                     public.update(revision=self.revision, has_secret=bool(self.config["secret"]), forced=self.forced)
                     status, response = failure or (200, public)
                 except (ValueError, KeyError, AttributeError, TypeError):
-                    status, response = 400, {"error": "Verifica la URL HTTPS, los identificadores y las asignaciones."}
+                    status, response = 400, {"error": "Verifica la URL, los identificadores y las asignaciones."}
                 except Exception:
                     pass
         return handler._write_json(status, response, head_only=head_only, extra_headers={"Cache-Control": "no-store"})

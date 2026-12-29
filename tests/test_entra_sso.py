@@ -143,13 +143,21 @@ class EntraTests(unittest.TestCase):
             self.assertEqual(save(config).status_code, 409)
             for bad in ({"clear_secret": True, "secret": "replacement"}, {"clear_secret": "false"},
                         {"groups": {GROUP: "admin"}}, {"app_roles": {"Vaultline.Reader": "admin"}},
-                        {"origin": "http://unsafe.example"}, {"client": str(uuid4())}):
+                        {"origin": "http://unsafe.example"}, {"origin": "http://localhost.example:18470"},
+                        {"origin": "http://localhost@unsafe.example"}, {"origin": "http://localhost:65536"},
+                        {"origin": "http://localhost:8080/path"}, {"client": str(uuid4())}):
                 before = repo.get_entra()
                 self.assertEqual(save(dict(saved, **bad)).status_code, 400)
                 self.assertEqual(repo.get_entra(), before)
-            saved = save(dict(saved, secret="")).json()
+            local = save(dict(saved, secret="", origin="http://localhost:18470/"))
+            self.assertEqual(local.status_code, 200, local.text)
+            self.assertEqual(local.json()["origin"], "http://localhost:18470")
             self.auth.sso_settings = EntraSettings(self.auth, repo, codec)
             self.assertEqual(self.auth.entra.secret, "lab-secret")
+            start = self.get(ROOT + "/login")
+            self.assertEqual(parse_qs(urlsplit(start.headers["Location"]).query)["redirect_uri"],
+                             ["http://localhost:18470/api/v1/auth/entra/callback"])
+            self.assertIn("Secure", start.headers["Set-Cookie"])
             saved = self.get(url, admin["Cookie"]).json()
             result = self.login(groups=[], roles=["Vaultline.Reader"])
             token = result.cookies["cp_session"]
@@ -160,6 +168,17 @@ class EntraTests(unittest.TestCase):
             self.assertFalse(self.get(ROOT).json()["enabled"])
             self.assertIsNone(self.auth.parse_session_token(token))
             self.assertEqual(self.get("/api/v1/auth/me", admin["Cookie"]).status_code, 200)
+
+    def test_localhost_http_environment(self):
+        for origin, enabled in (("http://localhost:18470", True), ("http://localhost.example", False),
+                                ("http://localhost:0", False), ("http://localhost@other.example", False)):
+            with self.subTest(origin=origin), patch.dict(os.environ, CONTROL_PLANE_PUBLIC_URL=origin):
+                self.server.application.auth_service = AuthService(self.auth.users, b"test")
+                self.assertEqual(self.get(ROOT).json()["enabled"], enabled)
+                if enabled:
+                    start = self.get(ROOT + "/login")
+                    self.assertEqual(parse_qs(urlsplit(start.headers["Location"]).query)["redirect_uri"],
+                                     [origin + ROOT + "/callback"])
 
     def test_legacy_settings_require_review_before_role_change(self):
         from src.control_plane.entra_settings import EntraSettings

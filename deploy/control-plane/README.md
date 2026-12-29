@@ -21,6 +21,11 @@ Si guardaste asignaciones distintas en SQLite, SSO queda desactivado hasta que r
 los roles en Entra y lo actives de nuevo. Si usas variables de entorno, retira
 `CONTROL_PLANE_ENTRA_GROUPS` y configura los roles en Entra antes de actualizar.
 
+Para pruebas locales puedes usar HTTP únicamente con el nombre exacto `localhost`.
+Por ejemplo, abre `http://localhost:18470` y registra
+`http://localhost:18470/api/v1/auth/entra/callback` como URI Web. Usa el mismo nombre
+al iniciar sesión y al regresar de Microsoft. La URL se completa automáticamente y es editable.
+
 1. Publica el Control Plane mediante HTTPS. En el proxy, omite los parámetros de consulta
    del registro de acceso a la ruta de retorno: incluyen un código temporal. No registres cookies.
 2. En Microsoft Entra, abre **Registros de aplicaciones → Nuevo registro** y selecciona solo

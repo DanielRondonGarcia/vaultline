@@ -752,6 +752,20 @@ details.form-section[open] > .form-body { border-top: 1px solid var(--border); p
 #entraForm h3 { font-size: 15px; margin: 0; }
 #entraForm .helper, #entraForm [role="status"], #entraForm label, .entra-guide { font-size: 13px; line-height: 1.5; }
 #entraForm [role="status"]:empty { display: none; }
+#entraForm .entra-activation {
+  border-color: var(--muted-foreground);
+  background: var(--secondary);
+  color: var(--foreground);
+}
+.entra-activation input {
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  accent-color: var(--success);
+  cursor: pointer;
+}
+#entraForm .entra-activation:has(input:checked) { color: var(--success); border-color: currentColor; }
+#entraForm .entra-activation:has(input:focus-visible) { outline: 2px solid var(--foreground); outline-offset: 3px; }
 .entra-heading, .entra-copy { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
 .entra-columns, .entra-profiles { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
 .entra-profiles { grid-template-columns: repeat(3, minmax(0, 1fr)); }

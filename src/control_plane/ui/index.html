@@ -10609,9 +10609,11 @@ docker compose up -d
         catch { return false; }
       };
       const configured = normalize(publicUrl || "");
-      const detected = valid(configured) ? configured : window.location.origin;
+      const detected = (valid(configured) ? configured : window.location.origin)
+        .replace(/^http:\/\/127\.0\.0\.1(?=:|$)/, "http://localhost");
+      const local = value => /^http:\/\/localhost(?::[0-9]{1,5})?$/.test(value) && valid(value) && new URL(value).port !== "0";
       fields.origin.placeholder = detected;
-      const defaultOrigin = valid(detected) && detected.startsWith("https://") ? detected : "";
+      const defaultOrigin = (valid(detected) && detected.startsWith("https://")) || local(detected) ? detected : "";
       if (!fields.origin.value) fields.origin.value = defaultOrigin;
       fields.origin.oninput = () => {
         const value = fields.origin.value.trim();
@@ -10620,9 +10622,12 @@ docker compose up -d
         copy.disabled = !valid(base) && (value !== "" || !/^https?:\/\//.test(detected));
         fields.callback.value = copy.disabled ? "" : base + "/api/v1/auth/entra/callback";
         hint.hidden = copy.disabled || (valid(base) && base.startsWith("https://"));
+        hint.textContent = local(base)
+          ? "Para probar SSO, inicia sesión desde " + base + " y no desde 127.0.0.1."
+          : "Solo vista previa. Usa HTTPS o, para pruebas locales, http://localhost con el puerto de Vaultline.";
       };
       fields.origin.oninput();
-      return () => fields.origin.value.trim() || defaultOrigin;
+      return () => normalize(fields.origin.value) || defaultOrigin;
     }
 
     async function loadEntraSettings(panel) {
@@ -10645,14 +10650,17 @@ docker compose up -d
         <form id="entraForm" autocomplete="off">
           <div class="entra-heading">
             <div><h3>Microsoft Entra ID</h3><div class="helper">El acceso local seguirá disponible. Guardar reinicia las sesiones de Entra.</div></div>
-            <button class="btn primary" type="submit">Guardar SSO</button>
+            <div class="entra-heading">
+              <label class="btn entra-activation"><input type="checkbox" name="enabled" ${config.enabled ? "checked" : ""}> Activar SSO</label>
+              <button class="btn primary" type="submit">Guardar SSO</button>
+            </div>
           </div>
           <div role="status" aria-live="polite"></div>
           <div id="entraReview" role="alert" hidden>SSO desactivado: revisa las asignaciones anteriores en Entra y asigna los roles fijos antes de volver a activarlo.</div>
           ${config.forced ? '<div role="alert">Modo de recuperación activo. Solo se permite el acceso local.</div>' : ""}
           <div class="entra-columns">
             <div class="settings-card">
-              <div class="entra-heading"><h3>Proveedor</h3><label><input type="checkbox" name="enabled" ${config.enabled ? "checked" : ""}> Activar SSO</label></div>
+              <h3>Proveedor</h3>
               <div class="field"><label for="entraOrigin">URL pública de Vaultline</label><input id="entraOrigin" name="origin" type="url" placeholder="https://vault.example.org" value="${escapeHtml(config.origin)}"></div>
               <div class="field"><label for="entraTenant">ID de directorio (tenant)</label><input id="entraTenant" name="tenant" placeholder="GUID del directorio" value="${escapeHtml(config.tenant)}"></div>
               <div class="field"><label for="entraClient">ID de aplicación (cliente)</label><input id="entraClient" name="client" placeholder="GUID de la aplicación" value="${escapeHtml(config.client)}"></div>
@@ -10666,7 +10674,7 @@ docker compose up -d
                 <li>En <strong>Autenticación → Web</strong>, agrega esta URI de redirección:</li>
               </ol>
               <div class="entra-copy"><input aria-label="URI de redirección" readonly name="callback" placeholder="Revisa la URL pública"><button type="button" class="btn sm">Copiar</button></div>
-              <small class="entra-preview" hidden>Solo vista previa. Para activar SSO, usa una URL pública HTTPS.</small>
+              <small class="entra-preview" hidden></small>
               <ol start="3">
                 <li>Copia los dos ID de <strong>Información general</strong>. En <strong>Certificados y secretos</strong>, crea un secreto y pega su <strong>valor</strong>, no su ID.</li>
                 <li>En <strong>Roles de aplicación</strong>, crea los tres roles de abajo para usuarios y grupos. En <strong>Aplicaciones empresariales → Vaultline → Usuarios y grupos</strong>, asigna un solo rol a cada usuario o grupo.</li>

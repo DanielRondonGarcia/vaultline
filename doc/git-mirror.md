@@ -117,7 +117,7 @@ repositories need no token. Use read-only repository access for private sources.
 Each URL has a separate bare cache. A first clone captures advertised refs;
 later runs fetch and prune refs and download LFS objects for all refs. Submodule
 repositories require separate entries. No checkout, platform metadata or
-remote restore is performed. A failed acquisition discards the affected cache,
+remote restore is performed during backup. A failed acquisition discards the affected cache,
 not previously stored snapshots. Use a private, dedicated, quota-limited volume:
 periodic logical-size checks are not a filesystem hard limit.
 
@@ -144,7 +144,13 @@ are rejected or the destination changes concurrently, inspect the remote before
 retrying. LFS uploads or some refs may already exist. Vaultline never rolls
 back by deleting remote data. A successful push requires matching remote refs.
 
-Only administrators can initiate this workflow. Use a separate destination
+Only administrators can initiate this workflow. In **Secretos → Crear secreto**
+choose **Restauración Git · GitHub** or **Restauración Git · Azure DevOps**.
+Then open **Backups Git → Historial y copias**, select a snapshot or the
+latest copy, and click **Restaurar en Azure DevOps** or **Restaurar en GitHub**.
+Provide the owner or organization, Azure project when applicable, repository
+name and credential. Check the verified snapshot, branch count and tag count
+before typing the exact displayed path and publishing. Use a separate destination
 PAT stored as an encrypted **generic** Vaultline secret scoped to
 `git-restore:github` or `git-restore:azure`. Grant only the required repository
 write and LFS access. Do not use backup read credentials or put tokens in
@@ -166,9 +172,9 @@ to any empty repository permitted by that PAT.
 In **Backups Git**, select **Historial y copias**. Choose the current storage
 or **Destino local anterior** if migrating from a local deployment. Use the
 top row for the latest copy or a dated row for a specific version. **Código
-ZIP** exports files, **Mirror ZIP + LFS** exports the bare repository, and
-**Restaurar** creates a separate server-side directory after confirmation.
-Viewers only see dates and IDs. If a profile is changed to another profile,
+ZIP** exports files and **Mirror ZIP + LFS** exports the bare repository.
+The old local restore remains available via API only. Viewers only see dates
+and IDs. If a profile is changed to another profile,
 select the previous profile again to access its repository.
 
 Use `GET /api/v1/git-backups/{id}/snapshots?offset=0` for 25 rows at a time.

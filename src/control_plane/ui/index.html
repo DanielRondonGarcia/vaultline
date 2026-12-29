@@ -9798,6 +9798,98 @@ docker compose up -d
         }
       }
 
+      function crossRestore(row, ref, url, query) {
+        if (!admin) return;
+        const azure = row.provider === "github";
+        const provider = azure ? "azure" : "github";
+        const destination = azure ? "Azure DevOps" : "GitHub";
+        const aliases = (catalog.restore_credentials || []).filter(item => item.provider === provider);
+        const dialog = document.createElement("dialog");
+        dialog.className = "git-transfer";
+        dialog.setAttribute("aria-labelledby", "scmTitle");
+        dialog.innerHTML = `
+          <div class="card">
+            <div class="git-line"><strong id="scmTitle">Restaurar en ${destination}</strong>
+              <button class="btn ghost sm" id="scmClose">Cerrar</button></div>
+            <div class="meta">Origen · ${azure ? "GitHub" : "Azure DevOps"} · ${escapeHtml(row.repository)}</div>
+            <div class="support">Copia · ${ref === "latest" ? "Última disponible al validar" : escapeHtml(ref.slice(0, 12))}</div>
+            <p class="support">Crea primero un repositorio vacío en ${destination}, sin README ni archivos iniciales.
+              Comprueba su visibilidad y sus automatizaciones. No se modificará el origen.</p>
+            <form id="scmForm">
+              <fieldset id="scmInputs">
+                <div class="field"><label for="scmOwner">${azure ? "Organización" : "Usuario u organización"}</label>
+                  <input id="scmOwner" required maxlength="150" autocomplete="off"></div>
+                ${azure ? '<div class="field"><label for="scmProject">Proyecto</label><input id="scmProject" required maxlength="150" autocomplete="off"></div>' : ""}
+                <div class="field"><label for="scmRepo">Repositorio de destino</label>
+                  <input id="scmRepo" required maxlength="150" placeholder="Nombre sin URL ni sufijo .git" autocomplete="off"></div>
+                <div class="field"><label for="scmSecret">Credencial de escritura · ${destination}</label>
+                  <select id="scmSecret" required><option value="">Selecciona un secreto</option></select></div>
+                ${aliases.length ? "" : `<div class="helper">Crea un secreto de tipo «Restauración Git · ${destination}» en <a href="#/secrets">Secretos</a>.</div>`}
+                <button class="btn primary" id="scmValidate" ${aliases.length ? "" : "disabled"}>Validar destino</button>
+              </fieldset>
+            </form>
+            <div id="scmStatus" role="status" aria-live="polite"></div>
+            <div id="scmApproval"></div>
+          </div>`;
+        root.append(dialog);
+        const field = id => dialog.querySelector("#scm" + id);
+        const status = text => { field("Status").textContent = text; };
+        for (const item of aliases) field("Secret").add(new Option(item.name, item.id));
+        field("Close").onclick = () => dialog.close();
+        dialog.onclose = () => dialog.remove();
+        dialog.oncancel = event => { if (field("Close").disabled) event.preventDefault(); };
+        dialog.showModal();
+        field("Form").onsubmit = async event => {
+          event.preventDefault();
+          if (field("Inputs").disabled) return;
+          const ids = azure ? ["Owner", "Project", "Repo"] : ["Owner", "Repo"];
+          const parts = ids.map(id => field(id).value.trim());
+          if (parts.some(part => !part || part.includes("/"))) return status("Usa nombres individuales, no una URL.");
+          const repository = parts.join("/");
+          const secret_id = field("Secret").value;
+          field("Inputs").disabled = true;
+          status("Verificando la copia, el acceso y el repositorio vacío…");
+          let plan;
+          try {
+            plan = await apiPost(url + "/" + ref + "/cross-check" + query, {provider, repository, secret_id});
+          } catch (error) {
+            field("Inputs").disabled = false;
+            status(error.status === 409 ? "El destino no está vacío o hay otra operación en curso." :
+              "No se pudo validar. Revisa el destino, el secreto de escritura y la copia.");
+            return;
+          }
+          if (!dialog.open) return;
+          status("Destino vacío. La validación vence en cinco minutos.");
+          field("Approval").innerHTML = `
+            <div class="support">Copia <code>${escapeHtml(plan.snapshot_id.slice(0, 12))}</code> · ${Number(plan.branches)} ramas ·
+              ${Number(plan.tags)} etiquetas · Objetos LFS · Rama original: ${escapeHtml(plan.branch)}</div>
+            <div class="field"><label for="scmConfirm">Para publicar, escribe <strong>${escapeHtml(repository)}</strong></label>
+              <input id="scmConfirm" autocomplete="off" spellcheck="false"></div>
+            <button class="btn primary" id="scmPublish" disabled>Restaurar en ${destination}</button>`;
+          const publish = field("Publish");
+          const confirm = field("Confirm");
+          confirm.oninput = () => { publish.disabled = confirm.value !== repository; };
+          confirm.focus();
+          publish.onclick = async () => {
+            if (publish.disabled || confirm.value !== repository) return;
+            publish.disabled = confirm.disabled = field("Close").disabled = true;
+            status("Transfiriendo ramas, etiquetas y objetos LFS. Espera la verificación final.");
+            try {
+              await apiPost(url + "/" + plan.snapshot_id + "/cross-restore" + query,
+                {ticket: plan.ticket, confirm: repository});
+              status("Restauración verificada en " + destination + ": " + repository + ". Comprueba la rama predeterminada.");
+            } catch (error) {
+              status(error.status === 409 ? "El destino cambió, venció la validación o hay otra operación activa. Vuelve a validar." :
+                "No se pudo confirmar la restauración. Comprueba el destino antes de volver a intentarlo.");
+            } finally {
+              field("Close").disabled = false;
+              field("Approval").replaceChildren();
+              field("Close").focus();
+            }
+          };
+        };
+      }
+
       let historyRequest = 0;
       function closeHistory() {
         ++historyRequest;
@@ -9832,7 +9924,7 @@ docker compose up -d
         const actions = ref => canRun ? `<div class="git-actions">
           <a class="btn secondary sm" download href="${url}/${ref}/code${query}">Código ZIP</a>
           <a class="btn secondary sm" download href="${url}/${ref}/mirror${query}">Mirror ZIP + LFS</a>
-          <button class="btn secondary sm" data-restore="${ref}">Restaurar</button></div>` : "";
+          ${admin ? `<button class="btn secondary sm" data-restore="${ref}">Restaurar en ${row.provider === "github" ? "Azure DevOps" : "GitHub"}</button>` : ""}</div>` : "";
         try {
           const data = await apiGet(url + query + "&offset=" + offset);
           if (!valid()) return;
@@ -9852,18 +9944,7 @@ docker compose up -d
             if (!button || button.disabled) return;
             if (button.dataset.offset) return history(id, storage, Number(button.dataset.offset));
             const ref = button.dataset.restore;
-            if (!canRun || !ref || !confirm("¿Restaurar el mirror en un directorio nuevo del Control Plane? No se modificará el repositorio remoto.")) return;
-            status.textContent = "Restaurando y verificando la copia…";
-            const controls = panel.querySelectorAll("button,select");
-            controls.forEach(control => { if (!control.disabled) { control.disabled = true; control.dataset.locked = "1"; } });
-            try {
-              const result = await apiPost(url + "/" + ref + "/restore" + query, {});
-              status.textContent = "Restaurado en el Control Plane: <cache>/restored/" + result.directory;
-            } catch (error) {
-              status.textContent = error.status === 409 ? "Hay otra operación en curso. Reintenta más tarde." : "No se pudo restaurar la copia.";
-            } finally {
-              controls.forEach(control => { if (control.dataset.locked) control.disabled = false; });
-            }
+            if (admin && ref) crossRestore(row, ref, url, query);
           };
         } catch (error) {
           if (!valid()) return;
@@ -10487,7 +10568,9 @@ docker compose up -d
           <form id="createSecretForm">
             <div class="form-grid">
               <div class="field"><label for="secName">Nombre</label><input id="secName" placeholder="rclone-s3-prod" required /></div>
-              <div class="field"><label for="secType">Tipo</label><select id="secType"><option value="rclone">rclone (.conf)</option><option value="env">env (var de entorno)</option><option value="generic">generic (texto libre)</option></select></div>
+              <div class="field"><label for="secType">Tipo</label><select id="secType"><option value="rclone">rclone (.conf)</option><option value="env">env (var de entorno)</option><option value="generic">generic (texto libre)</option>
+                <option value="git-restore:github">Restauración Git · GitHub</option>
+                <option value="git-restore:azure">Restauración Git · Azure DevOps</option></select></div>
             </div>
             <div class="field full">
               <label for="secPlaintext" id="secPlaintextLabel">Pega aqui el rclone.conf</label>
@@ -10526,6 +10609,10 @@ docker compose up -d
           secPlaintextLabel.textContent = "Pega aqui el rclone.conf";
           secPlaintext.placeholder = "[miprod-s3]\ntype = s3\nprovider = Minio\nenv_auth = false\naccess_key_id = ...\nsecret_access_key = ...\nendpoint = https://s3.example.com\nregion = us-east-1";
           secHint.innerHTML = "El contenido debe tener exactamente una seccion <strong>[profile]</strong> y un campo <strong>type = ...</strong>. Se guardara como tipo <strong>file</strong> internamente.";
+        } else if (secType.value.startsWith("git-restore:")) {
+          secPlaintextLabel.textContent = "Token de escritura del destino";
+          secPlaintext.placeholder = "Token de acceso personal";
+          secHint.textContent = "Limita el acceso a los repositorios de destino. No reutilices el token de lectura del backup.";
         } else if (secType.value === "env") {
           secPlaintextLabel.textContent = "Valor de la variable de entorno";
           secPlaintext.placeholder = "ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE";
@@ -10543,8 +10630,10 @@ docker compose up -d
           e.preventDefault();
           await withBtnLoading(e.submitter, async () => {
             const uiType = document.getElementById("secType").value;
-            const backendType = uiType === "rclone" ? "file" : uiType;
+            const recovery = uiType.startsWith("git-restore:");
+            const backendType = recovery ? "generic" : uiType === "rclone" ? "file" : uiType;
             await apiPost("/api/v1/secrets", {
+              ...(recovery ? {scope: uiType} : {}),
               name: document.getElementById("secName").value.trim(),
               secret_type: backendType,
               plaintext: document.getElementById("secPlaintext").value,

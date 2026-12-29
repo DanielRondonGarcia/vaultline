@@ -20,7 +20,7 @@ class GitView(unittest.TestCase):
             browser = pw.chromium.launch()
             page = browser.new_page()
             page.set_default_timeout(4000)
-            errors, posts, items = [], [], []
+            errors, posts, items, transfers = [], [], [], []
             page.on("pageerror", lambda error: errors.append(str(error)))
             role = "admin"
             state = "idle"
@@ -44,13 +44,21 @@ class GitView(unittest.TestCase):
                         action = body.pop("action")
                         items[:] = [] if action == "delete" else [body]
                     data = {"enabled": True, "items": items, "credentials": [{"alias": "team", "provider": "azure"}],
+                            "restore_credentials": [{"id": "gh-write", "provider": "github", "name": "GitHub DR"},
+                                                    {"id": "az-write", "provider": "azure", "name": "Azure DR"}],
                             "storage_profiles": [{"id": "cloud", "name": "Cloud Store"}],
                             "retention_policies": [{"id": "daily", "name": "Daily"}], "legacy": True}
                 elif path.endswith("/snapshots"):
                     data = {"total": 1, "items": [{"id": "a" * 64, "time": "2026-12-22T00:00:00Z"}]}
-                elif path.endswith("/restore"):
+                elif path.endswith("/cross-check"):
                     self.assertEqual(request.method, "POST")
-                    data = {"directory": "recovered.git"}
+                    transfers.append(request.post_data_json)
+                    data = {"ticket": "once", "snapshot_id": "a" * 64, "branches": 3, "tags": 2,
+                            "branch": "main", "repository": request.post_data_json["repository"]}
+                elif path.endswith("/cross-restore"):
+                    self.assertIn("a" * 64, path)
+                    transfers.append(request.post_data_json)
+                    data = {"branches": 3, "tags": 2}
                 elif path == "/api/v1/git-backups":
                     data = [{**item, "state": state} for item in items]
                 elif path == "/api/v1/git-backups/api/run":
@@ -92,14 +100,31 @@ class GitView(unittest.TestCase):
             page.get_by_text("En curso", exact=True).wait_for()
             self.assertTrue(page.locator('[data-git="run"]').is_disabled())
             self.assertEqual(page.locator('[data-git="edit"]').count(), 0)
+            page.locator("[data-history]").click()
+            page.locator('#gitHistory a[href*="/latest/code"]').wait_for()
+            self.assertEqual(page.locator("[data-restore]").count(), 0)
             role, state = "admin", "success"
             page.reload()
             page.on("dialog", lambda dialog: dialog.accept())
             page.locator("[data-history]").click()
             page.locator('#gitHistory a[href*="/latest/code"]').wait_for()
             page.locator('#gitHistory a[href*="/' + "a" * 64 + '/mirror"]').wait_for()
-            page.locator("#gitHistory [data-restore]").last.click()
-            page.get_by_text("recovered.git", exact=False).wait_for()
+            page.locator("#gitHistory [data-restore]").first.click()
+            page.locator("#scmOwner").fill("example")
+            page.locator("#scmRepo").fill("api-backup")
+            self.assertEqual(page.locator("#scmProject").count(), 0)
+            self.assertEqual(page.locator("#scmSecret option").count(), 2)
+            page.locator("#scmSecret").select_option("gh-write")
+            page.locator("#scmValidate").click()
+            page.locator("#scmConfirm").wait_for()
+            self.assertTrue(page.locator("#scmPublish").is_disabled())
+            page.locator("#scmConfirm").fill("example/api-backup")
+            page.locator("#scmPublish").click()
+            page.get_by_text("Restauración verificada", exact=False).wait_for()
+            self.assertEqual(transfers, [{"secret_id": "gh-write", "provider": "github",
+                                          "repository": "example/api-backup"},
+                                         {"ticket": "once", "confirm": "example/api-backup"}])
+            page.locator("#scmClose").click()
             page.locator('[data-git="delete"]').click()
             page.get_by_text("No hay repositorios configurados.", exact=True).wait_for()
             self.assertEqual([post["action"] for post in posts], ["create", "update", "delete"])
@@ -115,5 +140,11 @@ class GitView(unittest.TestCase):
             page.locator("#gitFilter").select_option("")
             page.locator("#gitSearch").fill("WEB-SITE")
             page.get_by_text("example/web", exact=True).wait_for()
+            page.locator("[data-history]").click()
+            page.locator("#gitHistory [data-restore]").last.click()
+            page.locator("#scmProject").fill("New Project")
+            page.locator("#scmSecret").select_option("az-write")
+            page.locator("#scmClose").click()
+            self.assertEqual(len(transfers), 2)
             self.assertEqual(errors, [])
             browser.close()

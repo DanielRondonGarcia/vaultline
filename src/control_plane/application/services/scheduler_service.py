@@ -168,8 +168,10 @@ class SchedulerService:
         interval_seconds: int = 60,
         timezone_name: str = DEFAULT_SCHEDULER_TIMEZONE,
         now_fn: Callable[[], datetime] | None = None,
+        git_backups=None,
     ):
         self._service = control_plane_service
+        self._git_backups = git_backups
         self._interval = interval_seconds
         self._timezone_name, self._timezone = resolve_scheduler_timezone(timezone_name)
         self._now_fn = now_fn or (lambda: datetime.now(self._timezone))
@@ -260,6 +262,11 @@ class SchedulerService:
 
     def _tick(self) -> None:
         now = self._now()
+        if self._git_backups is not None:
+            try:
+                self._git_backups.tick(now)
+            except Exception:
+                logger.exception("Git scheduler tick failed")
         settings = self._service.get_settings()
         global_cron = settings.global_cron_expression if settings else None
         targets = self._service.list_targets()

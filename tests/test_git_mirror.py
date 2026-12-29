@@ -35,6 +35,12 @@ class MirrorTests(unittest.TestCase):
                 budget.check()
             with self.assertRaisesRegex(BackupError, "timeout"):
                 Budget(root, 0.1, 1000).run([sys.executable, "-c", "import time; time.sleep(5)"], {})
+            source = GitSource("github", "org/repo")
+            mirror = root / (source.key + ".git")
+            mirror.mkdir()
+            index = mirror / "pack.idx"
+            index.write_bytes(b"index")
+            index.chmod(0o444)
             with patch.object(Budget, "run", side_effect=BackupError("git")), self.assertRaisesRegex(BackupError, "git"):
-                acquire(GitSource("github", "org/repo"), "", Budget(root, 10, 1000000))
+                acquire(source, "", Budget(root, 10, 1000000))
             self.assertEqual(list(root.iterdir()), [root / "large"])

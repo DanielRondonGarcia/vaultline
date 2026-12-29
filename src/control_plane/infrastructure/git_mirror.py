@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import tempfile
 import time
@@ -110,6 +111,31 @@ class Budget:
                     return output.read(65536)
 
 
+def _refresh_head(git, url, budget, env):
+    # The mirror refspec only covers refs/*, not the remote's symbolic HEAD.
+    lines = budget.run(git + ["ls-remote", "--symref", url, "HEAD"], env, capture=True).splitlines()
+    if not lines:
+        if budget.run(git + ["for-each-ref", "--count=1", "refs/heads"], env, capture=True):
+            raise BackupError("missing remote HEAD")
+        return  # Empty repository.
+    match = re.fullmatch(rb"ref: (refs/heads/[^\s]+)\tHEAD", lines[0])
+    if not match or len(lines) != 2:
+        raise BackupError("invalid remote HEAD")
+    branch = match[1].decode("utf-8")
+    oid = budget.run(git + ["rev-parse", "--verify", branch], env, capture=True).strip()
+    if lines[1] != oid + b"\tHEAD":
+        raise BackupError("remote HEAD changed during fetch")
+    budget.run(git + ["symbolic-ref", "HEAD", branch], env)
+
+
+def _retry_readonly_file(function, path, error):
+    if (os.name != "nt" or function not in (os.unlink, os.remove)
+            or not isinstance(error[1], PermissionError) or os.path.islink(path)):
+        raise error[1]
+    os.chmod(path, stat.S_IWRITE)
+    function(path)
+
+
 def acquire(source: GitSource, token: str, budget: Budget) -> Path:
     mirror = budget.root / (source.key + ".git")
     if mirror.is_symlink():
@@ -122,10 +148,11 @@ def acquire(source: GitSource, token: str, budget: Budget) -> Path:
         else:
             budget.run(git + ["fetch", "--prune", "--no-recurse-submodules",
                               source.url, "+refs/*:refs/*"], env)
+            _refresh_head(git, source.url, budget, env)
         budget.run(git + ["lfs", "fetch", "--all", "origin"], env)
         return mirror
     except Exception:
         # Interrupted fetches can leave stale locks. Never reuse a partial mirror.
         if mirror.is_dir():
-            shutil.rmtree(mirror)
+            shutil.rmtree(mirror, onerror=_retry_readonly_file)
         raise

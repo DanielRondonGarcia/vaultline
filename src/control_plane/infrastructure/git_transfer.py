@@ -15,11 +15,12 @@ class PublicationUnconfirmed(BackupError):
 
 
 def destination(origin, provider, repository):
-    if (origin, provider) not in (("github", "azure"), ("azure", "github")):
-        raise ValueError("The destination must be the other provider")
-    if not isinstance(repository, str) or repository.endswith(".git"):
+    if not isinstance(repository, str) or repository.lower().endswith(".git"):
         raise ValueError("Expected a repository name")
-    return GitSource(provider, repository)
+    target = GitSource(provider, repository)
+    if target.url.casefold() == origin.url.casefold():
+        raise ValueError("Choose a different repository")
+    return target
 
 
 class GitTransfer:

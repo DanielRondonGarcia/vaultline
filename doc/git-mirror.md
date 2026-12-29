@@ -237,3 +237,14 @@ does not prevent access to existing snapshots. For the cross-check API use
 the full target URL as `repository`, and repeat it exactly in `confirm`.
 Only trusted Git and LFS services should be configured; constrain outbound
 network access on the Control Plane. LFS requires compatible server support.
+
+1. In **Secretos → Crear secreto**, choose **Lectura Git · Otro · Git genérico**
+   or **Restauración Git · Otro · Git genérico**. Paste the exact clone URL.
+   For HTTPS enter a username and password/token. For SSH the username belongs
+   in the URL; supply the server public key and a dedicated private key.
+2. In **Backups Git → Agregar repositorio**, select **Otro · Git genérico**,
+   enter that URL, select the read secret, storage profile and retention.
+3. In **Historial y copias → Restaurar**, select **Otro · Git genérico**,
+   enter a different, empty destination and select its write secret. Validate
+   and confirm the full URL. The same history, ZIP options and recovery checks
+   apply irrespective of the origin. No worker is involved.

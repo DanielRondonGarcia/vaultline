@@ -20,7 +20,7 @@ class GitView(unittest.TestCase):
             browser = pw.chromium.launch()
             page = browser.new_page()
             page.set_default_timeout(4000)
-            errors, posts, items, transfers = [], [], [], []
+            errors, posts, items, transfers, secrets = [], [], [], [], []
             page.on("pageerror", lambda error: errors.append(str(error)))
             role = "admin"
             state = "idle"
@@ -36,6 +36,8 @@ class GitView(unittest.TestCase):
                 data = {"items": []}
                 if path == "/api/v1/auth/me":
                     data = {"username": role, "role": role}
+                elif path == "/api/v1/secrets" and request.method == "POST":
+                    secrets.append(request.post_data_json)
                 elif path == "/api/v1/git-backups/catalog":
                     self.assertEqual(role, "admin")
                     if request.method == "POST":
@@ -43,9 +45,11 @@ class GitView(unittest.TestCase):
                         posts.append(body.copy())
                         action = body.pop("action")
                         items[:] = [] if action == "delete" else [body]
-                    data = {"enabled": True, "items": items, "credentials": [{"alias": "team", "provider": "azure"}],
+                    data = {"enabled": True, "items": items, "credentials": [{"alias": "team", "provider": "azure"},
+                             {"alias": "read", "provider": "generic", "name": "SCM read"}],
                             "restore_credentials": [{"id": "gh-write", "provider": "github", "name": "GitHub DR"},
-                                                    {"id": "az-write", "provider": "azure", "name": "Azure DR"}],
+                                                    {"id": "az-write", "provider": "azure", "name": "Azure DR"},
+                                                    {"id": "write", "provider": "generic", "name": "SCM write"}],
                             "storage_profiles": [{"id": "cloud", "name": "Cloud Store"}],
                             "retention_policies": [{"id": "daily", "name": "Daily"}], "legacy": True}
                 elif path.endswith("/snapshots"):
@@ -172,5 +176,50 @@ class GitView(unittest.TestCase):
             page.locator("#scmSecret").select_option("az-write")
             page.locator("#scmClose").click()
             self.assertEqual(len(transfers), 2)
+            page.locator("#gitSearch").fill("")
+            page.locator("#gitAdd").click()
+            page.locator("#gitId").fill("scm")
+            page.locator("#gitProvider").select_option("generic")
+            url = "https://scm.example.org/scm/repo/team/site.git"
+            page.locator("#gitRepository").fill(url)
+            page.locator("#gitCredential").select_option("read")
+            page.locator("#gitSave").click()
+            page.get_by_text(url, exact=True).wait_for()
+            self.assertEqual(posts[-1]["credential"], "read")
+            page.locator("#gitFilter").select_option("generic")
+            page.locator("[data-history]").click()
+            page.locator("[data-restore]").click()
+            page.locator("#scmProvider").select_option("generic")
+            self.assertEqual(page.locator("#scmOwner").count(), 0)
+            target = "ssh://git@scm.example.org:2222/team/recovered.git"
+            page.locator("#scmRepo").fill(target)
+            page.locator("#scmSecret").select_option("write")
+            page.locator("#scmValidate").click()
+            page.locator("#scmConfirm").wait_for()
+            self.assertEqual(transfers[-1], dict(provider="generic", repository=target, secret_id="write"))
+            page.locator("#scmClose").click()
+            page.goto("http://vaultline.test/#/secrets")
+            page.get_by_text("Crear secreto", exact=True).first.click()
+            page.locator("#secName").fill("SCM reader")
+            page.locator("#secType").select_option("git-read:generic")
+            self.assertFalse(page.locator("#secPlaintext").is_visible())
+            page.locator("#secGitUrl").fill(url)
+            page.locator("#secGitUser").fill("bot")
+            page.locator("#secGitPassword").fill("fixture")
+            page.locator("#createSecretForm button").click()
+            page.wait_for_function("!document.querySelector('#secName').value")
+            self.assertEqual(secrets[-1]["scope"], "git-read:generic")
+            self.assertEqual(json.loads(secrets[-1]["plaintext"]), dict(url=url, username="bot", password="fixture"))
+            if not page.locator("#secType").is_visible():
+                page.get_by_text("Crear secreto", exact=True).first.click()
+            page.locator("#secName").fill("SCM writer")
+            page.locator("#secType").select_option("git-restore:generic")
+            page.locator("#secGitUrl").fill(target)
+            page.locator("#secGitHost").fill("ssh-ed25519 AAAA")
+            page.locator("#secGitKey").fill("-----BEGIN OPENSSH PRIVATE KEY-----fixture")
+            page.locator("#createSecretForm button").click()
+            page.wait_for_function("!document.querySelector('#secName').value")
+            self.assertEqual(secrets[-1]["scope"], "git-restore:generic")
+            self.assertEqual(json.loads(secrets[-1]["plaintext"])["host_key"], "ssh-ed25519 AAAA")
             self.assertEqual(errors, [])
             browser.close()

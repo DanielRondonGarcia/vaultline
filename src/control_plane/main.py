@@ -14,6 +14,8 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 from uuid import uuid4
 
+from src.control_plane.application.services.git_backups import GitBackups
+
 try:
     from http.server import ThreadingHTTPSServer as NativeThreadingHTTPSServer
 except ImportError:
@@ -500,6 +502,7 @@ class ControlPlaneApplication:
     manual_backup_target_service: "ManualBackupTargetService | None" = None
     manual_backup_transfer_runtime: "ManualBackupTransferRuntime | None" = None
     manual_backup_download_service: "ManualBackupDownloadService | None" = None
+    git_backups: GitBackups | None = None
 
 
 class ControlPlaneHTTPServer(ThreadingHTTPServer):
@@ -822,6 +825,11 @@ class ControlPlaneRequestHandler(ManualBackupTransferHTTPMixin, ManualBackupDown
                     },
                     head_only=head_only,
                 )
+            if path == "/api/v1/git-backups":
+                if not self._require_auth(ROLE_VIEWER, head_only=head_only, api_mode=True):
+                    return
+                lane = self.server.application.git_backups
+                return self._write_json(200, lane.listing() if lane else [], head_only=head_only)
             if len(parts) == 4 and parts[:3] == ["api", "v2", "jobs"]:
                 if not self._require_auth(ROLE_VIEWER, head_only=head_only, api_mode=True):
                     return
@@ -1720,6 +1728,17 @@ class ControlPlaneRequestHandler(ManualBackupTransferHTTPMixin, ManualBackupDown
                 )
                 return self._write_json(200, _to_jsonable(job))
 
+            if len(parts) == 5 and parts[:3] == ["api", "v1", "git-backups"] and parts[4] == "run":
+                if not self._require_auth(ROLE_OPERATOR, api_mode=True):
+                    return
+                lane = self.server.application.git_backups
+                if not lane or parts[3] not in lane.sources:
+                    return self._write_json(404, {"error": "Git source not found"})
+                result = lane.submit(parts[3])
+                if not result:
+                    return self._write_json(409, {"error": "Git backup busy"})
+                return self._write_json(202, result)
+
             if len(parts) == 5 and parts[:3] == ["api", "v1", "targets"] and parts[4] == "backup":
                 if not self._require_auth(ROLE_OPERATOR, api_mode=True):
                     return
@@ -2606,8 +2625,10 @@ def build_application() -> ControlPlaneApplication:
     control_plane_service = _build_service()
     scheduler_interval = int(os.environ.get("SCHEDULER_INTERVAL_SECONDS", "60"))
     scheduler_timezone = os.environ.get(SCHEDULER_TIMEZONE_ENV, DEFAULT_SCHEDULER_TIMEZONE)
+    git_backups = GitBackups.load(os.environ.get("CONTROL_PLANE_GIT_CONFIG"))
     scheduler = SchedulerService(
         control_plane_service,
+        git_backups=git_backups,
         interval_seconds=scheduler_interval,
         timezone_name=scheduler_timezone,
     )
@@ -2685,6 +2706,7 @@ def build_application() -> ControlPlaneApplication:
         control_plane_service=control_plane_service,
         tls_manager=_build_tls_manager(),
         scheduler=scheduler,
+        git_backups=git_backups,
         live_file_service=LiveFileService(),
         live_lane=LiveWorkerLane(),
         dashboard_read_service=dashboard_read_service,
@@ -2763,6 +2785,8 @@ def run_control_plane(
             application.job_log_maintenance.stop()
         if application.scheduler is not None:
             application.scheduler.stop()
+        if application.git_backups is not None:
+            application.git_backups.stop(cancel=True)
         server.server_close()
 
 

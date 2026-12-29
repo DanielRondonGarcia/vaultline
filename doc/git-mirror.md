@@ -1,5 +1,54 @@
 # Git acquisition
 
+## Configure the Control Plane
+
+Use one Control Plane instance. Build the `control-plane` Docker target and
+set `CONTROL_PLANE_GIT_CONFIG=/etc/vaultline/git.json` on that service only.
+Mount the configuration and secret files read-only. Mount a private writable
+cache and a separate durable Restic volume (local or mounted storage). Example:
+
+```json
+{
+  "cache": "/var/cache/vaultline-git",
+  "repository": "/backups/git",
+  "password_file": "/run/secrets/restic-password",
+  "max_cache_bytes": 10737418240,
+  "timeout_seconds": 1800,
+  "sources": [
+    {"id":"site","provider":"github","repository":"example/site","token_file":"/run/secrets/github","cron":"0 1 * * *"},
+    {"id":"api","provider":"azure","repository":"example/My Project/api","token_file":"/run/secrets/azure","cron":"30 1 * * *"}
+  ]
+}
+```
+
+For a **new empty** destination, run once inside the configured container:
+`restic -r /backups/git --password-file /run/secrets/restic-password init`.
+Use dedicated read-only PATs in plain text files (GitHub repository contents
+read; Azure Code read). Omit token_file only for public GitHub. Restart after
+configuration edits; credentials are reread per run. Unset the variable and
+restart to disable. This lane does not require Worker Agent, Docker socket,
+worker storage profiles or database migrations.
+
+## Run and monitor
+
+Using a signed-in Control Plane session:
+
+- Viewer: `GET /api/v1/git-backups` lists the last state per ID, timestamp,
+  snapshot ID on success or sanitized error. Status is in memory, not history.
+- Operator: `POST /api/v1/git-backups/site/run` with JSON `{}` returns 202
+  (queued), 409 if already active, or 404 for an unknown ID. Poll the GET
+  endpoint for completion. No Git URL, credential or path is accepted by HTTP.
+- Optional five-field cron uses the scheduler timezone. Omit for manual-only.
+  Use a scheduler interval of 60 seconds or less. The queue is process-local;
+  shutdown cancels pending operations. Missed runs are not replayed.
+
+One repository runs at a time, up to 100 configured IDs and one job per ID.
+The example shows default aggregate cache and per-run time budgets. Leave
+space for temporary packs. If the cache fills, stop this lane and clear only
+its disposable mirrors or raise the quota. Keep credentials and snapshots
+outside the cache. The local destination is independent of existing worker
+storage and retention policies. Do not share its cache between instances.
+
 The Control Plane image includes Git and Git LFS. Only HTTPS GitHub.com
 (owner/repository) and Azure DevOps Services (organization/project/repository)
 are accepted. Supply repository names, not URLs, and canonical names without

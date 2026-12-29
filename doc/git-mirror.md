@@ -144,6 +144,25 @@ are rejected or the destination changes concurrently, inspect the remote before
 retrying. LFS uploads or some refs may already exist. Vaultline never rolls
 back by deleting remote data. A successful push requires matching remote refs.
 
+Only administrators can initiate this workflow. Use a separate destination
+PAT stored as an encrypted **generic** Vaultline secret scoped to
+`git-restore:github` or `git-restore:azure`. Grant only the required repository
+write and LFS access. Do not use backup read credentials or put tokens in
+repository URLs. An administrator with this permission can export source code
+to any empty repository permitted by that PAT.
+
+1. POST JSON `{"provider":"azure","repository":"org/project/repo","secret_id":"..."}`
+   to `/api/v1/git-backups/{id}/snapshots/{ref}/cross-check`. For GitHub use
+   `github` and `owner/repo`. The endpoint resolves latest or a full snapshot
+   ID, checks the restored repository, checks remote emptiness and runs a Git
+   dry run. It does not upload objects or guarantee branch-policy acceptance.
+2. Confirm the exact destination within five minutes. POST
+   `{"ticket":"...","confirm":"org/project/repo"}` to the same base using
+   the returned full snapshot ID and `cross-restore` instead of `cross-check`.
+   Use the same storage selector for both requests. This rechecks the destination
+   and consumes the one-time validation. Never retry automatically after a
+   timeout. The operation shares the bounded recovery lane with other Git jobs.
+
 In **Backups Git**, select **Historial y copias**. Choose the current storage
 or **Destino local anterior** if migrating from a local deployment. Use the
 top row for the latest copy or a dated row for a specific version. **Código

@@ -14,6 +14,7 @@ from src.control_plane.infrastructure.git_snapshot import snapshot
 from src.control_plane.infrastructure.git_recovery import GitRecovery
 from .scheduler_service import cron_matches, _parse_cron_expression
 from .git_storage import GitStorage
+from .git_cross_restore import GitCrossRestore
 
 
 def absolute(value):
@@ -49,6 +50,7 @@ class GitBackups:
                 raise ValueError("Git cache must be separate from credentials and destination")
             self.destination = {"RESTIC_REPOSITORY": str(dest), "RESTIC_PASSWORD_FILE": str(password)}
         self.storage = GitStorage(service, self.cache, self.destination)
+        self.cross = GitCrossRestore(self, service)
         self.bindings = {}
         self.seconds = positive(config.get("timeout_seconds", 1800))
         self.limit = positive(config.get("max_cache_bytes", 10 * 1024**3))
@@ -149,8 +151,10 @@ class GitBackups:
 
     def catalog(self):
         profiles, policies = self.storage.options()
+        restore_credentials = self.cross.credentials()
         with self.lock:
             return {"enabled": bool(self.catalog_path), "items": list(self.managed.values()),
+                    "restore_credentials": restore_credentials,
                     "storage_profiles": profiles, "retention_policies": policies,
                     "legacy": bool(self.destination),
                     "credentials": [{"alias": key, "provider": value[0]}

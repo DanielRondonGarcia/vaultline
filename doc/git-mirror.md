@@ -121,11 +121,15 @@ its disposable mirrors or raise the quota. Keep credentials and snapshots
 outside the cache. The local destination is independent of existing worker
 storage and retention policies. Do not share its cache between instances.
 
-The Control Plane image includes Git and Git LFS. Only HTTPS GitHub.com
-(owner/repository) and Azure DevOps Services (organization/project/repository)
-are accepted. Supply repository names, not URLs, and canonical names without
-a transport suffix. Azure project names may include spaces. GitHub public
-repositories need no token. Use read-only repository access for private sources.
+The Control Plane image includes Git and Git LFS. For GitHub use
+`owner/repo` or `https://github.com/owner/repo.git`. For Azure use
+`org/project/repo` or `https://org@dev.azure.com/org/My%20Project/_git/repo`.
+The organization prefix is optional. Only the provider's own HTTPS host is
+accepted. URL passwords, query strings and fragments are rejected. The catalog
+stores the normalized name so either format uses the same history.
+Public GitHub needs no token. For managed sources choose a provider secret
+(the cloud catalog returns `secret:<id>` as its alias). Existing file aliases
+and GitHub/Azure restoration PATs remain selectable. No token file is needed.
 
 Each URL has a separate bare cache. A first clone captures advertised refs;
 later runs fetch and prune refs and download LFS objects for all refs. Submodule
@@ -158,18 +162,17 @@ retrying. LFS uploads or some refs may already exist. Vaultline never rolls
 back by deleting remote data. A successful push requires matching remote refs.
 
 Only administrators can initiate this workflow. In **Secretos → Crear secreto**
-choose **Restauración Git · GitHub** or **Restauración Git · Azure DevOps**.
+choose **Git · GitHub** or **Git · Azure DevOps**.
 Then open **Backups Git → Historial y copias**, select a snapshot or the
 latest copy, and click **Restaurar**. Choose GitHub or Azure DevOps.
 History shows 25 snapshots per page with one set of actions for the selection.
 The first page defaults to latest; other pages select their first snapshot by ID.
 Provide the owner or organization, Azure project when applicable, repository
 name and credential. Check the verified snapshot, branch count and tag count
-before typing the exact displayed path and publishing. Use a separate destination
-PAT stored as an encrypted **generic** Vaultline secret scoped to
-`git-restore:github` or `git-restore:azure`. Grant only the required repository
-write and LFS access. Do not use backup read credentials or put tokens in
-repository URLs. An administrator with this permission can export source code
+before typing the exact displayed path and publishing. Use one encrypted provider secret
+(`git:github` or `git:azure`) for both operations when appropriate. Permissions
+are enforced by the server: grant only read for backup-only credentials and
+write/LFS access when publishing. Never put tokens in repository URLs. An administrator with this permission can export source code
 to any empty repository permitted by that PAT.
 
 1. POST JSON `{"provider":"azure","repository":"org/project/repo","secret_id":"..."}`
@@ -242,7 +245,8 @@ known-hosts file live outside the mirror; no agent or user SSH config is used.
 
 For provider `generic`, the catalog's `repository` is the full clone URL and
 `credential` is a Vaultline secret ID, not a file alias. Use a generic secret
-scoped to `git-read:generic` for backup or `git-restore:generic` for recovery.
+scoped to `git:generic` for either operation on that exact URL. Existing
+generic read and write scopes retain their original restrictions.
 The encrypted JSON contains the exact `url` and either `username` and `password`
 (HTTPS) or `private_key` and `host_key` (SSH). No credentials in URLs.
 Changing a URL requires a matching secret. An unavailable or rotated secret
@@ -251,8 +255,7 @@ the full target URL as `repository`, and repeat it exactly in `confirm`.
 Only trusted Git and LFS services should be configured; constrain outbound
 network access on the Control Plane. LFS requires compatible server support.
 
-1. In **Secretos → Crear secreto**, choose **Lectura Git · Otro · Git genérico**
-   or **Restauración Git · Otro · Git genérico**. Paste the exact clone URL.
+1. In **Secretos → Crear secreto**, choose **Git · Otro · Git genérico**. Paste the exact clone URL.
    For HTTPS enter a username and password/token. For SSH the username belongs
    in the URL; supply the server public key and a dedicated private key.
 2. In **Backups Git → Agregar repositorio**, select **Otro · Git genérico**,

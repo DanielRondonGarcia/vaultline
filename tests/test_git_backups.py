@@ -323,6 +323,31 @@ class AgentlessTests(unittest.TestCase):
         self.assertEqual(subprocess.check_output(["git", "-C", str(mirror), "show", "HEAD:README"]), b"updated")
         self.assertFalse(list(lane.cache.glob("export-*")))
 
+    def test_cloud_secrets_and_clone_urls(self):
+        cp, lane = self.app.control_plane_service, self.app.git_backups
+        for provider, url, slug in [
+            ("azure", "https://Team@dev.azure.com/Team/My%20Project/_git/app", "Team/My Project/app"),
+            ("github", "https://github.com/team/site.git", "team/site"),
+        ]:
+            for scope in ("git:", "git-restore:"):
+                secret = cp.create_secret(scope + provider, scope + provider, "generic", "fixture-pat")
+                catalog = lane.catalog()
+                alias = next(c["alias"] for c in catalog["credentials"] if c.get("name") == secret.name)
+                self.assertIn(secret.id, [c["id"] for c in catalog["restore_credentials"]])
+                item = dict(id=secret.id, provider=provider, repository=url, credential=alias, cron=None)
+                self.assertEqual(self.request("admin", catalog=True, body=dict(item, action="create"))[0], 200)
+                self.assertEqual(lane.managed[secret.id]["repository"], slug)
+                self.assertNotIn("fixture-pat", lane.catalog_path.read_text())
+                with patch.object(git_backups, "snapshot", return_value="abcdef12") as backup:
+                    lane._execute(secret.id)
+                    self.assertEqual(backup.call_args.args[1], "fixture-pat")
+                other = dict(item, action="update", provider="github" if provider == "azure" else "azure",
+                             repository="team/site" if provider == "azure" else "team/proj/app")
+                self.assertEqual(self.request("admin", catalog=True, body=other)[0], 400)
+        reboot = git_backups.GitBackups(self.config, cp)
+        self.addCleanup(reboot.stop)
+        self.assertEqual(lane.managed, reboot.managed)
+
     def test_generic_git_scoped_catalog_backup_and_restore(self):
         from src.control_plane.application.services import git_cross_restore as cross
         from src.control_plane.infrastructure.git_recovery import GitRecovery
@@ -470,7 +495,7 @@ class AgentlessTests(unittest.TestCase):
                     git("init", "--bare", str(remote))
                     value = (json.dumps(dict(url=repository, username="writer", password="fixture"))
                              if provider == "generic" else "lab-token")
-                    secret = cp.create_secret(name + provider, "git-restore:" + provider, "generic", value)
+                    secret = cp.create_secret(name + provider, "git:" + provider, "generic", value)
                     request = dict(provider=provider, repository=repository, secret_id=secret.id)
                     status, plan = self.recovery("/latest/cross-check", "admin", "POST", name, request)
                     self.assertEqual(status, 200, plan)

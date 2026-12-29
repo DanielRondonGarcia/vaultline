@@ -27,9 +27,9 @@ def _address(source):
 
 
 def destination(origin, provider, repository):
-    if not isinstance(repository, str) or (provider != "generic" and repository.lower().endswith(".git")):
-        raise ValueError("Expected a repository name")
     target = GitSource(provider, repository)
+    if provider != "generic" and target.repository.lower().endswith(".git"):
+        raise ValueError("Expected a repository name")
     if _address(target) == _address(origin):
         raise ValueError("Choose a different repository")
     return target

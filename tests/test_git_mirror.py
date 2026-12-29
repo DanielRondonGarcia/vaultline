@@ -26,6 +26,22 @@ class MirrorTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             GitSource("other", "org/repo")
 
+    def test_clone_url_boundaries(self):
+        from src.control_plane.infrastructure.git_transfer import destination
+        origin = GitSource("github", "owner/site")
+        self.assertEqual(destination(origin, "github", "https://github.com/org/app.git").url,
+                         "https://github.com/org/app.git")
+        for provider, bad in [
+            ("github", "https://github.com/owner/site.git"),
+            ("github", "https://github.com.other.test/x/y"),
+            ("github", "https://pat@github.com/org/repo.git"),
+            ("azure", "https://org:token@dev.azure.com/org/p/_git/r"),
+            ("azure", "https://dev.azure.com/org/p/_git/r?token=x"),
+            ("azure", "https://dev.azure.com/org/p/_git/%2Fescape"),
+        ]:
+            with self.assertRaises(ValueError):
+                destination(origin, provider, bad)
+
     def test_limits_and_failure_cleanup(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

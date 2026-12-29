@@ -14,8 +14,10 @@ from src.control_plane.infrastructure.git_mirror import BackupError
 
 
 log = logging.getLogger(__name__)
-SCOPES = {"git-restore:github": "github", "git-restore:azure": "azure",
-          "git-restore:generic": "generic"}
+PROVIDERS = ("github", "azure", "generic")
+SCOPES = {prefix + p: p for p in PROVIDERS for prefix in ("git:", "git-restore:")}
+READ_SCOPES = {"git:" + p: p for p in PROVIDERS}
+READ_SCOPES.update({"git-read:generic": "generic", "git-restore:github": "github", "git-restore:azure": "azure"})
 
 
 @dataclass(frozen=True)
@@ -77,6 +79,7 @@ class GitCrossRestore:
                     raise ValueError
                 provider, repo, secret_id = body["provider"], body["repository"], body["secret_id"]
             target = destination(reader.source, provider, repo)
+            repo = target.repository
             if not isinstance(secret_id, str):
                 raise ValueError
             secret = self.service.get_secret(secret_id)

@@ -81,7 +81,7 @@ class Budget:
                 if used > self.max_bytes:
                     raise BackupError("cache quota exceeded")
 
-    def run(self, args, env, *, capture=False):
+    def run(self, args, env, *, capture=False, limit=None):
         self.check()
         with tempfile.TemporaryFile() as output:
             with subprocess.Popen(
@@ -106,6 +106,11 @@ class Budget:
                 if process.returncode:
                     raise BackupError(f"{args[0]} failed")
                 if capture:
+                    if limit:
+                        if output.tell() > limit:
+                            raise BackupError("Output limit exceeded")
+                        output.seek(0)
+                        return output.read(limit)
                     # Restic emits the summary last, after optional progress events.
                     output.seek(max(0, output.tell() - 65536))
                     return output.read(65536)

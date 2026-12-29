@@ -1,5 +1,6 @@
 import base64
 import http.client
+import io
 import json
 import os
 import shutil
@@ -7,6 +8,7 @@ import subprocess
 import tempfile
 import threading
 import unittest
+import zipfile
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
@@ -202,6 +204,65 @@ class AgentlessTests(unittest.TestCase):
         records = json.loads(subprocess.check_output(run + ["snapshots", "--json"], env=env))
         self.assertEqual(sum("git:other" in r["tags"] for r in records), 2)
         self.assertEqual(len(records), 3)
+
+    def recovery(self, suffix="", role="operator", method="GET", name="gh"):
+        auth = self.app.auth_service
+        cookie = "cp_session=" + auth.issue_session_token(auth.get_user(role))
+        conn = http.client.HTTPConnection(*self.address, timeout=60)
+        try:
+            conn.request(method, f"/api/v1/git-backups/{name}/snapshots{suffix}", "{}" if method == "POST" else None,
+                         {"Cookie": cookie, "Content-Type": "application/json"})
+            response = conn.getresponse()
+            data = response.read()
+            return response.status, data if data.startswith(b"PK") else json.loads(data)
+        finally:
+            conn.close()
+
+    @unittest.skipUnless(shutil.which("git") and shutil.which("restic"), "Git and Restic required")
+    def test_scoped_history_downloads_and_isolated_restore(self):
+        lane = self.app.git_backups
+        source = lane.sources["gh"][0]
+        mirror = lane.cache / (source.key + ".git")
+        checkout = self.root / "checkout"
+        checkout.mkdir()
+        env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+        def git(*args):
+            subprocess.check_output(["git", *args], cwd=checkout, env=env)
+        git("init", "-b", "main")
+        (self.root / "password").write_text("disposable")
+        subprocess.check_output(["restic", "init"], env=dict(env, **lane.destination))
+        with patch("src.control_plane.infrastructure.git_snapshot.acquire", return_value=mirror):
+            for text in ("initial", "updated"):
+                (checkout / "README").write_text(text)
+                git("add", ".")
+                git("-c", "user.name=lab", "-c", "user.email=lab@example.org", "commit", "-m", text)
+                if not mirror.exists():
+                    git("clone", "--mirror", str(checkout), str(mirror))
+                else:
+                    git("-C", str(mirror), "fetch")
+                lane._execute("gh")
+                self.assertEqual(lane.status["gh"]["state"], "success")
+        status, history = self.recovery(role="viewer")
+        self.assertEqual(status, 200)
+        latest, old = [row["id"] for row in history["items"]]
+        self.assertNotEqual(latest, old)
+        self.assertEqual(self.recovery("/latest/code", "viewer")[0], 403)
+        self.assertEqual(self.recovery("/latest/restore", "viewer", "POST")[0], 403)
+        self.assertEqual(self.recovery("/" + old + "/mirror", name="az")[0], 404)
+        for ref, text in (("latest", b"updated"), (old, b"initial")):
+            with zipfile.ZipFile(io.BytesIO(self.recovery("/" + ref + "/code")[1])) as archive:
+                self.assertEqual(archive.read("README"), text)
+                self.assertNotIn(".git/config", archive.namelist())
+            code, download = self.recovery("/" + ref + "/mirror")
+            self.assertEqual(code, 200, download if code != 200 else "")
+            with zipfile.ZipFile(io.BytesIO(download)) as archive:
+                self.assertIn("gh.git/HEAD", archive.namelist())
+        code, restored = self.recovery("/" + old + "/restore", method="POST")
+        self.assertEqual(code, 200)
+        path = lane.cache / "restored" / restored["directory"]
+        self.assertEqual(subprocess.check_output(["git", "-C", str(path), "show", "HEAD:README"]), b"initial")
+        self.assertEqual(subprocess.check_output(["git", "-C", str(mirror), "show", "HEAD:README"]), b"updated")
+        self.assertFalse(list(lane.cache.glob("export-*")))
 
     def test_bad_config(self):
         for key, value in [("max_cache_bytes", 0), ("timeout_seconds", -1),

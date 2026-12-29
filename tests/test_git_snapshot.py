@@ -3,11 +3,13 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
 from src.control_plane.infrastructure.git_mirror import GitSource, Budget, BackupError
 from src.control_plane.infrastructure.git_snapshot import snapshot, snapshot_id
+from src.control_plane.infrastructure.git_recovery import GitRecovery
 
 
 class SnapshotTests(unittest.TestCase):
@@ -69,3 +71,14 @@ class SnapshotTests(unittest.TestCase):
             run("git", "clone", str(refreshed), str(clone))
             self.assertEqual(run("git", "rev-parse", "HEAD", cwd=clone), head)
             self.assertTrue((clone / "data.bin").is_file())
+            reader = GitRecovery(source, Budget(cache, 60, 10**8), destination)
+            for kind in ("code", "mirror"):
+                with tempfile.TemporaryDirectory(dir=cache) as directory:
+                    stage = Path(directory)
+                    _, bare = reader.restore("latest", stage)
+                    with zipfile.ZipFile(reader.archive(stage, bare, "demo", kind)) as archive:
+                        if kind == "code":
+                            self.assertEqual(archive.read("data.bin"), b"real large file content")
+                        else:
+                            blobs = [n for n in archive.namelist() if n.startswith("demo.git/lfs/objects/")]
+                            self.assertEqual(archive.read(blobs[0]), b"real large file content")

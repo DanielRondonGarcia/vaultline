@@ -2,8 +2,21 @@
 
 ## Configure the Control Plane
 
-Use one Control Plane instance. Build the `control-plane` Docker target and
-set `CONTROL_PLANE_GIT_CONFIG=/etc/vaultline/git.json` on that service only.
+With the standard SQLite deployment, administrators can open **Backups Git**
+and select **Agregar repositorio** without a configuration file or a worker.
+Select an existing local or rclone Storage profile with a Restic password and
+an initialized repository accessible to the Control Plane. Git data lives
+beside the SQLite file in `<database filename>.git-backups/`. The supplied
+Compose deployment uses `/data/control_plane.db.git-backups/catalog/` and
+`/data/control_plane.db.git-backups/cache/` on the existing state volume.
+Keep this directory private and writable. The catalog is created on first
+save and the mirror cache on demand. Use a single Control Plane instance.
+
+To disable the Git service set `CONTROL_PLANE_GIT_ENABLED=false` and restart.
+An explicit `CONTROL_PLANE_GIT_CONFIG` replaces the defaults, never merges
+catalogs, and is still required in memory-only mode. To retain a custom
+catalog keep its configuration and mounts. For example, set
+`CONTROL_PLANE_GIT_CONFIG=/etc/vaultline/git.json` on the Control Plane only.
 Mount the configuration and secret files read-only. Mount a private writable
 cache and a separate durable Restic volume (local or mounted storage). Example:
 
@@ -25,8 +38,8 @@ For a **new empty** destination, run once inside the configured container:
 `restic -r /backups/git --password-file /run/secrets/restic-password init`.
 Use dedicated read-only PATs in plain text files (GitHub repository contents
 read; Azure Code read). Omit token_file only for public GitHub. Restart after
-configuration edits; credentials are reread per run. Unset the variable and
-restart to disable. This lane does not require Worker Agent, Docker socket,
+configuration edits; credentials are reread per run. Unsetting the configuration
+returns SQLite to its default catalog. This lane does not require Worker Agent, Docker socket,
 worker storage profiles or database migrations.
 
 ## Storage profiles and retention
@@ -55,9 +68,9 @@ accordingly. A retention error keeps the confirmed snapshot ID visible.
 
 ## Run and monitor
 
-### Optional administrator catalog
+### Administrator catalog with an explicit configuration file
 
-To allow administrators to manage repositories, add these fields to the
+To enable UI management alongside file-managed sources, add these fields to the
 top level of the configuration and restart the Control Plane:
 
 ```json

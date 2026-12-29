@@ -40,7 +40,7 @@ class AgentlessTests(unittest.TestCase):
         users = self.root / "users.json"
         users.write_text(json.dumps([{"username": r, "role": r, "password": "test-password"}
                                      for r in ("admin", "operator", "viewer")]))
-        with patch.dict(os.environ, {
+        self.env = {
             "CONTROL_PLANE_GIT_CONFIG": str(config),
             "CONTROL_PLANE_REPOSITORY": "memory",
             "CONTROL_PLANE_DB_PATH": str(self.root / "db"),
@@ -48,11 +48,13 @@ class AgentlessTests(unittest.TestCase):
             "CONTROL_PLANE_USERS_FILE": str(users),
             "CONTROL_PLANE_USERS_JSON": "",
             "CONTROL_PLANE_SESSION_KEY": "local-test",
-        }):
+        }
+        with patch.dict(os.environ, self.env):
             self.app = main.build_application()
         self.addCleanup(self.app.git_backups.stop)
         server = ThreadingHTTPServer(("127.0.0.1", 0), main.ControlPlaneRequestHandler)
         server.application = self.app
+        self.server = server
         self.address = server.server_address
         self.addCleanup(server.server_close)
         threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True).start()
@@ -78,6 +80,55 @@ class AgentlessTests(unittest.TestCase):
             return response.status, json.loads(response.read())
         finally:
             conn.close()
+
+    def test_clean_sqlite_catalog_without_git_config_survives_recreation(self):
+        def boot():
+            with patch.dict(os.environ, dict(self.env, CONTROL_PLANE_REPOSITORY="sqlite")):
+                os.environ.pop("CONTROL_PLANE_GIT_CONFIG", None)
+                self.server.application = self.app = main.build_application()
+            if self.app.git_backups:
+                self.addCleanup(self.app.git_backups.stop)
+
+        boot()
+        status, catalog = self.request("admin", catalog=True)
+        self.assertEqual(status, 200)
+        self.assertTrue(catalog["enabled"])
+        self.assertEqual(catalog["items"], [])
+        self.assertFalse(catalog["legacy"])
+        lane = self.app.git_backups
+        self.assertTrue(lane.catalog_path.is_relative_to(self.root.resolve()), lane.catalog_path)
+        self.assertTrue(lane.cache.is_relative_to(self.root.resolve()))
+        self.assertFalse(lane.cache.exists())
+        item = self.profile_item()
+        create = dict(item, action="create")
+        for role in ("viewer", "operator"):
+            self.assertEqual(self.request(role, catalog=True, body=create)[0], 403)
+        self.assertEqual(self.request("admin", catalog=True, body=create)[0], 200)
+        self.assertNotIn("lab-secret", lane.catalog_path.read_text())
+        lane.stop()
+        boot()
+        self.assertEqual(self.request("admin", catalog=True)[1]["items"], [item])
+        changed = dict(item, repository="org/other")
+        self.assertEqual(self.request("admin", catalog=True, body=dict(changed, action="update"))[0], 200)
+        self.assertEqual(self.request("admin", catalog=True)[1]["items"], [changed])
+
+    def test_git_opt_out_and_memory_mode_do_not_load_disk_catalog(self):
+        with patch.dict(os.environ, self.env):
+            os.environ.pop("CONTROL_PLANE_GIT_CONFIG", None)
+            self.assertIsNone(main._build_git_backups(self.app.control_plane_service))
+            os.environ.update(CONTROL_PLANE_REPOSITORY="sqlite", CONTROL_PLANE_GIT_ENABLED="false")
+            self.assertIsNone(main._build_git_backups(self.app.control_plane_service))
+
+    def test_explicit_static_git_config_stays_read_only(self):
+        config = dict(self.config)
+        del config["catalog_dir"]
+        path = Path(self.env["CONTROL_PLANE_GIT_CONFIG"])
+        path.write_text(json.dumps(config))
+        with patch.dict(os.environ, dict(self.env, CONTROL_PLANE_REPOSITORY="sqlite")):
+            self.server.application = self.app = main.build_application()
+        self.addCleanup(self.app.git_backups.stop)
+        self.assertFalse(self.request("admin", catalog=True)[1]["enabled"])
+        self.assertEqual({r["id"] for r in self.request("admin")[1]}, {"gh", "az"})
 
     def test_zero_workers_manual_cron_permissions_and_overlap(self):
         entered, release = threading.Event(), threading.Event()

@@ -218,6 +218,7 @@
       { id: "workers", label: "Workers", icon: "workers", roles: ["admin", "operator", "viewer"] },
       { id: "targets", label: "Targets", icon: "targets", roles: ["admin", "operator", "viewer"] },
       { id: "manualbackups", label: "Backups manuales", icon: "targets", roles: ["admin", "operator", "viewer"] },
+      { id: "gitbackups", label: "Backups Git", icon: "targets", roles: ["admin", "operator", "viewer"] },
       { id: "jobs", label: "Jobs", icon: "jobs", roles: ["admin", "operator", "viewer"] },
       { id: "reports", label: "Informes", icon: "reports", roles: ["admin", "operator", "viewer"] },
       { id: "storage", label: "Storage", icon: "storage", roles: ["admin", "operator"] },
@@ -670,6 +671,7 @@
     function renderTopbar() {
       const topbar = document.getElementById("topbar");
       const titles = {
+        gitbackups: "Backups Git",
         dashboard: "Dashboard", workers: "Workers", targets: "Targets", manualbackups: "Backups manuales", jobs: "Jobs", reports: "Informes",
         storage: "Storage Profiles", retention: "Retention Policies", secrets: "Secretos", users: "Usuarios", settings: "Settings",
       };
@@ -829,6 +831,7 @@
       const content = document.getElementById("content");
       content.innerHTML = "";
       const viewRenderers = {
+        gitbackups: content => renderGitBackups(content),
         dashboard: renderDashboard, workers: renderWorkers, targets: renderTargets, manualbackups: renderManualBackups, jobs: renderJobs,
         storage: renderStorage, retention: renderRetention, secrets: renderSecrets, users: renderUsers, settings: renderSettings,
         reports: renderReports,
@@ -9670,6 +9673,181 @@ docker compose up -d
         if (generation !== reportLoadGeneration || state.currentView !== "reports") return;
         region.innerHTML = `<div class="alert warning" role="alert"><strong>No se pudo generar el informe.</strong> ${escapeHtml(error.message)}</div>`;
       }
+    }
+
+    async function renderGitBackups(content) {
+      const admin = state.currentRole === "admin";
+      const canRun = admin || state.currentRole === "operator";
+      const base = "/api/v1/git-backups";
+      const zone = escapeHtml(state.schedulerTimezone || "zona del servidor");
+      content.innerHTML = `
+        <section class="git-view">
+          <div class="page-header">
+            <div><h2>Repositorios Git</h2>
+              <div class="subtitle">Copias directas desde el Control Plane · Sin workers</div>
+            </div>
+            <div class="git-actions">
+              <button class="btn secondary" id="gitRefresh">Actualizar</button>
+              ${admin ? '<button class="btn primary" id="gitAdd" hidden>+ Agregar repositorio</button>' : ""}
+            </div>
+          </div>
+          <div id="gitNote" class="helper"></div>
+          <div id="gitEditor"></div>
+          <div class="git-fields">
+            <div class="field"><label for="gitSearch">Buscar repositorio o ID</label>
+              <input type="search" id="gitSearch" placeholder="Organización, proyecto o repositorio"></div>
+            <div class="field"><label for="gitFilter">Proveedor</label>
+              <select id="gitFilter"><option value="">Todos</option><option value="github">GitHub</option><option value="azure">Azure DevOps</option></select></div>
+          </div>
+          <div class="helper" id="gitMessage" role="status">Cargando repositorios…</div>
+          <div class="git-grid" id="gitList"></div>
+        </section>`;
+      const root = content.querySelector(".git-view");
+      const el = id => root.querySelector("#git" + id);
+      const message = text => { el("Message").textContent = text; };
+      const labels = {idle: "Sin ejecutar", queued: "En cola", running: "En curso", success: "Completado", failed: "Fallido"};
+      let rows = [], catalog = {items: [], credentials: []}, timer, revision = 0, saving = false;
+      const active = row => ["queued", "running"].includes(row.state);
+      const managed = id => catalog.items.find(item => item.id === id);
+      const button = (action, label, disabled) =>
+        `<button type="button" class="btn sm ${action === "delete" ? "danger" : "secondary"}" data-git="${action}" ${disabled ? "disabled" : ""}>${label}</button>`;
+
+      function draw() {
+        const term = el("Search").value.trim().toLowerCase();
+        const provider = el("Filter").value;
+        const filtered = rows.filter(row => (!provider || provider === row.provider)
+          && (row.repository + " " + row.id).toLowerCase().includes(term));
+        el("List").innerHTML = filtered.map(row => {
+          const busy = saving || active(row);
+          const edit = admin && managed(row.id);
+          const color = row.state === "success" ? "ok" : row.state === "failed" ? "danger" : "";
+          return `<article class="card" data-source="${escapeHtml(row.id)}">
+            <div class="git-line"><span class="eyebrow">${row.provider === "azure" ? "Azure DevOps" : "GitHub"}</span>
+              <span class="pill ${color}">${labels[row.state] || "Desconocido"}</span></div>
+            <div class="title">${escapeHtml(row.repository)}</div>
+            <div class="meta">ID: ${escapeHtml(row.id)}${admin && !edit ? " · Definido por el servidor" : ""}</div>
+            <div class="support">${row.cron ? `<code>${escapeHtml(row.cron)}</code> · ${zone}` : "Ejecución manual"}</div>
+            <div class="meta">Última actividad: ${escapeHtml(fmtDate(row.updated_at))}</div>
+            ${row.snapshot_id ? `<details><summary>Ver ID de la copia</summary><code>${escapeHtml(row.snapshot_id)}</code></details>` : ""}
+            ${row.error ? `<div role="alert">${escapeHtml(row.error)}</div>` : ""}
+            ${canRun ? `<div class="actions">${button("run", "Ejecutar", busy)}
+              ${edit ? button("edit", "Editar", busy) + button("delete", "Quitar", busy) : ""}</div>` : ""}
+          </article>`;
+        }).join("") || (rows.length ? "No hay coincidencias." : "No hay repositorios configurados.");
+      }
+
+      async function refresh(loadCatalog = true, notice = "") {
+        clearTimeout(timer);
+        const current = ++revision;
+        try {
+          const [items, config] = await Promise.all([apiGet(base), admin && loadCatalog ? apiGet(base + "/catalog") : catalog]);
+          if (!root.isConnected || current !== revision) return;
+          rows = items;
+          catalog = config;
+          if (admin) {
+            el("Add").hidden = !catalog.enabled;
+            el("Note").textContent = catalog.enabled ? "" :
+              "Para agregar repositorios, configura catalog_dir en CONTROL_PLANE_GIT_CONFIG y reinicia el Control Plane.";
+          }
+          draw();
+          message(notice || `${rows.length} repositorios · ${rows.filter(active).length} en cola o en curso`);
+          if (rows.some(active)) {
+            const poll = () => {
+              if (!root.isConnected || current !== revision) return;
+              if (document.hidden) timer = setTimeout(poll, 3000);
+              else refresh(false);
+            };
+            timer = setTimeout(poll, 3000);
+          }
+        } catch {
+          if (current === revision) message("No se pudo actualizar el catálogo. Pulsa Actualizar para reintentar.");
+        }
+      }
+
+      async function send(path, body, notice) {
+        if (saving) return;
+        saving = true;
+        el("Refresh").disabled = true;
+        if (admin) el("Add").disabled = true;
+        ++revision;
+        clearTimeout(timer);
+        draw();
+        if (el("Save")) el("Save").disabled = true;
+        try {
+          await apiPost(base + path, body);
+          if (path === "/catalog") el("Editor").replaceChildren();
+        } catch (error) {
+          notice = error.status === 409 ? "Origen ocupado, ID duplicado o catálogo lleno. Actualiza antes de reintentar."
+            : error.status === 400 ? "Revisa el ID, el repositorio, la credencial y los cinco campos cron."
+            : "No se pudo confirmar la operación. Comprueba el estado antes de reintentar.";
+        } finally {
+          saving = false;
+          el("Refresh").disabled = false;
+          if (admin) el("Add").disabled = false;
+          if (el("Save")) el("Save").disabled = false;
+          if (root.isConnected) await refresh(true, notice);
+        }
+      }
+
+      function editor(item = {}) {
+        const editing = Boolean(item.id);
+        el("Editor").innerHTML = `
+          <form class="card" id="gitForm">
+            <strong>${editing ? "Editar repositorio" : "Nuevo repositorio"}</strong>
+            <div class="git-fields">
+              <div class="field"><label for="gitId">ID único</label><input id="gitId" required maxlength="64" pattern="[a-zA-Z0-9_\\-]+" ${editing ? "readonly" : ""} placeholder="equipo-api"></div>
+              <div class="field"><label for="gitProvider">Proveedor</label><select id="gitProvider"><option value="github">GitHub</option><option value="azure">Azure DevOps</option></select></div>
+              <div class="field"><label for="gitRepository">Repositorio</label><input id="gitRepository" required aria-describedby="gitHint"><span class="hint" id="gitHint"></span></div>
+              <div class="field"><label for="gitCredential">Credencial de lectura</label><select id="gitCredential"></select></div>
+              <div class="field"><label for="gitCron">Programación cron · ${zone}</label><input id="gitCron" maxlength="128" placeholder="0 2 * * *"><span class="hint">En blanco para ejecución manual.</span></div>
+            </div>
+            <div class="actions"><button class="btn primary" id="gitSave">Guardar</button><button type="button" class="btn secondary" id="gitCancel">Cancelar</button></div>
+          </form>`;
+        el("Id").value = item.id || "";
+        el("Provider").value = item.provider || "github";
+        el("Repository").value = item.repository || "";
+        el("Cron").value = item.cron || "";
+        function providerChanged() {
+          const provider = el("Provider").value;
+          const azure = provider === "azure";
+          el("Hint").textContent = azure ? "organización/proyecto/repositorio" : "propietario/repositorio";
+          const select = el("Credential");
+          select.required = azure;
+          select.replaceChildren(new Option(azure ? "Selecciona un alias de Azure" : "Sin token · GitHub público", ""));
+          for (const entry of catalog.credentials) {
+            if (entry.provider === provider) select.add(new Option(entry.alias, entry.alias));
+          }
+          if (azure && select.length === 1) select.options[0].text = "Falta configurar un alias de Azure";
+        }
+        el("Provider").onchange = providerChanged;
+        providerChanged();
+        el("Credential").value = item.credential || "";
+        el("Cancel").onclick = () => el("Editor").replaceChildren();
+        el("Form").onsubmit = event => {
+          event.preventDefault();
+          send("/catalog", {action: editing ? "update" : "create", id: el("Id").value,
+            repository: el("Repository").value.trim(), provider: el("Provider").value,
+            credential: el("Credential").value, cron: el("Cron").value.trim() || null}, "Repositorio guardado.");
+        };
+        el(editing ? "Repository" : "Id").focus();
+      }
+
+      el("Search").oninput = draw;
+      el("Filter").onchange = draw;
+      el("Refresh").onclick = () => refresh();
+      if (admin) el("Add").onclick = () => editor();
+      el("List").onclick = event => {
+        const target = event.target.closest("[data-git]");
+        if (!target || target.disabled || saving) return;
+        const id = target.closest("[data-source]").dataset.source;
+        if (target.dataset.git === "run" && canRun) send("/" + encodeURIComponent(id) + "/run", {}, "Ejecución solicitada.");
+        if (!admin || !managed(id)) return;
+        if (target.dataset.git === "edit") editor(managed(id));
+        if (target.dataset.git === "delete" && confirm(`¿Quitar ${id} del catálogo? Las copias existentes se conservarán.`)) {
+          send("/catalog", {action: "delete", id}, "Repositorio retirado. Las copias se conservaron.");
+        }
+      };
+      await refresh();
     }
 
     function renderReports(content) {

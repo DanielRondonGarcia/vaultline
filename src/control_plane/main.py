@@ -2654,11 +2654,29 @@ def _legacy_effective_repository_resolver(control_plane_service):
     return resolve
 
 
+def _build_git_backups(service):
+    if not _env_flag("CONTROL_PLANE_GIT_ENABLED", default=True):
+        return None
+    config = os.environ.get("CONTROL_PLANE_GIT_CONFIG")
+    if config:
+        # Explicit deployments retain their sources, aliases and catalog policy.
+        return GitBackups.load(config, service)
+    if _repository_mode() == "memory":
+        return None
+    database = Path(_sqlite_database_path()).resolve()
+    state = database.with_name(database.name + ".git-backups")
+    return GitBackups({
+        "catalog_dir": str(state / "catalog"),
+        "cache": str(state / "cache"),
+        "sources": [],
+    }, service)
+
+
 def build_application() -> ControlPlaneApplication:
     control_plane_service = _build_service()
     scheduler_interval = int(os.environ.get("SCHEDULER_INTERVAL_SECONDS", "60"))
     scheduler_timezone = os.environ.get(SCHEDULER_TIMEZONE_ENV, DEFAULT_SCHEDULER_TIMEZONE)
-    git_backups = GitBackups.load(os.environ.get("CONTROL_PLANE_GIT_CONFIG"), control_plane_service)
+    git_backups = _build_git_backups(control_plane_service)
     scheduler = SchedulerService(
         control_plane_service,
         git_backups=git_backups,

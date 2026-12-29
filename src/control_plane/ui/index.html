@@ -9755,8 +9755,11 @@ docker compose up -d
           catalog = config;
           if (admin) {
             el("Add").hidden = !catalog.enabled;
-            el("Note").textContent = catalog.enabled ? "" :
-              "Para agregar repositorios, configura catalog_dir en CONTROL_PLANE_GIT_CONFIG y reinicia el Control Plane.";
+            el("Note").textContent = !catalog.enabled
+              ? "Catálogo no disponible. Revisa si Git está deshabilitado, si usas el modo en memoria o si tu archivo de configuración omite catalog_dir."
+              : !catalog.legacy && !catalog.storage_profiles?.length
+                ? "Antes de guardar un repositorio, configura un destino local o rclone en Storage con un repositorio Restic inicializado."
+                : "";
           }
           draw();
           message(notice || `${rows.length} repositorios · ${rows.filter(active).length} en cola o en curso`);

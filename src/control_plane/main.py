@@ -15,6 +15,7 @@ from urllib.parse import parse_qs, urlparse
 from uuid import uuid4
 
 from src.control_plane.application.services.git_backups import GitBackups
+from src.control_plane.infrastructure.git_mirror import BackupError as GitBackupError
 from src.control_plane.git_recovery_http import git_recovery
 from src.control_plane.application.services.git_cross_restore import cross_restore_http
 
@@ -1743,6 +1744,21 @@ class ControlPlaneRequestHandler(ManualBackupTransferHTTPMixin, ManualBackupDown
                     storage = parse_qs(urlparse(self.path).query).get("storage", ["current"])[0]
                     return cross_restore_http(self, parts, storage, body)
                 return git_recovery(self, parts)
+            if path == "/api/v1/git-backups/check":
+                if not self._require_auth(ROLE_ADMIN, api_mode=True):
+                    return
+                lane = self.server.application.git_backups
+                if not lane or not lane.catalog_path:
+                    return self._write_json(409, {"error": "Git catalog unavailable"})
+                try:
+                    result = lane.check_connection(body)
+                except BlockingIOError:
+                    return self._write_json(409, {"error": "Git busy"})
+                except ValueError:
+                    return self._write_json(400, {"error": "Invalid Git repository or credential"})
+                except (GitBackupError, OSError, RuntimeError):
+                    return self._write_json(502, {"error": "Git read check failed"})
+                return self._write_json(200, result)
             if path == "/api/v1/git-backups/catalog":
                 if not self._require_auth(ROLE_ADMIN, api_mode=True):
                     return

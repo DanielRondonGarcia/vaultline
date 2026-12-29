@@ -64,6 +64,7 @@ BACKUP_AUDIT_MATRIX_COLUMNS: Tuple[str, ...] = (
     "storage_backend_type",
     "storage_profile_name",
     "path_storage",
+    "entra_requesters",
 )
 
 BACKUP_AUDIT_XLSX_HEADERS: Tuple[str, ...] = (
@@ -102,6 +103,7 @@ BACKUP_AUDIT_XLSX_HEADERS: Tuple[str, ...] = (
     "Backend de almacenamiento",
     "Perfil de almacenamiento",
     "Ruta de almacenamiento",
+    "Solicitantes de Entra",
 )
 
 _CONTENT_TYPES: Dict[str, str] = {
@@ -167,6 +169,7 @@ def _flatten_target(row: Dict[str, Any]) -> list:
         location.get("backend_type"),
         location.get("storage_profile_name"),
         location.get("path_storage"),
+        "; ".join(row.get("entra_requesters") or []),
     ]
 
 
@@ -366,7 +369,7 @@ def export_backup_audit_xlsx(report: Dict[str, Any]) -> bytes:
 
     column_widths = (
         20, 28, 22, 24, 15, 17, 14, 11, 34, 28, 22, 24, 12, 13, 12, 13, 14, 13,
-        10, 12, 13, 13, 11, 11, 15, 15, 25, 23, 22, 25, 20, 24, 19, 24, 34,
+        10, 12, 13, 13, 11, 11, 15, 15, 25, 23, 22, 25, 20, 24, 19, 24, 34, 44,
     )
     for column_index, (column_name, width) in enumerate(zip(BACKUP_AUDIT_MATRIX_COLUMNS, column_widths), start=1):
         matrix.column_dimensions[get_column_letter(column_index)].width = width
@@ -745,6 +748,7 @@ def _pdf_row_values(row: Dict[str, Any]) -> list[list[str]]:
             f"ID: {row.get('target_id') or 'no disponible'}",
             f"{row.get('runtime_type') or 'no disponible'} | {row.get('backup_strategy') or 'no disponible'}",
             f"Modo: {row.get('backup_mode') or 'no disponible'} | {enabled_text}",
+            *(row.get("entra_requesters") or []),
         ],
         [str(server.get("name") or "No disponible"), f"Host: {server.get('host') or 'no disponible'}"],
         [
@@ -777,8 +781,12 @@ def _pdf_layout_row(row: Dict[str, Any], column_widths: Tuple[float, ...]) -> Di
         [line for raw_line in raw_cell for line in _pdf_wrap_text(raw_line, width - 12, font_size)]
         for raw_cell, width in zip(raw_cells, column_widths)
     ]
-    max_lines = max((len(lines) for lines in cell_lines), default=1)
-    return {"cells": cell_lines, "height": max(36.0, 12.0 + max_lines * 8.2)}
+    return _pdf_row_fragment(cell_lines)
+
+
+def _pdf_row_fragment(cells):
+    max_lines = max((len(lines) for lines in cells), default=1)
+    return {"cells": cells, "height": max(36.0, 12.0 + max_lines * 8.2)}
 
 
 def _pdf_draw_table_header(commands, x, top, column_widths, labels, colors, height=28.0):
@@ -881,6 +889,19 @@ def export_backup_audit_pdf(report: Dict[str, Any]) -> bytes:
             pages.append(current_page)
             used_height = 0.0
             capacity = later_capacity
+        # A single target can have more requesters than fit on a full page.
+        service = layout["cells"][0][0]
+        while layout["height"] > capacity:
+            limit = int((capacity - 12.0) / 8.2)
+            cells = layout["cells"]
+            current_page["rows"].append(_pdf_row_fragment([lines[:limit] for lines in cells]))
+            remaining = [lines[limit:] for lines in cells]
+            remaining[0][:0] = [service, "(continuación)"]
+            layout = _pdf_row_fragment(remaining)
+            current_page = {"first": False, "rows": []}
+            pages.append(current_page)
+            capacity = later_capacity
+            used_height = 0.0
         current_page["rows"].append(layout)
         used_height += layout["height"]
 

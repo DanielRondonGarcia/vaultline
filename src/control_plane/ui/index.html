@@ -677,7 +677,10 @@
         <div class="page-title">${escapeHtml(titles[state.currentView] || "")}</div>
         <div class="spacer"></div>
         <div class="user-chip">
-          <span class="name">${escapeHtml(state.currentUser || "")}</span>
+          <span class="user-profile">
+            <span class="name">${escapeHtml(state.displayName || state.userEmail || state.currentUser || "")}</span>
+            ${state.userEmail && state.displayName && state.displayName !== state.userEmail ? `<span>${escapeHtml(state.userEmail)}</span>` : ""}
+          </span>
           <span class="pill muted">${escapeHtml(state.currentRole || "")}</span>
         </div>
       `;
@@ -7662,7 +7665,9 @@ docker compose up -d
      function renderJobDetailSummary(job, root) {
        const summary = root ? root.querySelector("[data-job-detail-summary]") : null;
        if (!summary) return;
-       summary.innerHTML = `${renderJobLeaseDiagnostics(job)}${renderJobProgress(job)}${renderJobStorageContext(job)}${renderRestoreOwnershipEvidence(job)}`;
+       const requester = job.requested_by?.startsWith("Entra: ")
+         ? `<div class="helper">Solicitado por ${escapeHtml(job.requested_by)}</div>` : "";
+       summary.innerHTML = `${requester}${renderJobLeaseDiagnostics(job)}${renderJobProgress(job)}${renderJobStorageContext(job)}${renderRestoreOwnershipEvidence(job)}`;
      }
 
     function renderTargetJobLogsInto(job, root) {
@@ -9410,7 +9415,7 @@ docker compose up -d
         const size = row.backup_size || {};
         const location = row.storage_location || {};
         return normalize([
-          row.target_id, row.service, server.name, server.host,
+          row.target_id, row.service, server.name, server.host, ...(row.entra_requesters || []),
           schedule.cron_expression, schedule.source,
           retention.name, retention.keep_last, retention.keep_hourly, retention.keep_daily,
           retention.keep_weekly, retention.keep_monthly, retention.keep_yearly,
@@ -9529,7 +9534,7 @@ docker compose up -d
         return `<div class="mono">${escapeHtml(valueText)}</div><div class="helper">${escapeHtml(coverageText)}</div>`;
       };
       return `<tr data-report-target-id="${escapeHtml(row.target_id)}">
-        <td>${orDash(row.service)}</td>
+        <td>${orDash(row.service)}${(row.entra_requesters || []).map(actor => `<div class="helper">${escapeHtml(actor)}</div>`).join("")}</td>
         <td>${orDash(server.name)}${server.host ? `<div class="helper mono">${escapeHtml(server.host)}</div>` : ""}</td>
         <td><div>${escapeHtml(scheduleText)}</div>${cronDetails}${timezoneDetails}</td>
         <td>${orDash(retention.name)}${hasRetention ? `<div class="helper mono">${escapeHtml(retentionValues.join(" · "))}</div>` : ""}</td>
@@ -10677,13 +10682,13 @@ docker compose up -d
               <small class="entra-preview" hidden></small>
               <ol start="3">
                 <li>Copia los dos ID de <strong>Información general</strong>. En <strong>Certificados y secretos</strong>, crea un secreto y pega su <strong>valor</strong>, no su ID.</li>
-                <li>En <strong>Roles de aplicación</strong>, crea los tres roles de abajo para usuarios y grupos. En <strong>Aplicaciones empresariales → Vaultline → Usuarios y grupos</strong>, asigna un solo rol a cada usuario o grupo.</li>
+                <li>En <strong>Roles de aplicación</strong>, crea los tres roles de abajo para usuarios y grupos. En <strong>Aplicaciones empresariales → Vaultline → Usuarios y grupos</strong>, asigna los roles correspondientes.</li>
                 <li>Activa SSO, guarda y prueba el acceso en una ventana privada sin cerrar tu sesión local.</li>
               </ol>
             </div>
           </div>
           <h3>Roles de aplicación de Entra</h3>
-          <div class="helper">Copia cada nombre en el campo <strong>Valor</strong> de Entra. Respeta las mayúsculas. Vaultline solo permite el acceso con un único perfil reconocido.</div>
+          <div class="helper">Copia cada nombre en el campo <strong>Valor</strong> de Entra. Respeta las mayúsculas. Si hay varios roles, se aplica el de mayor privilegio: <strong>Administrador → Operador → Lector</strong>. Sin un rol reconocido, se deniega el acceso.</div>
           <div class="entra-profiles">${profiles.map(([, label, sample, help]) => `
             <div class="settings-card">
               <h3>${label}</h3><div class="helper">${help}</div>
@@ -11713,6 +11718,8 @@ docker compose up -d
       try {
         const me = await apiGet("/api/v1/auth/me");
         state.currentUser = me.username;
+        state.displayName = me.display_name;
+        state.userEmail = me.email;
         state.currentRole = me.role;
         if (me.must_change_password) { window.location.href = "/change-password"; return; }
         await refreshAll();

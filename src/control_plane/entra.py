@@ -1,6 +1,7 @@
 """Optional, single-tenant Microsoft Entra authorization-code flow."""
 import base64
 import hashlib
+import logging
 import os
 import re
 import secrets
@@ -16,6 +17,35 @@ import requests
 ROOT = "/api/v1/auth/entra"
 FLOW_COOKIE = "__Host-vl-flow"
 APP_ROLES = {"Vaultline.Reader": "viewer", "Vaultline.Operator": "operator", "Vaultline.Admin": "admin"}
+
+
+class _EntraFailure(ValueError):
+    """Only fixed internal stage names may be passed here."""
+
+
+def _profile(claims):
+    """Display data only. Authorization and ownership always use tenant + oid."""
+    def text(key):
+        value = claims.get(key)
+        if not isinstance(value, str):
+            return ""
+        return " ".join("".join(c if c.isprintable() else " " for c in value).split())
+
+    for key in ("email", "preferred_username", "upn"):
+        email = text(key)
+        if len(email) <= 254 and re.fullmatch(r"[^@\s<>]+@[^@\s<>]+", email):
+            break
+    else:
+        email = ""
+    return {"display_name": text("name")[:120], "email": email}
+
+
+def entra_requester(session):
+    if not session or session.get("provider") != "entra":
+        return ""
+    name, email = session.get("display_name"), session.get("email")
+    label = f"{name} <{email}>" if name and email and name != email else name or email or session["username"]
+    return "Entra: " + label
 
 
 def is_local_http(origin):
@@ -80,39 +110,49 @@ class Entra:
     def complete(self, binding, query, users):
         args = parse_qs(query, max_num_fields=16)
         if "error" in args or len(args.get("code", [])) != 1:
-            raise ValueError
+            raise _EntraFailure("authorization")
         with self.lock:
-            expiry, (state, nonce, verifier) = self.pending.pop(binding)
+            pending = self.pending.pop(binding, None)
+        if not pending:
+            raise _EntraFailure("flow_expired_or_consumed")
+        expiry, (state, nonce, verifier) = pending
         if expiry <= time.time() or args.get("state") != [state]:
-            raise ValueError
+            raise _EntraFailure("state")
         token = requests.post(self.authority + "/oauth2/v2.0/token", timeout=10, allow_redirects=False,
                               data=dict(client_id=self.client, client_secret=self.secret, code=args["code"][0],
                                         redirect_uri=self.redirect, grant_type="authorization_code", code_verifier=verifier))
         if token.status_code != 200:
-            raise ValueError
+            raise _EntraFailure("token_exchange")
         raw = token.json()["id_token"]
         kid = jwt.get_unverified_header(raw)["kid"]
         keys = requests.get(self.authority + "/discovery/v2.0/keys", timeout=10, allow_redirects=False)
         if keys.status_code != 200 or not isinstance(kid, str) or not kid:
-            raise ValueError
+            raise _EntraFailure("signing_keys")
         issuer = self.authority + "/v2.0"
-        key, = [k for k in keys.json()["keys"] if k.get("kid") == kid and k.get("use") == "sig"
+        candidates = [k for k in keys.json()["keys"] if k.get("kid") == kid and k.get("use") == "sig"
                 and k.get("kty") == "RSA" and k.get("issuer", issuer).replace("{tenantid}", self.tenant) == issuer]
+        if len(candidates) != 1:
+            raise _EntraFailure("signing_key_selection")
+        key = candidates[0]
         claims = jwt.decode(raw, jwt.PyJWK.from_dict(key, algorithm="RS256").key, algorithms=["RS256"],
                             issuer=issuer, audience=self.client,
                             options={"strict_aud": True, "require": ["exp", "nbf", "iat", "sub"]})
         roles = claims.get("roles", [])
-        if (claims["tid"] != self.tenant or claims["ver"] != "2.0" or claims["nonce"] != nonce
+        if (claims.get("tid") != self.tenant or claims.get("ver") != "2.0" or claims.get("nonce") != nonce
                 or not claims["sub"] or not isinstance(roles, list) or not all(isinstance(r, str) for r in roles)):
-            raise ValueError
+            raise _EntraFailure("claims")
         matched = {APP_ROLES[r] for r in roles if r in APP_ROLES}
-        role, = matched
+        if not matched:
+            raise _EntraFailure("no_matching_role")
+        # AuthService imports Entra; defer the import to reuse its permission hierarchy.
+        from src.control_plane.auth import ROLE_ORDER
+        role = max(matched, key=ROLE_ORDER.__getitem__)
         username = f"entra:{self.tenant}:{UUID(claims['oid'])}"
         if username in users:
-            raise ValueError
+            raise _EntraFailure("identity_conflict")
         session = "entra-" + secrets.token_urlsafe(32)
         self._store(self.sessions, session, min(claims["exp"], time.time() + self.ttl),
-                    dict(username=username, role=role, must_change_password=False, provider="entra"))
+                    dict(username=username, role=role, must_change_password=False, provider="entra", **_profile(claims)))
         return session
 
     def lookup(self, token, users):
@@ -141,11 +181,16 @@ def handle_entra(handler, path, head_only):
             location, binding = provider.start()
         else:
             cookie = SimpleCookie(handler.headers.get("Cookie", ""))
+            if FLOW_COOKIE not in cookie:
+                raise _EntraFailure("flow_cookie")
             session = provider.complete(cookie[FLOW_COOKIE].value, urlsplit(handler.path).query, auth.users)
+            handler._log_identity = provider.lookup(session, auth.users)
             location = "/"
-    except Exception:
-        # Never send or log provider responses, callback parameters or HTTP exceptions.
-        pass
+    except Exception as exc:
+        # Never log provider responses, callback parameters or exception messages.
+        session = None
+        stage = exc.args[0] if isinstance(exc, _EntraFailure) else "unexpected"
+        logging.getLogger(__name__).warning("Entra sign-in failed stage=%s type=%s", stage, type(exc).__name__)
     handler.send_response(303)
     handler.send_header("Location", location)
     handler.send_header("Cache-Control", "no-store")

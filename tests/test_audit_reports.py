@@ -84,6 +84,16 @@ class BackupAuditReportTests(unittest.TestCase):
             settings_repository=InMemorySettingsRepository(),
         )
 
+    def test_report_shows_distinct_entra_requesters(self):
+        repository = InMemoryJobRepository()
+        for index, actor in enumerate(["Entra: Ana <ana@example.org>", "Entra: Ana <ana@example.org>", "ui"]):
+            job = self._job(str(index), datetime(2026, 3, 8, 12))
+            job.requested_by = actor
+            repository.save(job)
+        report = self._service(repository).backup_audit_report("2026-03-08", "2026-03-08", "UTC")
+        row = next(r for r in report["matrix"] if r["target_id"] == "target-a")
+        self.assertEqual(row["entra_requesters"], ["Entra: Ana <ana@example.org>"])
+
     def test_report_uses_inclusive_scheduler_dates_and_completed_backup_percentages(self):
         repository = InMemoryJobRepository()
         start = datetime(2026, 3, 8, 5, 0, 0)

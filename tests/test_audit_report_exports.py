@@ -146,6 +146,7 @@ class BackupAuditJsonExportTests(unittest.TestCase):
 class BackupAuditCsvExportTests(unittest.TestCase):
     def test_csv_has_header_and_one_row_per_target_with_safe_fields_and_size_coverage(self):
         report = _sample_report()
+        report["matrix"][0]["entra_requesters"] = ["Entra: Ana <ana@example.org>"]
         text = export_backup_audit_csv(report).decode("utf-8")
         rows = list(csv.reader(io.StringIO(text)))
         self.assertEqual(rows[0], list(BACKUP_AUDIT_MATRIX_COLUMNS))
@@ -155,6 +156,7 @@ class BackupAuditCsvExportTests(unittest.TestCase):
         self.assertIn("server-a", data_row)
         self.assertIn("prod-s3", data_row)
         self.assertIn("svc/backups", data_row)
+        self.assertIn("Entra: Ana <ana@example.org>", data_row)
         # both size metrics and their coverage counts are exposed as columns
         self.assertIn("2048", data_row)
         self.assertIn("1024", data_row)
@@ -194,6 +196,7 @@ class BackupAuditXlsxExportTests(unittest.TestCase):
                 "Porcentaje de éxito", "Porcentaje de fallos", "Bytes de origen procesados", "Bytes agregados al backend",
                 "Trabajos con bytes procesados", "Trabajos sin bytes procesados", "Trabajos con bytes agregados",
                 "Trabajos sin bytes agregados", "Backend de almacenamiento", "Perfil de almacenamiento", "Ruta de almacenamiento",
+                "Solicitantes de Entra",
             ),
         )
 
@@ -220,12 +223,22 @@ class BackupAuditXlsxExportTests(unittest.TestCase):
         matrix = workbook["Matriz de respaldos"]
         table = matrix.tables.get("BackupAuditMatrix")
         self.assertIsNotNone(table)
-        self.assertEqual(table.ref, f"A1:AI{matrix.max_row}")
+        self.assertEqual(table.ref, f"A1:AJ{matrix.max_row}")
         self.assertEqual(table.autoFilter.ref, table.ref)
         self.assertEqual(table.tableStyleInfo.name, "TableStyleMedium2")
 
 
 class BackupAuditPdfExportTests(unittest.TestCase):
+    def test_pdf_paginates_long_requester_lists(self):
+        report = _sample_report()
+        report["matrix"][0]["entra_requesters"] = [
+            f"Entra: Operator{i:02} <backup.operator{i:02}@example.org>" for i in range(40)
+        ]
+        body = export_backup_audit_pdf(report)
+        self.assertGreater(body.count(b"/Type /Page "), 1)
+        for i in range(40):
+            self.assertIn(f"Operator{i:02}".encode(), body)
+
     def test_pdf_is_valid_pdf_containing_spanish_report_text(self):
         report = _sample_report()
         body = export_backup_audit_pdf(report)
@@ -330,7 +343,7 @@ class BackupAuditSpreadsheetInjectionTests(unittest.TestCase):
         matrix = wb["Matriz de respaldos"]
         self.assertEqual(matrix.freeze_panes, "D2")
         table = matrix.tables["BackupAuditMatrix"]
-        self.assertEqual(table.ref, f"A1:AI{matrix.max_row}")
+        self.assertEqual(table.ref, f"A1:AJ{matrix.max_row}")
         self.assertEqual(table.autoFilter.ref, table.ref)
         self.assertEqual(table.tableStyleInfo.name, "TableStyleMedium2")
         self.assertGreaterEqual(matrix.column_dimensions["B"].width, 20)

@@ -92,6 +92,7 @@ class EntraTests(unittest.TestCase):
         cookie = "cp_session=" + result.cookies["cp_session"]
         me = self.get("/api/v1/auth/me", cookie).json()
         self.assertEqual(me["role"], "operator")
+        self.assertFalse(me.get("email"))
         self.assertNotEqual(me["username"], "rescue")
         target = SimpleNamespace(allowed_roles=None, allowed_usernames=["rescue"])
         self.assertFalse(ManualBackupTargetService._is_member(target, me["username"], me["role"]))
@@ -100,6 +101,30 @@ class EntraTests(unittest.TestCase):
         self.assertEqual(self.get("/api/v1/admin/users", cookie).status_code, 403)
         requests.post(self.base + "/api/v1/auth/logout", headers={"Cookie": cookie}, json={}, timeout=5)
         self.assertEqual(self.get("/api/v1/auth/me", cookie).status_code, 401)
+
+    def test_entra_profile_in_session_logs_and_job_request(self):
+        service = self.server.application.control_plane_service = Mock()
+        service.public_job_view.return_value = {"id": "job"}
+        with patch("src.control_plane.main.logger.info") as logs:
+            result = self.login(name="Ana\r\nPérez", email="ana@example.org")
+            cookie = "cp_session=" + result.cookies["cp_session"]
+            me = self.get("/api/v1/auth/me", cookie).json()
+            self.assertEqual(me["username"], f"entra:{TENANT}:{USER}")
+            self.assertEqual(me["display_name"], "Ana Pérez")
+            self.assertEqual(me["email"], "ana@example.org")
+            response = requests.post(self.base + "/api/v1/workers/worker-a/jobs",
+                                     headers={"Cookie": cookie}, json={"command": "backup.run", "requested_by": "fake"}, timeout=5)
+            self.assertEqual(response.status_code, 202)
+        self.assertEqual(service.dispatch_job.call_args.kwargs["requested_by"], "Entra: Ana Pérez <ana@example.org>")
+        self.assertIn("ana@example.org", str(logs.call_args_list))
+        self.assertIn("Ana Pérez", str(logs.call_args_list))
+        self.assertNotIn("sensitive-code", str(logs.call_args_list))
+
+    def test_entra_profile_falls_back_to_email_shaped_login(self):
+        result = self.login(preferred_username="ana@example.org", name=None)
+        me = self.get("/api/v1/auth/me", "cp_session=" + result.cookies["cp_session"]).json()
+        self.assertEqual(me["email"], "ana@example.org")
+        self.assertEqual(me["username"], f"entra:{TENANT}:{USER}")
 
     def test_parser_error_redacts_callback_before_path_is_set(self):
         with patch("src.control_plane.main.logger.info") as logs:
@@ -191,17 +216,42 @@ class EntraTests(unittest.TestCase):
 
     def test_wrong_state_never_exchanges_code(self):
         start = self.get(ROOT + "/login")
+        self.assertEqual(parse_qs(urlsplit(start.headers["Location"]).query)["scope"], ["openid profile"])
         cookie = start.headers["Set-Cookie"].split(";")[0]
-        with patch("src.control_plane.entra.requests") as provider:
+        with patch("src.control_plane.entra.requests") as provider, self.assertLogs("src.control_plane.entra", level="WARNING") as captured:
             result = self.get(ROOT + "/callback?code=test&state=wrong", cookie)
             self.assertEqual(result.headers["Location"], "/login?entra=failed")
             provider.post.assert_not_called()
+        self.assertIn("stage=state", captured.output[0])
+        self.assertNotIn("code=test", str(captured.output))
+        self.assertNotIn(cookie, str(captured.output))
 
-    def test_roles_and_ambiguous_mapping(self):
+    def test_callback_logs_unrecognized_roles_without_claims(self):
+        with self.assertLogs("src.control_plane.entra", level="WARNING") as captured:
+            result = self.login(roles=["Other.Admin"], email="private@example.org")
+        self.assertNotIn("cp_session", result.cookies)
+        self.assertIn("stage=no_matching_role", str(captured.output))
+        for sensitive in ("private@example.org", "sensitive-code", "Other.Admin", USER):
+            self.assertNotIn(sensitive, str(captured.output))
+
+    def test_single_roles(self):
         for value, role in (("Vaultline.Reader", "viewer"), ("Vaultline.Operator", "operator"), ("Vaultline.Admin", "admin")):
             cookie = "cp_session=" + self.login(roles=[value], hasgroups=True).cookies["cp_session"]
             self.assertEqual(self.get("/api/v1/auth/me", cookie).json()["role"], role)
-        self.assertNotIn("cp_session", self.login(roles=["Vaultline.Admin", "Vaultline.Reader"]).cookies)
+
+    def test_highest_recognized_role_wins(self):
+        reader, operator, admin = "Vaultline.Reader", "Vaultline.Operator", "Vaultline.Admin"
+        for roles, expected in (
+            ([admin, reader], "admin"), ([reader, admin], "admin"),
+            ([operator, admin, reader], "admin"), ([admin, operator], "admin"),
+            ([reader, operator], "operator"), ([operator, reader], "operator"),
+            (["Other.Admin", reader, reader], "viewer"),
+        ):
+            with self.subTest(roles=roles):
+                response = self.login(roles=roles)
+                self.assertEqual(response.headers["Location"], "/")
+                cookie = "cp_session=" + response.cookies["cp_session"]
+                self.assertEqual(self.get("/api/v1/auth/me", cookie).json()["role"], expected)
 
     def test_denied_claims(self):
         for changes in [{"roles": []}, {"tid": str(uuid4())}, {"aud": "other"}, {"iss": "other"},

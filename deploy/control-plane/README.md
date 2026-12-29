@@ -50,8 +50,15 @@ Desde este directorio ejecuta `docker compose up -d --build --force-recreate con
 para la compilación local. Para GHCR usa una imagen que incluya esta función y ejecuta
 `docker compose -f docker-compose.ghcr.yml up -d --force-recreate control-plane`.
 Prueba el acceso local y el botón de Microsoft con usuarios de cada perfil y uno sin asignar.
-Si el token no incluye exactamente un perfil reconocido en `roles`, se deniega el acceso.
+Si el token incluye varios roles reconocidos en `roles`, se aplica el de mayor privilegio:
+**Administrador → Operador → Lector**, sin importar el orden ni si la asignación es directa
+o por grupo. Sin un rol reconocido, se deniega el acceso.
 La identidad `entra:<tenant-id>:<object-id>` no hereda permisos por correo o nombre local.
+Vaultline solicita `openid profile`. El nombre y el correo se usan para mostrar la
+sesión y registrar la actividad, nunca para autorizar. Si falta `email`, se muestra el
+identificador de inicio de sesión cuando tiene formato de correo. Los registros HTTP,
+los trabajos nuevos y sus informes de auditoría pueden contener datos personales:
+limita su acceso y aplica la política de retención de tu organización.
 Para los destinos manuales, usa la autorización por perfil o el identificador completo.
 
 El flujo requiere una sola instancia: el estado temporal (5 minutos) y las sesiones de Entra

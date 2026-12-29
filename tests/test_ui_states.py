@@ -3146,6 +3146,12 @@ process.stdout.write(JSON.stringify({ cases, success }));
         """
         subprocess.run(["node", "-e", script], check=True)
 
+    def test_entra_display_identity(self):
+        self.assertIn("state.currentUser = me.username", self.source)
+        self.assertIn("escapeHtml(state.displayName", self.source)
+        self.assertIn("escapeHtml(state.userEmail)", self.source)
+        self.assertIn("escapeHtml(job.requested_by)", self.source)
+
     def test_entra_activation_target(self):
         self.assertLess(self.source.index('class="btn entra-activation"'), self.source.index('>Guardar SSO</button>'))
         self.assertIn('<label class="btn entra-activation"><input type="checkbox" name="enabled"', self.source)

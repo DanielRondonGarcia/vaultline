@@ -1769,7 +1769,7 @@ class StorageAboutDispatchTests(unittest.TestCase):
         handler._handle_get_request(head_only=False)
 
         handler._require_auth.assert_called_once_with(ROLE_VIEWER, head_only=False, api_mode=True)
-        service.storage_about.assert_called_once_with("profile-a")
+        service.storage_about.assert_called_once_with("profile-a", requested_by="api")
         self.assertEqual(handler._write_json.call_args.args[0], 200)
         payload = handler._write_json.call_args.args[1]
         self.assertEqual(set(payload.keys()), {"profile_id", "state", "metrics", "error", "job_id"})

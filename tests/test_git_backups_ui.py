@@ -191,7 +191,7 @@ class GitView(unittest.TestCase):
             page.locator("[data-restore]").click()
             page.locator("#scmProvider").select_option("generic")
             self.assertEqual(page.locator("#scmOwner").count(), 0)
-            target = "ssh://git@scm.example.org:2222/team/recovered.git"
+            target = url.replace("site.git", "Site.git")
             page.locator("#scmRepo").fill(target)
             page.locator("#scmSecret").select_option("write")
             page.locator("#scmValidate").click()
@@ -214,7 +214,7 @@ class GitView(unittest.TestCase):
                 page.get_by_text("Crear secreto", exact=True).first.click()
             page.locator("#secName").fill("SCM writer")
             page.locator("#secType").select_option("git-restore:generic")
-            page.locator("#secGitUrl").fill(target)
+            page.locator("#secGitUrl").fill("ssh://git@scm.example.org:2222/team/recovered.git")
             page.locator("#secGitHost").fill("ssh-ed25519 AAAA")
             page.locator("#secGitKey").fill("-----BEGIN OPENSSH PRIVATE KEY-----fixture")
             page.locator("#createSecretForm button").click()

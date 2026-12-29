@@ -9864,7 +9864,9 @@ docker compose up -d
           const parts = ids.map(id => field(id).value.trim());
           if (provider !== "generic" && parts.some(part => !part || part.includes("/"))) return status("Usa nombres individuales, no una URL.");
           const repository = parts.join("/");
-          if (provider === row.provider && repository.toLowerCase() === row.repository.toLowerCase())
+          const sameRepo = provider === "generic" ? repository === row.repository
+            : repository.toLowerCase() === row.repository.toLowerCase();
+          if (provider === row.provider && sameRepo)
             return status("Elige un repositorio distinto del origen.");
           const secret_id = field("Secret").value;
           field("Inputs").disabled = true;

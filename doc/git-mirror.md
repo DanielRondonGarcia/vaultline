@@ -215,3 +215,14 @@ Replace the example mirror name with the restored directory name (the
 SHA-256 of the canonical source URL plus `.git`). Use `git show-ref` there to
 inspect refs; LFS objects are under `lfs/objects`. Do not fetch before checking
 the recovered state. Without a selected policy, manage retention separately.
+
+### Generic Git transport
+
+Use a full HTTPS clone URL (no embedded credentials), or an explicit
+`ssh://git@scm.example.org:2222/team/project.git` URL. Path segments accept
+letters, digits, underscores, dots, hyphens and tildes. SCP-style paths, HTTP,
+queries, fragments, local paths and credential-bearing HTTPS URLs are rejected.
+Use a trusted host. HTTPS requires a certificate trusted by the Control Plane.
+SSH requires OpenSSH, a dedicated non-interactive private key and a verified
+server public key (algorithm and base64 only). The temporary key and pinned
+known-hosts file live outside the mirror; no agent or user SSH config is used.

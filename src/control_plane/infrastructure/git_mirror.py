@@ -12,6 +12,8 @@ import time
 from pathlib import Path
 from urllib.parse import quote
 
+from .git_access import access, generic_url
+
 
 class BackupError(Exception):
     """Only fixed diagnostic codes may cross the API boundary."""
@@ -24,11 +26,13 @@ def child_environment():
 
 class GitSource:
     def __init__(self, provider: str, repository: str):
-        parts = repository.split("/")
-        if not all(re.fullmatch(r"[A-Za-z0-9_. -]{1,150}", part)
+        parts = repository.split("/") if isinstance(repository, str) else []
+        if provider == "generic":
+            self.url = generic_url(repository)
+        elif not all(re.fullmatch(r"[A-Za-z0-9_. -]{1,150}", part)
                    and part.strip(" .") and part == part.strip() for part in parts):
             raise ValueError("Invalid Git repository name")
-        if provider == "github" and len(parts) == 2 and " " not in repository:
+        elif provider == "github" and len(parts) == 2 and " " not in repository:
             self.url = f"https://github.com/{repository}.git"
         elif provider == "azure" and len(parts) == 3:
             org, project, repo = map(quote, parts)
@@ -40,7 +44,7 @@ class GitSource:
         # Mirrors share URL cache bytes, never the lifecycle of a catalog entry.
         self.snapshot_scope = self.key
 
-    def environment(self, token: str):
+    def environment(self, token: str, *, username="vaultline"):
         env = child_environment()
         env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
                    GIT_TERMINAL_PROMPT="0", GIT_ALLOW_PROTOCOL="https",
@@ -49,10 +53,11 @@ class GitSource:
             "credential.helper": "", "http.followRedirects": "false",
             "core.hooksPath": os.devnull, "gc.auto": "0", "pack.threads": "1",
             "fetch.fsckObjects": "true", "lfs.concurrenttransfers": "2",
-            "lfs.url": self.url + "/info/lfs", "lfs.skipdownloaderrors": "false",
+            "lfs.url": self.url if self.url.startswith("ssh://") else self.url + "/info/lfs",
+            "lfs.skipdownloaderrors": "false",
         }
         if token:
-            auth = base64.b64encode(f"vaultline:{token}".encode()).decode()
+            auth = base64.b64encode(f"{username}:{token}".encode()).decode()
             options[f"http.{self.url}.extraHeader"] = "Authorization: Basic " + auth
         env["GIT_CONFIG_COUNT"] = str(len(options))
         for index, (key, value) in enumerate(options.items()):
@@ -146,10 +151,14 @@ def _retry_readonly_file(function, path, error):
 
 
 def acquire(source: GitSource, token: str, budget: Budget) -> Path:
+    with access(source, token) as env:
+        return _acquire(source, env, budget)
+
+
+def _acquire(source, env, budget):
     mirror = budget.root / (source.key + ".git")
     if mirror.is_symlink():
         raise BackupError("invalid cache")
-    env = source.environment(token)
     git = ["git", "-C", str(mirror)]
     try:
         if not mirror.exists():

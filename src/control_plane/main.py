@@ -16,6 +16,7 @@ from uuid import uuid4
 
 from src.control_plane.application.services.git_backups import GitBackups
 from src.control_plane.git_recovery_http import git_recovery
+from src.control_plane.application.services.git_cross_restore import cross_restore_http
 
 try:
     from http.server import ThreadingHTTPSServer as NativeThreadingHTTPSServer
@@ -1738,6 +1739,9 @@ class ControlPlaneRequestHandler(ManualBackupTransferHTTPMixin, ManualBackupDown
                 return self._write_json(200, _to_jsonable(job))
 
             if len(parts) == 7 and parts[:3] == ["api", "v1", "git-backups"] and parts[4] == "snapshots":
+                if parts[6] in ("cross-check", "cross-restore"):
+                    storage = parse_qs(urlparse(self.path).query).get("storage", ["current"])[0]
+                    return cross_restore_http(self, parts, storage, body)
                 return git_recovery(self, parts)
             if path == "/api/v1/git-backups/catalog":
                 if not self._require_auth(ROLE_ADMIN, api_mode=True):

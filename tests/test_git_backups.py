@@ -213,12 +213,12 @@ class AgentlessTests(unittest.TestCase):
         self.assertEqual(self.recovery(name="audit")[1]["items"], before)
         self.assertEqual(len(self.recovery(name="web")[1]["items"]), 1)
 
-    def recovery(self, suffix="", role="operator", method="GET", name="gh"):
+    def recovery(self, suffix="", role="operator", method="GET", name="gh", body=None):
         auth = self.app.auth_service
         cookie = "cp_session=" + auth.issue_session_token(auth.get_user(role))
         conn = http.client.HTTPConnection(*self.address, timeout=60)
         try:
-            conn.request(method, f"/api/v1/git-backups/{name}/snapshots{suffix}", "{}" if method == "POST" else None,
+            conn.request(method, f"/api/v1/git-backups/{name}/snapshots{suffix}", json.dumps(body or {}) if method == "POST" else None,
                          {"Cookie": cookie, "Content-Type": "application/json"})
             response = conn.getresponse()
             data = response.read()
@@ -271,6 +271,105 @@ class AgentlessTests(unittest.TestCase):
         self.assertEqual(subprocess.check_output(["git", "-C", str(path), "show", "HEAD:README"]), b"initial")
         self.assertEqual(subprocess.check_output(["git", "-C", str(mirror), "show", "HEAD:README"]), b"updated")
         self.assertFalse(list(lane.cache.glob("export-*")))
+
+    def test_cross_restore_admin_scope_confirmation_and_recheck(self):
+        cp = self.app.control_plane_service
+        secret = cp.create_secret("Azure backup", "git-restore:azure", "generic", "dummy-write")
+        wrong = cp.create_secret("GitHub backup", "git-restore:github", "generic", "other-token")
+        catalog = self.request("admin", catalog=True)[1]
+        self.assertEqual({s["id"] for s in catalog["restore_credentials"]}, {secret.id, wrong.id})
+        self.assertNotIn("dummy-write", str(catalog))
+        target = dict(provider="azure", repository="org/team/recovered", secret_id=secret.id)
+        def check(data, actor="admin"):
+            return self.recovery("/latest/cross-check", actor, "POST", body=data)
+
+        def publish(ticket, ref="a"*64, actor="admin"):
+            return self.recovery("/" + ref + "/cross-restore", actor, "POST",
+                                 body={"ticket": ticket, "confirm": target["repository"]})
+
+        from src.control_plane.application.services import git_cross_restore as cross
+        from src.control_plane.infrastructure.git_recovery import GitRecovery
+        with patch.object(GitRecovery, "restore", return_value=("a"*64, self.root)) as restore, \
+                patch.object(cross, "GitTransfer") as transfer:
+            transfer.return_value.validate.return_value = {"branches": 2, "tags": 1, "branch": "main"}
+            for role in ("viewer", "operator"):
+                self.assertEqual(check(target, role)[0], 403)
+                self.assertEqual(publish("invalid", actor=role)[0], 403)
+            for bad in (dict(target, secret_id=wrong.id), dict(target, provider="github"),
+                        dict(target, repository="https://bad"), dict(target, token="raw")):
+                self.assertEqual(check(bad)[0], 400)
+            self.assertFalse(transfer.called)
+            self.assertEqual(publish("invalid")[0], 409)
+            code, preview = check(target)
+            self.assertEqual(code, 200)
+            self.assertEqual(preview["snapshot_id"], "a"*64)
+            self.assertNotIn("dummy-write", str(preview))
+            transfer.return_value.publish.assert_not_called()
+            self.assertEqual(publish(preview["ticket"], "b"*64)[0], 409)
+            ticket = check(target)[1]["ticket"]
+            self.assertEqual(publish(ticket)[0], 200)
+            self.assertEqual(restore.call_args.args[0], "a"*64)
+            self.assertEqual(publish(ticket)[0], 409)
+            transfer.return_value.publish.assert_called_once()
+            ticket = check(target)[1]["ticket"]
+            transfer.return_value.validate.side_effect = cross.Occupied("nonempty")
+            self.assertEqual(publish(ticket)[0], 409)
+            transfer.return_value.publish.assert_called_once()
+            self.assertFalse(list(self.app.git_backups.cache.glob("cross-*")))
+
+    @unittest.skipUnless(all(shutil.which(tool) for tool in ("git", "git-lfs", "restic")), "Git, LFS and Restic required")
+    def test_cross_restore_from_restic_both_ways_without_workers(self):
+        from src.control_plane.application.services import git_cross_restore as cross
+        cp = self.app.control_plane_service
+        lane = self.app.git_backups
+        (self.root / "password").write_text("disposable")
+        subprocess.check_output(["restic", "init"], env=dict(os.environ, **lane.destination))
+        checkout = self.root / "fixture"
+        checkout.mkdir()
+        env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_ALLOW_PROTOCOL="file")
+        def git(*args, cwd=checkout):
+            return subprocess.check_output(["git", *args], cwd=cwd, env=env).strip()
+
+        git("init", "-b", "main")
+        (checkout / "README").write_text("from snapshot")
+        git("add", ".")
+        git("-c", "user.name=lab", "-c", "user.email=lab@example.org", "commit", "-m", "snapshot")
+        git("tag", "release")
+        git("update-ref", "refs/pull/7/head", "HEAD")
+        expected = git("rev-parse", "HEAD")
+        new_target = cross.destination
+        def local_destination(*args):
+            target = new_target(*args)
+            target.url = remote.as_uri()
+            settings = target.environment("")
+            settings.update(GIT_ALLOW_PROTOCOL="file", GIT_CONFIG_COUNT="0")
+            target.environment = lambda _: settings
+            return target
+
+        with patch.object(cp, "dispatch_backup_for_target") as dispatch, \
+                patch.object(cross, "destination", side_effect=local_destination):
+            for name, provider, repository in (("gh", "azure", "org/team/recovered"), ("az", "github", "org/recovered")):
+                mirror = lane.cache / (lane.sources[name][0].key + ".git")
+                git("clone", "--mirror", str(checkout), str(mirror))
+                git("remote", "set-url", "origin", "https://offline.invalid", cwd=mirror)
+                with patch("src.control_plane.infrastructure.git_snapshot.acquire", return_value=mirror):
+                    lane._execute(name)
+                mirror.rename(self.root / (name + ".offline"))
+                remote = self.root / (name + ".git")
+                git("init", "--bare", str(remote))
+                secret = cp.create_secret(provider, "git-restore:" + provider, "generic", "lab-token")
+                request = dict(provider=provider, repository=repository, secret_id=secret.id)
+                status, plan = self.recovery("/latest/cross-check", "admin", "POST", name, request)
+                self.assertEqual(status, 200, plan)
+                self.assertEqual(git("ls-remote", remote.as_uri()), b"")
+                status, result = self.recovery("/" + plan["snapshot_id"] + "/cross-restore", "admin",
+                                               "POST", name, dict(ticket=plan["ticket"], confirm=repository))
+                self.assertEqual(status, 200, result)
+                self.assertEqual(git("rev-parse", "refs/heads/main", cwd=remote), expected)
+                self.assertEqual(git("rev-parse", "refs/tags/release", cwd=remote), expected)
+                self.assertNotIn(b"refs/pull", git("show-ref", cwd=remote))
+                self.assertFalse(list(lane.cache.glob("cross-*")))
+            dispatch.assert_not_called()
 
     def test_bad_config(self):
         for key, value in [("max_cache_bytes", 0), ("timeout_seconds", -1),

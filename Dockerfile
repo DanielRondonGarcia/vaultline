@@ -73,6 +73,8 @@ FROM app-base AS backup-runtime
 CMD ["/root/entrypoint.sh"]
 
 FROM app-base AS control-plane
+RUN apt-get update && apt-get install -y --no-install-recommends git git-lfs ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
 EXPOSE 8080
 HEALTHCHECK --interval=15s --timeout=5s --start-period=10s --retries=5 CMD python -c "import os, sys, urllib.request; port=os.environ.get('CONTROL_PLANE_PORT', '8080'); urllib.request.urlopen(f'http://127.0.0.1:{port}/healthz', timeout=4); sys.exit(0)"
 CMD ["python", "-m", "src.control_plane.main"]

@@ -1,3 +1,35 @@
+.git-transfer {
+  width: min(520px, calc(100vw - 32px)); max-height: 90vh;
+  color: var(--foreground); background: var(--card);
+  padding: 0; border: 0; border-radius: var(--radius); overflow-y: auto;
+}
+.git-transfer::backdrop { background: rgb(0 0 0 / 65%); }
+.git-transfer fieldset, .git-transfer #scmFields, .git-transfer #scmApproval {
+  display: grid; gap: 14px; margin: 0; border: 0; padding: 0; min-width: 0;
+}
+.git-transfer #scmStatus { font-size: 13px; overflow-wrap: anywhere; }
+
+.git-view { display: grid; gap: 18px; min-width: 0; grid-template-columns: minmax(0, 1fr); }
+.git-view .page-header, .git-actions, .git-line, .git-view .actions {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+}
+.git-view .page-header, .git-line { justify-content: space-between; }
+.git-view [hidden], .git-view :is(#gitNote, #gitEditor):empty { display: none; }
+.git-grid, .git-fields {
+  display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
+}
+.git-grid { grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr)); }
+.git-view :is(.card, .field, input, select) { min-width: 0; overflow-wrap: anywhere; }
+.git-view summary { cursor: pointer; font-size: 13px; }
+.git-view [role="alert"] { color: var(--destructive); }
+.git-view #gitHistory:empty { display: none; }
+.git-view .git-selection { align-items: end; margin: 10px 0; gap: 14px; }
+.git-selection .field { flex: 1 1 300px; }
+.git-selection select { width: 100%; }
+.git-selection #gitSnapshotActions { min-width: 0; padding-bottom: 3px; }
+.git-view .git-actions a { text-decoration: none; }
+.git-view #gitHistoryStatus { font-size: 13px; overflow-wrap: anywhere; }
+
 .btn {
   display: inline-flex;
   align-items: center;

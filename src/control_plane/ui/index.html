@@ -218,6 +218,7 @@
       { id: "workers", label: "Workers", icon: "workers", roles: ["admin", "operator", "viewer"] },
       { id: "targets", label: "Targets", icon: "targets", roles: ["admin", "operator", "viewer"] },
       { id: "manualbackups", label: "Backups manuales", icon: "targets", roles: ["admin", "operator", "viewer"] },
+      { id: "gitbackups", label: "Backups Git", icon: "targets", roles: ["admin", "operator", "viewer"] },
       { id: "jobs", label: "Jobs", icon: "jobs", roles: ["admin", "operator", "viewer"] },
       { id: "reports", label: "Informes", icon: "reports", roles: ["admin", "operator", "viewer"] },
       { id: "storage", label: "Storage", icon: "storage", roles: ["admin", "operator"] },
@@ -670,6 +671,7 @@
     function renderTopbar() {
       const topbar = document.getElementById("topbar");
       const titles = {
+        gitbackups: "Backups Git",
         dashboard: "Dashboard", workers: "Workers", targets: "Targets", manualbackups: "Backups manuales", jobs: "Jobs", reports: "Informes",
         storage: "Storage Profiles", retention: "Retention Policies", secrets: "Secretos", users: "Usuarios", settings: "Settings",
       };
@@ -829,6 +831,7 @@
       const content = document.getElementById("content");
       content.innerHTML = "";
       const viewRenderers = {
+        gitbackups: content => renderGitBackups(content),
         dashboard: renderDashboard, workers: renderWorkers, targets: renderTargets, manualbackups: renderManualBackups, jobs: renderJobs,
         storage: renderStorage, retention: renderRetention, secrets: renderSecrets, users: renderUsers, settings: renderSettings,
         reports: renderReports,
@@ -9672,6 +9675,409 @@ docker compose up -d
       }
     }
 
+    const genericGitHint = "URL exacta del secreto: https://servidor/ruta/repo.git o ssh://git@servidor:2222/ruta/repo.git";
+    const gitLabel = provider => provider === "generic" ? "Otro · Git genérico" : provider === "azure" ? "Azure DevOps" : "GitHub";
+
+    async function renderGitBackups(content) {
+      const admin = state.currentRole === "admin";
+      const canRun = admin || state.currentRole === "operator";
+      const base = "/api/v1/git-backups";
+      const zone = escapeHtml(state.schedulerTimezone || "zona del servidor");
+      content.innerHTML = `
+        <section class="git-view">
+          <div class="page-header">
+            <div><h2>Repositorios Git</h2>
+              <div class="subtitle">Copias directas desde el Control Plane · Sin workers</div>
+            </div>
+            <div class="git-actions">
+              <button class="btn secondary" id="gitRefresh">Actualizar</button>
+              ${admin ? '<button class="btn primary" id="gitAdd" hidden>+ Agregar repositorio</button>' : ""}
+            </div>
+          </div>
+          <div id="gitNote" class="helper"></div>
+          <div id="gitEditor"></div>
+          <div id="gitHistory"></div>
+          <div class="git-fields">
+            <div class="field"><label for="gitSearch">Buscar repositorio o ID</label>
+              <input type="search" id="gitSearch" placeholder="Organización, proyecto o repositorio"></div>
+            <div class="field"><label for="gitFilter">Proveedor</label>
+              <select id="gitFilter"><option value="">Todos</option><option value="github">GitHub</option><option value="azure">Azure DevOps</option><option value="generic">Otro · Git genérico</option></select></div>
+          </div>
+          <div class="helper" id="gitMessage" role="status">Cargando repositorios…</div>
+          <div class="git-grid" id="gitList"></div>
+        </section>`;
+      const root = content.querySelector(".git-view");
+      const el = id => root.querySelector("#git" + id);
+      const message = text => { el("Message").textContent = text; };
+      const labels = {idle: "Sin ejecutar", queued: "En cola", running: "En curso", success: "Completado", failed: "Fallido"};
+      let rows = [], catalog = {items: [], credentials: []}, timer, revision = 0, saving = false;
+      const active = row => ["queued", "running"].includes(row.state);
+      const managed = id => catalog.items.find(item => item.id === id);
+      const button = (action, label, disabled) =>
+        `<button type="button" class="btn sm ${action === "delete" ? "danger" : "secondary"}" data-git="${action}" ${disabled ? "disabled" : ""}>${label}</button>`;
+
+      function draw() {
+        const term = el("Search").value.trim().toLowerCase();
+        const provider = el("Filter").value;
+        const filtered = rows.filter(row => (!provider || provider === row.provider)
+          && (row.repository + " " + row.id).toLowerCase().includes(term));
+        el("List").innerHTML = filtered.map(row => {
+          const busy = saving || active(row);
+          const edit = admin && managed(row.id);
+          const color = row.state === "success" ? "ok" : row.state === "failed" ? "danger" : "";
+          return `<article class="card" data-source="${escapeHtml(row.id)}">
+            <div class="git-line"><span class="eyebrow">${gitLabel(row.provider)}</span>
+              <span class="pill ${color}">${labels[row.state] || "Desconocido"}</span></div>
+            <div class="title">${escapeHtml(row.repository)}</div>
+            <div class="meta">ID: ${escapeHtml(row.id)}${admin && !edit ? " · Definido por el servidor" : ""}</div>
+            <div class="support">Destino · <strong>${escapeHtml(row.storage_name || "Perfil no disponible")}</strong></div>
+            <div class="support">Retención · ${escapeHtml(row.policy_name === "—" ? "Sin política" : row.policy_name || "Política no disponible")}</div>
+            <div class="support">${row.cron ? `<code>${escapeHtml(row.cron)}</code> · ${zone}` : "Ejecución manual"}</div>
+            <div class="meta">Última actividad: ${escapeHtml(fmtDate(row.updated_at))}</div>
+            ${row.snapshot_id ? `<details><summary>Ver ID de la copia</summary><code>${escapeHtml(row.snapshot_id)}</code></details>` : ""}
+            ${row.error ? `<div role="alert">${escapeHtml(row.error)}</div>` : ""}
+            <div class="actions">
+              <button class="btn primary sm" data-history>Historial y copias</button>
+              ${canRun ? button("run", "Ejecutar", busy) : ""}
+              ${edit ? button("edit", "Editar", busy) + button("delete", "Quitar", busy) : ""}
+            </div>
+          </article>`;
+        }).join("") || (rows.length ? "No hay coincidencias." : "No hay repositorios configurados.");
+      }
+
+      async function refresh(loadCatalog = true, notice = "") {
+        clearTimeout(timer);
+        const current = ++revision;
+        try {
+          const [items, config] = await Promise.all([apiGet(base), admin && loadCatalog ? apiGet(base + "/catalog") : catalog]);
+          if (!root.isConnected || current !== revision) return;
+          rows = items;
+          catalog = config;
+          if (admin) {
+            el("Add").hidden = !catalog.enabled;
+            el("Note").textContent = catalog.enabled ? "" :
+              "Para agregar repositorios, configura catalog_dir en CONTROL_PLANE_GIT_CONFIG y reinicia el Control Plane.";
+          }
+          draw();
+          message(notice || `${rows.length} repositorios · ${rows.filter(active).length} en cola o en curso`);
+          if (rows.some(active)) {
+            const poll = () => {
+              if (!root.isConnected || current !== revision) return;
+              if (document.hidden) timer = setTimeout(poll, 3000);
+              else refresh(false);
+            };
+            timer = setTimeout(poll, 3000);
+          }
+        } catch {
+          if (current === revision) message("No se pudo actualizar el catálogo. Pulsa Actualizar para reintentar.");
+        }
+      }
+
+      async function send(path, body, notice) {
+        if (saving) return;
+        saving = true;
+        el("Refresh").disabled = true;
+        if (admin) el("Add").disabled = true;
+        ++revision;
+        clearTimeout(timer);
+        draw();
+        if (el("Save")) el("Save").disabled = true;
+        try {
+          await apiPost(base + path, body);
+          if (path === "/catalog") {
+            el("Editor").replaceChildren();
+            closeHistory();
+          }
+        } catch (error) {
+          notice = error.status === 409 ? "Origen ocupado, ID duplicado o catálogo lleno. Actualiza antes de reintentar."
+            : error.status === 400 ? "Revisa los campos, la conexión del perfil con Restic, sus secretos y la política de retención."
+            : "No se pudo confirmar la operación. Comprueba el estado antes de reintentar.";
+        } finally {
+          saving = false;
+          el("Refresh").disabled = false;
+          if (admin) el("Add").disabled = false;
+          if (el("Save")) el("Save").disabled = false;
+          if (root.isConnected) await refresh(true, notice);
+        }
+      }
+
+      function crossRestore(row, ref, url, query) {
+        if (!admin) return;
+        const dialog = document.createElement("dialog");
+        dialog.className = "git-transfer";
+        dialog.setAttribute("aria-labelledby", "scmTitle");
+        dialog.innerHTML = `
+          <div class="card">
+            <div class="git-line"><strong id="scmTitle">Restaurar en otro repositorio</strong>
+              <button class="btn ghost sm" id="scmClose">Cerrar</button></div>
+            <div class="meta">Origen · ${gitLabel(row.provider)} · ${escapeHtml(row.repository)}</div>
+            <div class="support">Copia · ${ref === "latest" ? "Última disponible al validar" : escapeHtml(ref.slice(0, 12))}</div>
+            <p class="support">Crea primero otro repositorio vacío, sin README ni archivos iniciales.
+              Comprueba su visibilidad y sus automatizaciones. No se modificará el origen.</p>
+            <form id="scmForm">
+              <fieldset id="scmInputs">
+                <div class="field"><label for="scmProvider">Proveedor de destino</label>
+                  <select id="scmProvider"><option value="github">GitHub</option><option value="azure">Azure DevOps</option><option value="generic">Otro · Git genérico</option></select></div>
+                <div id="scmFields"></div>
+              </fieldset>
+            </form>
+            <div id="scmStatus" role="status" aria-live="polite"></div>
+            <div id="scmApproval"></div>
+          </div>`;
+        root.append(dialog);
+        const field = id => dialog.querySelector("#scm" + id);
+        const status = text => { field("Status").textContent = text; };
+        const selector = field("Provider");
+        function renderTarget() {
+          const azure = selector.value === "azure";
+          const destination = selector.selectedOptions[0].text;
+          const aliases = (catalog.restore_credentials || []).filter(item => item.provider === selector.value);
+          status("");
+          const generic = selector.value === "generic";
+          field("Fields").innerHTML = `
+                ${generic ? `<div class="field"><label for="scmRepo">URL de clonación del destino</label>
+                  <input type="url" id="scmRepo" required maxlength="1024" autocomplete="off">
+                  <span class="hint">${genericGitHint}</span></div>` : `
+                <div class="field"><label for="scmOwner">${azure ? "Organización" : "Usuario u organización"}</label>
+                  <input id="scmOwner" required maxlength="150" autocomplete="off"></div>
+                ${azure ? '<div class="field"><label for="scmProject">Proyecto</label><input id="scmProject" required maxlength="150" autocomplete="off"></div>' : ""}
+                <div class="field"><label for="scmRepo">Repositorio de destino</label>
+                  <input id="scmRepo" required maxlength="150" placeholder="Nombre sin URL ni sufijo .git" autocomplete="off"></div>`}
+                <div class="field"><label for="scmSecret">Credencial de escritura · ${destination}</label>
+                  <select id="scmSecret" required><option value="">Selecciona un secreto</option></select></div>
+                ${aliases.length ? "" : `<div class="helper">Crea un secreto de tipo «Restauración Git · ${destination}» en <a href="#/secrets">Secretos</a>.</div>`}
+                <button class="btn primary" id="scmValidate" ${aliases.length ? "" : "disabled"}>Validar destino</button>`;
+          for (const item of aliases) field("Secret").add(new Option(item.name, item.id));
+        }
+        selector.onchange = renderTarget;
+        renderTarget();
+        field("Close").onclick = () => dialog.close();
+        dialog.onclose = () => dialog.remove();
+        dialog.oncancel = event => { if (field("Close").disabled) event.preventDefault(); };
+        dialog.showModal();
+        field("Form").onsubmit = async event => {
+          event.preventDefault();
+          if (field("Inputs").disabled) return;
+          const provider = selector.value;
+          const destination = selector.selectedOptions[0].text;
+          const ids = provider === "generic" ? ["Repo"] : provider === "azure" ? ["Owner", "Project", "Repo"] : ["Owner", "Repo"];
+          const parts = ids.map(id => field(id).value.trim());
+          if (provider !== "generic" && parts.some(part => !part || part.includes("/"))) return status("Usa nombres individuales, no una URL.");
+          const repository = parts.join("/");
+          const sameRepo = provider === "generic" ? repository === row.repository
+            : repository.toLowerCase() === row.repository.toLowerCase();
+          if (provider === row.provider && sameRepo)
+            return status("Elige un repositorio distinto del origen.");
+          const secret_id = field("Secret").value;
+          field("Inputs").disabled = true;
+          status("Verificando la copia, el acceso y el repositorio vacío…");
+          let plan;
+          try {
+            plan = await apiPost(url + "/" + ref + "/cross-check" + query, {provider, repository, secret_id});
+          } catch (error) {
+            field("Inputs").disabled = false;
+            status(error.status === 409 ? "El destino no está vacío o hay otra operación en curso." :
+              "No se pudo validar. Revisa el destino, el secreto de escritura y la copia.");
+            return;
+          }
+          if (!dialog.open) return;
+          status("Destino vacío. La validación vence en cinco minutos.");
+          field("Approval").innerHTML = `
+            <div class="support">Copia <code>${escapeHtml(plan.snapshot_id.slice(0, 12))}</code> · ${Number(plan.branches)} ramas ·
+              ${Number(plan.tags)} etiquetas · Objetos LFS · Rama original: ${escapeHtml(plan.branch)}</div>
+            <div class="field"><label for="scmConfirm">Para publicar, escribe <strong>${escapeHtml(repository)}</strong></label>
+              <input id="scmConfirm" autocomplete="off" spellcheck="false"></div>
+            <button class="btn primary" id="scmPublish" disabled>Restaurar en ${destination}</button>`;
+          const publish = field("Publish");
+          const confirm = field("Confirm");
+          confirm.oninput = () => { publish.disabled = confirm.value !== repository; };
+          confirm.focus();
+          publish.onclick = async () => {
+            if (publish.disabled || confirm.value !== repository) return;
+            publish.disabled = confirm.disabled = field("Close").disabled = true;
+            status("Transfiriendo ramas, etiquetas y objetos LFS. Espera la verificación final.");
+            try {
+              await apiPost(url + "/" + plan.snapshot_id + "/cross-restore" + query,
+                {ticket: plan.ticket, confirm: repository});
+              status("Restauración verificada en " + destination + ": " + repository + ". Comprueba la rama predeterminada.");
+            } catch (error) {
+              status(error.status === 409 ? "El destino cambió, venció la validación o hay otra operación activa. Vuelve a validar." :
+                "No se pudo confirmar la restauración. Comprueba el destino antes de volver a intentarlo.");
+            } finally {
+              field("Close").disabled = false;
+              field("Approval").replaceChildren();
+              field("Close").focus();
+            }
+          };
+        };
+      }
+
+      let historyRequest = 0;
+      function closeHistory() {
+        ++historyRequest;
+        el("History").replaceChildren();
+      }
+
+      async function history(id, storage = "current", offset = 0) {
+        const row = rows.find(item => item.id === id);
+        if (!row) return;
+        const request = ++historyRequest;
+        const panel = el("History");
+        const url = base + "/" + encodeURIComponent(id) + "/snapshots";
+        const query = "?storage=" + storage;
+        const valid = () => request === historyRequest && root.isConnected;
+        panel.innerHTML = `<div class="card">
+          <div class="git-line"><strong>Historial · ${escapeHtml(row.repository)}</strong>
+            <button class="btn ghost sm" id="gitClose">Cerrar</button></div>
+          <div class="field"><label for="gitLocation">Consultar copias en</label>
+            <select id="gitLocation">
+              <option value="current">${escapeHtml(row.storage_name || "Destino actual")}</option>
+              ${row.legacy_available ? '<option value="legacy">Destino local anterior</option>' : ""}
+            </select></div>
+          <div role="status" id="gitHistoryStatus">Consultando Restic…</div>
+          <div id="gitVersions"></div>
+        </div>`;
+        el("Close").onclick = closeHistory;
+        el("Location").value = storage;
+        el("Location").onchange = event => history(id, event.target.value);
+        panel.scrollIntoView({block: "nearest"});
+        const status = el("HistoryStatus");
+        const versions = el("Versions");
+        const actions = ref => canRun ? `<div class="git-actions">
+          <a class="btn secondary sm" download href="${url}/${ref}/code${query}">Código ZIP</a>
+          <a class="btn secondary sm" download href="${url}/${ref}/mirror${query}">Mirror ZIP + LFS</a>
+          ${admin ? `<button class="btn primary sm" data-restore="${ref}">Restaurar</button>` : ""}</div>` : "";
+        try {
+          const data = await apiGet(url + query + "&offset=" + offset);
+          if (!valid()) return;
+          status.textContent = data.total ? `${data.total} copias · Más recientes primero` : "No hay copias en este destino.";
+          const end = offset + data.items.length;
+          versions.innerHTML = `
+            ${data.items.length ? `<div class="git-line git-selection">
+              <div class="field"><label for="gitSnapshot">Copia de seguridad</label>
+                <select id="gitSnapshot">
+                  ${!offset && canRun ? '<option value="latest">Última copia disponible</option>' : ""}
+                  ${data.items.map(item => `<option value="${encodeURIComponent(item.id)}">${escapeHtml(fmtDate(item.time))} · ${escapeHtml(item.id.slice(0,12))}</option>`).join("")}
+                </select>
+              </div>
+              <div id="gitSnapshotActions"></div>
+            </div>
+            <details id="gitSnapshotId" hidden><summary>Ver ID completo</summary><code></code></details>` : ""}
+            ${data.total > 25 ? `<div class="git-actions">
+              <button class="btn secondary sm" data-offset="${offset-25}" ${offset === 0 ? "disabled" : ""}>Anterior</button>
+              <span>${offset+1}–${end} de ${data.total}</span>
+              <button class="btn secondary sm" data-offset="${end}" ${end >= data.total ? "disabled" : ""}>Siguiente</button></div>` : ""}`;
+          const snapshot = el("Snapshot");
+          if (snapshot) {
+            const details = el("SnapshotId");
+            snapshot.onchange = () => {
+              const ref = snapshot.value;
+              const id = ref === "latest" ? "" : decodeURIComponent(ref);
+              snapshot.title = id;
+              details.hidden = !id;
+              details.querySelector("code").textContent = id;
+              el("SnapshotActions").innerHTML = actions(ref);
+            };
+            snapshot.onchange();
+          }
+          versions.onclick = async event => {
+            const button = event.target.closest("button");
+            if (!button || button.disabled) return;
+            if (button.dataset.offset) return history(id, storage, Number(button.dataset.offset));
+            const ref = button.dataset.restore;
+            if (admin && ref) crossRestore(row, ref, url, query);
+          };
+        } catch (error) {
+          if (!valid()) return;
+          status.textContent = error.status === 409 ? "Hay otra operación en curso." : "No se pudo consultar Restic. Comprueba el destino y sus credenciales.";
+          versions.innerHTML = '<button class="btn secondary sm">Reintentar</button>';
+          versions.querySelector("button").onclick = () => history(id, storage, offset);
+        }
+      }
+
+      function editor(item = {}) {
+        closeHistory();
+        const editing = Boolean(item.id);
+        el("Editor").innerHTML = `
+          <form class="card" id="gitForm">
+            <strong>${editing ? "Editar repositorio" : "Nuevo repositorio"}</strong>
+            <div class="git-fields">
+              <div class="field"><label for="gitId">ID único</label><input id="gitId" required maxlength="64" pattern="[a-zA-Z0-9_\\-]+" ${editing ? "readonly" : ""} placeholder="equipo-api"></div>
+              <div class="field"><label for="gitProvider">Proveedor</label><select id="gitProvider"><option value="github">GitHub</option><option value="azure">Azure DevOps</option><option value="generic">Otro · Git genérico</option></select></div>
+              <div class="field"><label for="gitRepository">Repositorio</label><input id="gitRepository" required aria-describedby="gitHint"><span class="hint" id="gitHint"></span></div>
+              <div class="field"><label for="gitCredential">Credencial de lectura</label><select id="gitCredential"></select></div>
+              <div class="field"><label for="gitStorage">Destino · Storage Profile</label><select id="gitStorage"></select>
+                <span class="hint">Repositorio Restic inicializado y accesible desde el Control Plane. <a href="#/storage">Storage</a></span></div>
+              <div class="field"><label for="gitPolicy">Política de retención</label><select id="gitPolicy"></select>
+                <span class="hint">Se aplica después de guardar cada copia. <a href="#/retention">Retention</a></span></div>
+              <div class="field"><label for="gitCron">Programación cron · ${zone}</label><input id="gitCron" maxlength="128" placeholder="0 2 * * *"><span class="hint">En blanco para ejecución manual.</span></div>
+            </div>
+            <div class="actions"><button class="btn primary" id="gitSave">Guardar</button><button type="button" class="btn secondary" id="gitCancel">Cancelar</button></div>
+          </form>`;
+        el("Id").value = item.id || "";
+        el("Provider").value = item.provider || "github";
+        el("Repository").value = item.repository || "";
+        el("Cron").value = item.cron || "";
+        function options(select, list, label, value, required) {
+          select.required = required;
+          select.add(new Option(label, ""));
+          for (const option of list || []) select.add(new Option(option.name, option.id));
+          if (value && !(list || []).some(option => option.id === value)) {
+            select.options[0].text = "Referencia no disponible · selecciona otra";
+            select.required = true;
+          } else select.value = value || "";
+        }
+        options(el("Storage"), catalog.storage_profiles, catalog.legacy ? "Destino local configurado" : "Selecciona un perfil", item.storage_profile_id, !catalog.legacy);
+        options(el("Policy"), catalog.retention_policies, "Sin retención automática", item.retention_policy_id, false);
+        function providerChanged() {
+          const provider = el("Provider").value;
+          const azure = provider === "azure";
+          const generic = provider === "generic";
+          el("Repository").type = generic ? "url" : "text";
+          el("Hint").textContent = generic ? genericGitHint : azure ? "organización/proyecto/repositorio" : "propietario/repositorio";
+          const select = el("Credential");
+          select.required = azure || generic;
+          select.replaceChildren(new Option(generic ? "Selecciona un secreto de lectura" : azure ? "Selecciona un alias de Azure" : "Sin token · GitHub público", ""));
+          for (const entry of catalog.credentials) {
+            if (entry.provider === provider) select.add(new Option(entry.name || entry.alias, entry.alias));
+          }
+          if (generic && select.length === 1) el("Hint").textContent = "En Secretos crea «Lectura Git · Otro · Git genérico» para esta URL.";
+          if (azure && select.length === 1) select.options[0].text = "Falta configurar un alias de Azure";
+        }
+        el("Provider").onchange = providerChanged;
+        providerChanged();
+        el("Credential").value = item.credential || "";
+        el("Cancel").onclick = () => el("Editor").replaceChildren();
+        el("Form").onsubmit = event => {
+          event.preventDefault();
+          send("/catalog", {action: editing ? "update" : "create", id: el("Id").value,
+            storage_profile_id: el("Storage").value || null, retention_policy_id: el("Policy").value || null,
+            repository: el("Repository").value.trim(), provider: el("Provider").value,
+            credential: el("Credential").value, cron: el("Cron").value.trim() || null}, "Repositorio guardado.");
+        };
+        el(editing ? "Repository" : "Id").focus();
+      }
+
+      el("Search").oninput = draw;
+      el("Filter").onchange = draw;
+      el("Refresh").onclick = () => refresh();
+      if (admin) el("Add").onclick = () => editor();
+      el("List").onclick = event => {
+        const historyButton = event.target.closest("[data-history]");
+        if (historyButton) return history(historyButton.closest("[data-source]").dataset.source);
+        const target = event.target.closest("[data-git]");
+        if (!target || target.disabled || saving) return;
+        const id = target.closest("[data-source]").dataset.source;
+        if (target.dataset.git === "run" && canRun) send("/" + encodeURIComponent(id) + "/run", {}, "Ejecución solicitada.");
+        if (!admin || !managed(id)) return;
+        if (target.dataset.git === "edit") editor(managed(id));
+        if (target.dataset.git === "delete" && confirm(`¿Quitar ${id} del catálogo? Las copias existentes se conservarán.`)) {
+          send("/catalog", {action: "delete", id}, "Repositorio retirado. Las copias se conservaron.");
+        }
+      };
+      await refresh();
+    }
+
     function renderReports(content) {
       const presetOptions = REPORT_PRESETS.map(item => `<option value="${escapeHtml(item.id)}" ${reportRangeState.preset === item.id ? "selected" : ""}>${escapeHtml(item.label)}</option>`).join("");
       const isCustom = reportRangeState.preset === "custom";
@@ -10197,6 +10603,47 @@ docker compose up -d
       }
     }
 
+    function genericGitScope(scope) {
+      return scope === "git-read:generic" || scope === "git-restore:generic";
+    }
+
+    function gitSecretFields(container, prefix) {
+      container.innerHTML = `
+        <div class="field"><label for="${prefix}Url">URL de clonación autorizada</label>
+          <input id="${prefix}Url" required type="url" maxlength="1024" autocomplete="off" pattern="(https|ssh)://.+">
+          <span class="hint">${genericGitHint}. Solo servidores de confianza.</span></div>
+        <div id="${prefix}Access" class="field"></div>`;
+      const url = container.querySelector("#" + prefix + "Url");
+      const fields = container.querySelector("#" + prefix + "Access");
+      const field = name => container.querySelector("#" + prefix + name);
+      let ssh;
+      function change() {
+        const next = url.value.startsWith("ssh://");
+        if (ssh === next) return;
+        ssh = next;
+        fields.innerHTML = ssh ? `
+          <label for="${prefix}Host">Clave pública del servidor SSH</label>
+          <input id="${prefix}Host" required placeholder="ssh-ed25519 AAAA…" autocomplete="off">
+          <span class="hint">Verifica la clave por un canal independiente. Pega solo el algoritmo y la clave, sin comentarios.</span>
+          <label for="${prefix}Key">Clave privada SSH sin frase de paso</label>
+          <textarea required id="${prefix}Key" rows="5" autocomplete="off" spellcheck="false"></textarea>` : `
+          <label for="${prefix}User">Usuario HTTPS</label>
+          <input id="${prefix}User" required autocomplete="off">
+          <label for="${prefix}Password">Contraseña o token</label>
+          <input type="password" id="${prefix}Password" required autocomplete="new-password">`;
+      }
+      url.oninput = change;
+      change();
+      return () => {
+        for (const item of container.querySelectorAll("input,textarea")) {
+          if (!item.reportValidity()) return "";
+        }
+        return JSON.stringify({url: url.value.trim(), ...(ssh
+          ? {host_key: field("Host").value.trim(), private_key: field("Key").value.trim()}
+          : {username: field("User").value.trim(), password: field("Password").value})});
+      };
+    }
+
     function renderSecrets(content) {
       const fileSecrets = state.secrets.filter(s => s.secret_type === "file");
       const fileSecretOptions = fileSecrets.map(s => `<option value="${escapeHtml(s.id)}">${escapeHtml(s.name)}</option>`).join("");
@@ -10206,8 +10653,13 @@ docker compose up -d
           <form id="createSecretForm">
             <div class="form-grid">
               <div class="field"><label for="secName">Nombre</label><input id="secName" placeholder="rclone-s3-prod" required /></div>
-              <div class="field"><label for="secType">Tipo</label><select id="secType"><option value="rclone">rclone (.conf)</option><option value="env">env (var de entorno)</option><option value="generic">generic (texto libre)</option></select></div>
+              <div class="field"><label for="secType">Tipo</label><select id="secType"><option value="rclone">rclone (.conf)</option><option value="env">env (var de entorno)</option><option value="generic">generic (texto libre)</option>
+                <option value="git-restore:github">Restauración Git · GitHub</option>
+                <option value="git-restore:azure">Restauración Git · Azure DevOps</option>
+                <option value="git-read:generic">Lectura Git · Otro · Git genérico</option>
+                <option value="git-restore:generic">Restauración Git · Otro · Git genérico</option></select></div>
             </div>
+            <div id="secGitFields"></div>
             <div class="field full">
               <label for="secPlaintext" id="secPlaintextLabel">Pega aqui el rclone.conf</label>
               <textarea id="secPlaintext" style="min-height:200px" placeholder="[miprod-s3]&#10;type = s3&#10;provider = Minio&#10;env_auth = false&#10;access_key_id = ...&#10;secret_access_key = ...&#10;endpoint = https://s3.example.com&#10;region = us-east-1"></textarea>
@@ -10240,11 +10692,23 @@ docker compose up -d
       const secPlaintextLabel = document.getElementById("secPlaintextLabel");
       const secPlaintext = document.getElementById("secPlaintext");
       const secHint = document.getElementById("secHint");
+      const gitFields = document.getElementById("secGitFields");
+      let readGitSecret;
       function updateSecPlaceholder() {
+        gitFields.replaceChildren();
+        const generic = genericGitScope(secType.value);
+        if (generic) secPlaintext.value = "";
+        secPlaintext.parentElement.style.display = generic ? "none" : "";
+        readGitSecret = generic ? gitSecretFields(gitFields, "secGit") : null;
+        if (generic) return;
         if (secType.value === "rclone") {
           secPlaintextLabel.textContent = "Pega aqui el rclone.conf";
           secPlaintext.placeholder = "[miprod-s3]\ntype = s3\nprovider = Minio\nenv_auth = false\naccess_key_id = ...\nsecret_access_key = ...\nendpoint = https://s3.example.com\nregion = us-east-1";
           secHint.innerHTML = "El contenido debe tener exactamente una seccion <strong>[profile]</strong> y un campo <strong>type = ...</strong>. Se guardara como tipo <strong>file</strong> internamente.";
+        } else if (secType.value.startsWith("git-restore:")) {
+          secPlaintextLabel.textContent = "Token de escritura del destino";
+          secPlaintext.placeholder = "Token de acceso personal";
+          secHint.textContent = "Limita el acceso a los repositorios de destino. No reutilices el token de lectura del backup.";
         } else if (secType.value === "env") {
           secPlaintextLabel.textContent = "Valor de la variable de entorno";
           secPlaintext.placeholder = "ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE";
@@ -10262,15 +10726,20 @@ docker compose up -d
           e.preventDefault();
           await withBtnLoading(e.submitter, async () => {
             const uiType = document.getElementById("secType").value;
-            const backendType = uiType === "rclone" ? "file" : uiType;
+            const recovery = uiType.startsWith("git-restore:") || genericGitScope(uiType);
+            const plaintext = readGitSecret ? readGitSecret() : secPlaintext.value;
+            if (readGitSecret && !plaintext) return;
+            const backendType = recovery ? "generic" : uiType === "rclone" ? "file" : uiType;
             await apiPost("/api/v1/secrets", {
+              ...(recovery ? {scope: uiType} : {}),
               name: document.getElementById("secName").value.trim(),
               secret_type: backendType,
-              plaintext: document.getElementById("secPlaintext").value,
+              plaintext,
             });
             await refreshAll();
             document.getElementById("secName").value = "";
             document.getElementById("secPlaintext").value = "";
+            if (readGitSecret && gitFields.isConnected) updateSecPlaceholder();
           }, "Creando...").catch(() => {});
         });
       }
@@ -10336,7 +10805,10 @@ docker compose up -d
 
         const replaceToggle = document.getElementById("secReplaceToggle");
         const replaceField = document.getElementById("secReplaceField");
+        replaceField.style.display = "none";
 
+        const generic = genericGitScope(state.secrets.find(s => s.id === id)?.scope);
+        let replacement;
         function closeSecretEditModal() {
           overlay.classList.remove("open");
           overlay.innerHTML = "";
@@ -10348,11 +10820,14 @@ docker compose up -d
         overlay.addEventListener("click", (e) => { if (e.target === overlay) closeSecretEditModal(); });
 
         replaceToggle.addEventListener("change", () => {
+          replaceField.style.display = replaceToggle.checked ? "" : "none";
           if (replaceToggle.checked) {
             replaceField.classList.remove("hidden");
+            if (generic) replacement = gitSecretFields(replaceField, "editGit");
           } else {
             replaceField.classList.add("hidden");
-            document.getElementById("secEditPlaintext").value = "";
+            if (generic) replaceField.replaceChildren();
+            else document.getElementById("secEditPlaintext").value = "";
           }
         });
 
@@ -10361,7 +10836,7 @@ docker compose up -d
           const newName = document.getElementById("secEditName").value.trim();
           const patch = { name: newName };
           if (replaceToggle.checked) {
-            const plaintext = document.getElementById("secEditPlaintext").value;
+            const plaintext = generic ? replacement() : document.getElementById("secEditPlaintext").value;
             if (!plaintext) { alert("Debes ingresar el nuevo valor del secreto"); return; }
             patch.plaintext = plaintext;
           }

@@ -4,6 +4,9 @@ Vaultline provides centralized backup and restore for Docker volumes, Kubernetes
 PVCs, and explicit native filesystem paths, with a **Control Plane + Workers**
 architecture, web UI, Restic/Rclone support, and cold or hot backups.
 
+[Back up GitHub and Azure Repos directly from the Control Plane](doc/git-mirror.md)
+without registering a worker.
+
 ![UI Showcase](doc/ui-showcase.png)
 
 ## Características principales

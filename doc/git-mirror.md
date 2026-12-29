@@ -109,7 +109,7 @@ Using a signed-in Control Plane session:
   snapshot ID on success or sanitized error. Status is in memory, not history.
 - Operator: `POST /api/v1/git-backups/site/run` with JSON `{}` returns 202
   (queued), 409 if already active, or 404 for an unknown ID. Poll the GET
-  endpoint for completion. No Git URL, credential or path is accepted by HTTP.
+  endpoint for completion. The run endpoint accepts only configured source IDs.
 - Optional five-field cron uses the scheduler timezone. Omit for manual-only.
   Use a scheduler interval of 60 seconds or less. The queue is process-local;
   shutdown cancels pending operations. Missed runs are not replayed.
@@ -130,6 +130,11 @@ stores the normalized name so either format uses the same history.
 Public GitHub needs no token. For managed sources choose a provider secret
 (the cloud catalog returns `secret:<id>` as its alias). Existing file aliases
 and GitHub/Azure restoration PATs remain selectable. No token file is needed.
+
+Use **+ Crear secreto** in either form to save and select a provider secret.
+**Probar conexión** (admin POST `/api/v1/git-backups/check` with `provider`,
+`repository`, `credential`) probes read access without saving a source.
+It does not verify LFS, write access or Restic. Use **Validar destino** for recovery.
 
 Each URL has a separate bare cache. A first clone captures advertised refs;
 later runs fetch and prune refs and download LFS objects for all refs. Submodule

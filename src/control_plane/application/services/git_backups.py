@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from threading import Event, Lock, RLock
 
-from src.control_plane.infrastructure.git_access import bound_fields
+from src.control_plane.infrastructure.git_access import access, bound_fields
 from src.control_plane.infrastructure.git_mirror import BackupError, Budget, GitSource
 from src.control_plane.infrastructure.git_snapshot import snapshot
 from src.control_plane.infrastructure.git_recovery import GitRecovery
@@ -298,17 +298,37 @@ class GitBackups:
         with self.io:
             self._backup(name)
 
+    def _token(self, source, reference):
+        if isinstance(reference, str):
+            return self._read_secret(source, reference)
+        if reference is None:
+            return ""
+        token = reference.read_text(encoding="utf-8").strip()
+        if not token:
+            raise BackupError("empty credential")
+        return token
+
+    def check_connection(self, body):
+        if not isinstance(body, dict) or set(body) != {"provider", "repository", "credential"}:
+            raise ValueError("Invalid fields")
+        source, reference, _ = self._validate(dict(body, id="probe", cron=None))
+        if not self.io.acquire(blocking=False):
+            raise BlockingIOError
+        try:
+            token = self._token(source, reference)
+            with tempfile.TemporaryDirectory(prefix="git-check-") as work, access(source, token) as env:
+                budget = Budget(Path(work), min(self.seconds, 20), self.limit, self.cancel)
+                budget.run(["git", "ls-remote", "--", source.url, "HEAD"], env)
+            return {"repository": source.repository}
+        finally:
+            self.io.release()
+
     def _backup(self, name):
-        source, token_file, _ = self.sources[name]
+        source, reference, _ = self.sources[name]
         with self.lock:
             self.status[name].update(state="running", updated_at=utc_now())
         try:
-            if isinstance(token_file, str):
-                token = self._read_secret(source, token_file)
-            else:
-                token = token_file.read_text(encoding="utf-8").strip() if token_file else ""
-            if token_file and not token:
-                raise BackupError("empty credential")
+            token = self._token(source, reference)
             self.cache.mkdir(parents=True, exist_ok=True, mode=0o700)
             budget = Budget(self.cache, self.seconds, self.limit, self.cancel)
             profile, policy = self.bindings[name]

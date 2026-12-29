@@ -94,6 +94,10 @@ class GitView(unittest.TestCase):
             self.assertEqual(page.locator("#gitAdd,[data-git]").count(), 0)
             page.locator("[data-history]").click()
             page.locator("#gitVersions").get_by_text("Siguiente").wait_for()
+            self.assertEqual(page.locator("#gitSnapshot").get_attribute("title"), f"{0:064x}")
+            page.locator("#gitSnapshot").select_option(f"{3:064x}")
+            page.get_by_text("Ver ID completo", exact=True).click()
+            self.assertEqual(page.locator("#gitSnapshotId code").inner_text(), f"{3:064x}")
             self.assertEqual(page.locator("#gitHistory a").count(), 0)
             self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= innerWidth"))
             role = "operator"

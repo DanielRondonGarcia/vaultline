@@ -9952,14 +9952,23 @@ docker compose up -d
                 </select>
               </div>
               <div id="gitSnapshotActions"></div>
-            </div>` : ""}
+            </div>
+            <details id="gitSnapshotId" hidden><summary>Ver ID completo</summary><code></code></details>` : ""}
             ${data.total > 25 ? `<div class="git-actions">
               <button class="btn secondary sm" data-offset="${offset-25}" ${offset === 0 ? "disabled" : ""}>Anterior</button>
               <span>${offset+1}–${end} de ${data.total}</span>
               <button class="btn secondary sm" data-offset="${end}" ${end >= data.total ? "disabled" : ""}>Siguiente</button></div>` : ""}`;
           const snapshot = el("Snapshot");
           if (snapshot) {
-            snapshot.onchange = () => { el("SnapshotActions").innerHTML = actions(snapshot.value); };
+            const details = el("SnapshotId");
+            snapshot.onchange = () => {
+              const ref = snapshot.value;
+              const id = ref === "latest" ? "" : decodeURIComponent(ref);
+              snapshot.title = id;
+              details.hidden = !id;
+              details.querySelector("code").textContent = id;
+              el("SnapshotActions").innerHTML = actions(ref);
+            };
             snapshot.onchange();
           }
           versions.onclick = async event => {

@@ -25,6 +25,6 @@ def snapshot(source: GitSource, token: str, budget: Budget, destination: dict) -
     env.update(destination, GOMAXPROCS="2", RESTIC_PROGRESS_FPS="0.01")
     output = budget.run([
         "restic", "--no-cache", "backup", "--json", "--host", "vaultline-git",
-        "--tag", "git:" + source.key, mirror.name,
+        "--tag", "git:" + source.snapshot_scope, mirror.name,
     ], env, capture=True)
     return snapshot_id(output)

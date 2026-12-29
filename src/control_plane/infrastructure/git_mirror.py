@@ -105,7 +105,8 @@ class Budget:
                 if process.returncode:
                     raise BackupError(f"{args[0]} failed")
                 if capture:
-                    output.seek(0)
+                    # Restic emits the summary last, after optional progress events.
+                    output.seek(max(0, output.tell() - 65536))
                     return output.read(65536)
 
 

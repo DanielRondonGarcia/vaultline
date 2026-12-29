@@ -13,19 +13,23 @@ from .git_mirror import BackupError, child_environment
 
 
 class GitRecovery:
-    def __init__(self, source, budget, destination):
+    def __init__(self, source, budget, destination, include_legacy=False):
         self.budget = budget
         self.source = source
+        self.include_legacy = include_legacy
         self.env = dict(child_environment(), **destination, GOMAXPROCS="2")
 
     def history(self):
-        tag = "git:" + self.source.key
-        raw = self.budget.run(["restic", "--no-cache", "snapshots", "--json",
-                               "--host", "vaultline-git", "--tag", tag],
-                              self.env, capture=True, limit=8 * 1024**2)
+        tags = ["git:" + self.source.snapshot_scope]
+        if self.include_legacy and self.source.snapshot_scope != self.source.key:
+            tags.append("git:" + self.source.key)
+        command = ["restic", "--no-cache", "snapshots", "--json", "--host", "vaultline-git"]
+        for tag in tags:
+            command.extend(["--tag", tag])
+        raw = self.budget.run(command, self.env, capture=True, limit=8 * 1024**2)
         items = []
         for record in json.loads(raw):
-            if (record.get("hostname") != "vaultline-git" or record.get("tags") != [tag]
+            if (record.get("hostname") != "vaultline-git" or record.get("tags") not in [[tag] for tag in tags]
                     or not re.fullmatch("[a-f0-9]{64}", record["id"])):
                 continue
             items.append({"id": record["id"], "time": record["time"]})

@@ -36,6 +36,8 @@ class GitSource:
         else:
             raise ValueError("Expected github owner/repo or azure organization/project/repo")
         self.key = hashlib.sha256(self.url.encode()).hexdigest()
+        # Mirrors share URL cache bytes, never the lifecycle of a catalog entry.
+        self.snapshot_scope = self.key
 
     def environment(self, token: str):
         env = child_environment()

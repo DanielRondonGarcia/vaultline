@@ -79,6 +79,7 @@ class GitBackups:
             if not re.fullmatch("[A-Za-z0-9_-]{1,64}", name) or name in self.sources:
                 raise ValueError("Invalid or duplicate Git source id")
             source = GitSource(item["provider"], item["repository"])
+            source.snapshot_scope = source.key + ":" + name
             cron = item.get("cron")
             if cron is not None:
                 _parse_cron_expression(cron)
@@ -117,6 +118,7 @@ class GitBackups:
         if not re.fullmatch("[A-Za-z0-9_-]{1,64}", item["id"]):
             raise ValueError("Invalid identifier")
         source = GitSource(item["provider"], item["repository"])
+        source.snapshot_scope = source.key + ":" + item["id"]
         cron = item["cron"]
         if cron is not None:
             if not isinstance(cron, str) or len(cron) > 128:
@@ -177,7 +179,7 @@ class GitBackups:
                 source = self._validate(item)
                 profile, policy = self._binding(item)
                 self.storage.resolve(profile, source[0].key)
-                self.storage.retention(policy, source[0].key)
+                self.storage.retention(policy, source[0].snapshot_scope)
                 updated[name] = item
             folder = self.catalog_path.parent
             folder.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -244,10 +246,11 @@ class GitBackups:
                 elif storage != "current":
                     raise LookupError
                 self.reading = name
+                unique = sum(s.key == source.key for s, _, _ in self.sources.values()) == 1
             self.cache.mkdir(parents=True, exist_ok=True, mode=0o700)
             budget = Budget(self.cache, self.seconds, self.limit, self.cancel)
             with self.storage.destination(profile, source.key) as destination:
-                yield GitRecovery(source, budget, destination)
+                yield GitRecovery(source, budget, destination, include_legacy=unique)
         finally:
             with self.lock:
                 self.reading = None
@@ -268,7 +271,7 @@ class GitBackups:
             self.cache.mkdir(parents=True, exist_ok=True, mode=0o700)
             budget = Budget(self.cache, self.seconds, self.limit, self.cancel)
             profile, policy = self.bindings[name]
-            command = self.storage.retention(policy, source.key)
+            command = self.storage.retention(policy, source.snapshot_scope)
             with self.storage.destination(profile, source.key) as destination:
                 result = snapshot(source, token, budget, destination)
                 if command:

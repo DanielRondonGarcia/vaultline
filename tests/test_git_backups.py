@@ -188,6 +188,7 @@ class AgentlessTests(unittest.TestCase):
         item = self.profile_item()
         lane = self.app.git_backups
         self.assertTrue(lane.change(dict(item, action="create")))
+        self.assertTrue(lane.change(dict(item, action="create", id="audit", retention_policy_id=None)))
         run = ["restic", "--no-cache", "-r", str(self.remote)]
         env = dict(os.environ, RESTIC_PASSWORD="lab-secret")
         subprocess.check_call(run + ["init"], env=env)
@@ -197,13 +198,20 @@ class AgentlessTests(unittest.TestCase):
         mirror = lane.cache / (lane.sources["web"][0].key + ".git")
         mirror.mkdir(parents=True)
         with patch("src.control_plane.infrastructure.git_snapshot.acquire", return_value=mirror):
+            (mirror / "file").write_text("audit")
+            lane._execute("audit")
+            before = self.recovery(name="audit")[1]["items"]
+            self.assertEqual(len(before), 1)
+            self.assertEqual(self.recovery(name="web")[1]["items"], [])
             for value in ("one", "two"):
                 (mirror / "file").write_text(value)
                 lane._execute("web")
                 self.assertEqual(lane.status["web"]["state"], "success", lane.status["web"])
         records = json.loads(subprocess.check_output(run + ["snapshots", "--json"], env=env))
         self.assertEqual(sum("git:other" in r["tags"] for r in records), 2)
-        self.assertEqual(len(records), 3)
+        self.assertEqual(len(records), 4)
+        self.assertEqual(self.recovery(name="audit")[1]["items"], before)
+        self.assertEqual(len(self.recovery(name="web")[1]["items"]), 1)
 
     def recovery(self, suffix="", role="operator", method="GET", name="gh"):
         auth = self.app.auth_service

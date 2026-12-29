@@ -11,6 +11,11 @@
 .git-view :is(.card, .field, input, select) { min-width: 0; overflow-wrap: anywhere; }
 .git-view summary { cursor: pointer; font-size: 13px; }
 .git-view [role="alert"] { color: var(--destructive); }
+.git-view #gitHistory:empty { display: none; }
+.git-view .git-version, .git-view .git-latest { border-top: 1px solid var(--border); padding: 12px 0; font-size: 13px; }
+.git-view .git-latest { color: var(--foreground); }
+.git-view .git-actions a { text-decoration: none; }
+.git-view #gitHistoryStatus { font-size: 13px; overflow-wrap: anywhere; }
 
 .btn {
   display: inline-flex;

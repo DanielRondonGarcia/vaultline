@@ -36,7 +36,7 @@ Static JSON sources also accept `storage_profile_id` and `retention_policy_id`.
 For profile-only installations omit both top-level `repository` and `password_file`.
 Existing entries without a profile continue to use the configured local repository.
 No selected policy means no automatic forget. A policy starts applying on the
-next successful backup, including older snapshots of that Git URL at that destination.
+next successful backup for the same Git URL and source ID at that destination.
 
 Use a pre-initialized Restic repository accessible from the Control Plane.
 Local paths refer to its filesystem, not a worker. For rclone use
@@ -46,8 +46,11 @@ use a stable git-<URL hash> suffix. Worker mounts and plaintext profile password
 are not supported. File secrets are staged privately for each operation.
 
 Retention uses the existing keep rules with host `vaultline-git` and the
-canonical Git URL tag. Do not assign competing policies to aliases of the same
-repository. Prune performs repository-wide garbage collection; schedule it
+canonical Git URL hash plus the source ID. Reusing an ID for the same URL
+resumes that history. URL-only snapshots from earlier releases are never
+forgotten by this policy. They are visible when exactly one entry owns the
+URL; for ambiguous aliases use the manual Restic recovery procedure.
+Prune performs repository-wide garbage collection; schedule it
 accordingly. A retention error keeps the confirmed snapshot ID visible.
 
 ## Run and monitor
@@ -119,6 +122,14 @@ not previously stored snapshots. Use a private, dedicated, quota-limited volume:
 periodic logical-size checks are not a filesystem hard limit.
 
 ## Recovery
+
+In **Backups Git**, select **Historial y copias**. Choose the current storage
+or **Destino local anterior** if migrating from a local deployment. Use the
+top row for the latest copy or a dated row for a specific version. **Código
+ZIP** exports files, **Mirror ZIP + LFS** exports the bare repository, and
+**Restaurar** creates a separate server-side directory after confirmation.
+Viewers only see dates and IDs. If a profile is changed to another profile,
+select the previous profile again to access its repository.
 
 Use `GET /api/v1/git-backups/{id}/snapshots?offset=0` for 25 rows at a time.
 The Control Plane resolves `latest` within the selected repository and Git

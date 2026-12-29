@@ -1,10 +1,12 @@
 """Single-process, bounded Git backup lane for operator-defined repositories."""
 import json
+import os
 import re
+import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
-from threading import Event, Lock
+from threading import Event, RLock
 
 from src.control_plane.infrastructure.git_mirror import BackupError, Budget, GitSource
 from src.control_plane.infrastructure.git_snapshot import snapshot
@@ -46,8 +48,25 @@ class GitBackups:
         self.sources = {}
         self.status = {}
         self.last = {}
-        if not 1 <= len(config["sources"]) <= 100:
-            raise ValueError("Configure between 1 and 100 Git sources")
+        self.catalog_path = None
+        self.credentials = {}
+        self.managed = {}
+        if "catalog_dir" in config:
+            directory = absolute(config["catalog_dir"])
+            if directory.is_relative_to(self.cache) or directory.is_relative_to(dest):
+                raise ValueError("Catalog must be outside cache and backup storage")
+            self.catalog_path = directory / "git-sources.json"
+            for alias, entry in config.get("credentials", {}).items():
+                if not re.fullmatch("[A-Za-z0-9_-]{1,64}", alias) or entry["provider"] not in ("github", "azure"):
+                    raise ValueError("Invalid Git credential alias")
+                token = absolute(entry["token_file"])
+                if token.is_relative_to(self.cache) or token == self.catalog_path:
+                    raise ValueError("Invalid Git credential path")
+                self.credentials[alias] = (entry["provider"], token)
+            if self.catalog_path == password or self.catalog_path.is_symlink():
+                raise ValueError("Invalid Git catalog path")
+        if len(config["sources"]) > 100 or (not self.catalog_path and not config["sources"]):
+            raise ValueError("Invalid Git source count")
         for item in config["sources"]:
             name = item["id"]
             if not re.fullmatch("[A-Za-z0-9_-]{1,64}", name) or name in self.sources:
@@ -57,16 +76,100 @@ class GitBackups:
             if cron is not None:
                 _parse_cron_expression(cron)
             token = absolute(item["token_file"]) if "token_file" in item else None
-            if token and token.is_relative_to(self.cache):
+            if token and (token.is_relative_to(self.cache) or token == self.catalog_path):
                 raise ValueError("Keep credentials outside the Git cache")
             if item["provider"] == "azure" and not token:
                 raise ValueError("Azure Repos requires a read-only token file")
             self.sources[name] = source, token, cron
-            self.status[name] = {"id": name, "provider": item["provider"], "cron": cron, "state": "idle"}
-        self.lock = Lock()
+            self.status[name] = self._idle(item)
+        if self.catalog_path and self.catalog_path.exists():
+            for item in json.loads(self.catalog_path.read_text(encoding="utf-8")):
+                source = self._validate(item)
+                if item["id"] in self.sources or len(self.sources) >= 100:
+                    raise ValueError("Duplicate or excess Git source")
+                self._install(item, source)
+        self.lock = RLock()
         self.closing = False
         self.cancel = Event()
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="cp-git")
+
+    @staticmethod
+    def _idle(item):
+        return {"id": item["id"], "provider": item["provider"], "repository": item["repository"],
+                "cron": item.get("cron"), "state": "idle"}
+
+    def _validate(self, item):
+        if set(item) != {"id", "provider", "repository", "cron", "credential"}:
+            raise ValueError("Invalid fields")
+        if not all(isinstance(item[key], str) for key in ("id", "provider", "repository", "credential")):
+            raise ValueError("Invalid fields")
+        if not re.fullmatch("[A-Za-z0-9_-]{1,64}", item["id"]):
+            raise ValueError("Invalid identifier")
+        source = GitSource(item["provider"], item["repository"])
+        cron = item["cron"]
+        if cron is not None:
+            if not isinstance(cron, str) or len(cron) > 128:
+                raise ValueError("Invalid cron")
+            _parse_cron_expression(cron)
+        token = None
+        if item["credential"] or item["provider"] == "azure":
+            credential = self.credentials.get(item["credential"])
+            if not credential or credential[0] != item["provider"]:
+                raise ValueError("Invalid credential")
+            token = credential[1]
+        return source, token, cron
+
+    def _install(self, item, source):
+        name = item["id"]
+        self.managed[name] = dict(item)
+        self.sources[name] = source
+        self.status[name] = self._idle(item)
+
+    def catalog(self):
+        with self.lock:
+            return {"enabled": bool(self.catalog_path), "items": list(self.managed.values()),
+                    "credentials": [{"alias": key, "provider": value[0]}
+                                    for key, value in self.credentials.items()]}
+
+    def change(self, body):
+        item = dict(body)
+        action = item.pop("action", None)
+        name = item.get("id")
+        if action not in ("create", "update", "delete") or not isinstance(name, str):
+            raise ValueError("Invalid action")
+        with self.lock:
+            if not self.catalog_path or self.closing:
+                return False
+            if action == "create":
+                if name in self.sources or len(self.sources) >= 100:
+                    return False
+            elif name not in self.managed or self.status[name]["state"] in ("queued", "running"):
+                return False
+            updated = self.managed.copy()
+            if action == "delete":
+                if set(item) != {"id"}:
+                    raise ValueError("Invalid fields")
+                del updated[name]
+            else:
+                source = self._validate(item)
+                updated[name] = item
+            folder = self.catalog_path.parent
+            folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+            temp = tempfile.NamedTemporaryFile(mode="w", dir=folder, delete=False, encoding="utf-8")
+            try:
+                with temp:
+                    json.dump(list(updated.values()), temp, indent=2)
+                    temp.flush()
+                    os.fsync(temp.fileno())
+                os.replace(temp.name, self.catalog_path)
+            finally:
+                Path(temp.name).unlink(missing_ok=True)
+            if action == "delete":
+                del self.managed[name], self.sources[name], self.status[name]
+                self.last.pop(name, None)
+            else:
+                self._install(item, source)
+            return True
 
     def listing(self):
         with self.lock:
@@ -86,9 +189,10 @@ class GitBackups:
             return dict(row)
 
     def tick(self, now):
-        for name, (_, _, cron) in self.sources.items():
-            if cron and cron_matches(cron, now):
-                self.submit(name, now)
+        with self.lock:
+            for name, (_, _, cron) in self.sources.items():
+                if cron and cron_matches(cron, now):
+                    self.submit(name, now)
 
     def _execute(self, name):
         source, token_file, _ = self.sources[name]

@@ -825,6 +825,12 @@ class ControlPlaneRequestHandler(ManualBackupTransferHTTPMixin, ManualBackupDown
                     },
                     head_only=head_only,
                 )
+            if path == "/api/v1/git-backups/catalog":
+                if not self._require_auth(ROLE_ADMIN, head_only=head_only, api_mode=True):
+                    return
+                lane = self.server.application.git_backups
+                result = lane.catalog() if lane else {"enabled": False, "items": [], "credentials": []}
+                return self._write_json(200, result, head_only=head_only)
             if path == "/api/v1/git-backups":
                 if not self._require_auth(ROLE_VIEWER, head_only=head_only, api_mode=True):
                     return
@@ -1728,13 +1734,31 @@ class ControlPlaneRequestHandler(ManualBackupTransferHTTPMixin, ManualBackupDown
                 )
                 return self._write_json(200, _to_jsonable(job))
 
+            if path == "/api/v1/git-backups/catalog":
+                if not self._require_auth(ROLE_ADMIN, api_mode=True):
+                    return
+                lane = self.server.application.git_backups
+                try:
+                    if not isinstance(body, dict):
+                        raise ValueError("Invalid fields")
+                    changed = lane and lane.change(body)
+                except (ValueError, OverflowError):
+                    return self._write_json(400, {"error": "Invalid Git repository, credential or cron"})
+                except OSError:
+                    return self._write_json(503, {"error": "Git catalog unavailable"})
+                if not changed:
+                    return self._write_json(409, {"error": "Git source unavailable or catalog full"})
+                return self._write_json(200, {"ok": True})
             if len(parts) == 5 and parts[:3] == ["api", "v1", "git-backups"] and parts[4] == "run":
                 if not self._require_auth(ROLE_OPERATOR, api_mode=True):
                     return
                 lane = self.server.application.git_backups
-                if not lane or parts[3] not in lane.sources:
+                try:
+                    if not lane:
+                        raise KeyError
+                    result = lane.submit(parts[3])
+                except KeyError:
                     return self._write_json(404, {"error": "Git source not found"})
-                result = lane.submit(parts[3])
                 if not result:
                     return self._write_json(409, {"error": "Git backup busy"})
                 return self._write_json(202, result)

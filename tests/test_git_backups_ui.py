@@ -49,7 +49,9 @@ class GitView(unittest.TestCase):
                             "storage_profiles": [{"id": "cloud", "name": "Cloud Store"}],
                             "retention_policies": [{"id": "daily", "name": "Daily"}], "legacy": True}
                 elif path.endswith("/snapshots"):
-                    data = {"total": 1, "items": [{"id": "a" * 64, "time": "2026-12-22T00:00:00Z"}]}
+                    start = 25 if "offset=25" in request.url else 0
+                    data = {"total": 26, "items": [{"id": f"{i:064x}", "time": "2026-12-22T00:00:00Z"}
+                                                  for i in range(start, min(start + 25, 26))]}
                 elif path.endswith("/cross-check"):
                     self.assertEqual(request.method, "POST")
                     transfers.append(request.post_data_json)
@@ -91,7 +93,7 @@ class GitView(unittest.TestCase):
             page.get_by_text("org/Team Project/api", exact=True).wait_for()
             self.assertEqual(page.locator("#gitAdd,[data-git]").count(), 0)
             page.locator("[data-history]").click()
-            page.get_by_text("aaaaaaaaaaaa", exact=True).wait_for()
+            page.locator("#gitVersions").get_by_text("Siguiente").wait_for()
             self.assertEqual(page.locator("#gitHistory a").count(), 0)
             self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= innerWidth"))
             role = "operator"
@@ -108,8 +110,21 @@ class GitView(unittest.TestCase):
             page.on("dialog", lambda dialog: dialog.accept())
             page.locator("[data-history]").click()
             page.locator('#gitHistory a[href*="/latest/code"]').wait_for()
-            page.locator('#gitHistory a[href*="/' + "a" * 64 + '/mirror"]').wait_for()
+            self.assertEqual(page.locator("[data-restore]").count(), 1)
+            self.assertEqual(page.locator("#gitHistory a").count(), 2)
+            page.locator("#gitSnapshot").select_option(f"{9:064x}")
+            page.locator('#gitHistory a[href*="/' + f"{9:064x}" + '/code"]').wait_for()
+            self.assertEqual(page.locator("[data-restore]").get_attribute("data-restore"), f"{9:064x}")
+            page.get_by_role("button", name="Siguiente", exact=True).click()
+            page.locator('#gitHistory a[href*="/' + f"{25:064x}" + '/mirror"]').wait_for()
+            self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= innerWidth"))
+            page.get_by_role("button", name="Anterior", exact=True).click()
+            page.locator('#gitHistory a[href*="/latest/code"]').wait_for()
             page.locator("#gitHistory [data-restore]").first.click()
+            page.locator("#scmProvider").select_option("azure")
+            page.locator("#scmSecret").select_option("az-write")
+            page.locator("#scmProvider").select_option("github")
+            self.assertEqual(page.locator("#scmSecret").input_value(), "")
             page.locator("#scmOwner").fill("example")
             page.locator("#scmRepo").fill("api-backup")
             self.assertEqual(page.locator("#scmProject").count(), 0)
@@ -142,6 +157,13 @@ class GitView(unittest.TestCase):
             page.get_by_text("example/web", exact=True).wait_for()
             page.locator("[data-history]").click()
             page.locator("#gitHistory [data-restore]").last.click()
+            page.locator("#scmProvider").select_option("github")
+            page.locator("#scmSecret").select_option("gh-write")
+            page.locator("#scmOwner").fill("EXAMPLE")
+            page.locator("#scmRepo").fill("web")
+            page.locator("#scmValidate").click()
+            page.get_by_text("Elige un repositorio distinto del origen.").wait_for()
+            page.locator("#scmProvider").select_option("azure")
             page.locator("#scmProject").fill("New Project")
             page.locator("#scmSecret").select_option("az-write")
             page.locator("#scmClose").click()

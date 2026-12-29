@@ -348,27 +348,28 @@ class AgentlessTests(unittest.TestCase):
 
         with patch.object(cp, "dispatch_backup_for_target") as dispatch, \
                 patch.object(cross, "destination", side_effect=local_destination):
-            for name, provider, repository in (("gh", "azure", "org/team/recovered"), ("az", "github", "org/recovered")):
+            for name in ("gh", "az"):
                 mirror = lane.cache / (lane.sources[name][0].key + ".git")
                 git("clone", "--mirror", str(checkout), str(mirror))
                 git("remote", "set-url", "origin", "https://offline.invalid", cwd=mirror)
                 with patch("src.control_plane.infrastructure.git_snapshot.acquire", return_value=mirror):
                     lane._execute(name)
                 mirror.rename(self.root / (name + ".offline"))
-                remote = self.root / (name + ".git")
-                git("init", "--bare", str(remote))
-                secret = cp.create_secret(provider, "git-restore:" + provider, "generic", "lab-token")
-                request = dict(provider=provider, repository=repository, secret_id=secret.id)
-                status, plan = self.recovery("/latest/cross-check", "admin", "POST", name, request)
-                self.assertEqual(status, 200, plan)
-                self.assertEqual(git("ls-remote", remote.as_uri()), b"")
-                status, result = self.recovery("/" + plan["snapshot_id"] + "/cross-restore", "admin",
-                                               "POST", name, dict(ticket=plan["ticket"], confirm=repository))
-                self.assertEqual(status, 200, result)
-                self.assertEqual(git("rev-parse", "refs/heads/main", cwd=remote), expected)
-                self.assertEqual(git("rev-parse", "refs/tags/release", cwd=remote), expected)
-                self.assertNotIn(b"refs/pull", git("show-ref", cwd=remote))
-                self.assertFalse(list(lane.cache.glob("cross-*")))
+                for provider, repository in (("azure", "org/team/recovered"), ("github", "org/recovered")):
+                    remote = self.root / (name + provider + ".git")
+                    git("init", "--bare", str(remote))
+                    secret = cp.create_secret(name + provider, "git-restore:" + provider, "generic", "lab-token")
+                    request = dict(provider=provider, repository=repository, secret_id=secret.id)
+                    status, plan = self.recovery("/latest/cross-check", "admin", "POST", name, request)
+                    self.assertEqual(status, 200, plan)
+                    self.assertEqual(git("ls-remote", remote.as_uri()), b"")
+                    status, result = self.recovery("/" + plan["snapshot_id"] + "/cross-restore", "admin",
+                                                   "POST", name, dict(ticket=plan["ticket"], confirm=repository))
+                    self.assertEqual(status, 200, result)
+                    self.assertEqual(git("rev-parse", "refs/heads/main", cwd=remote), expected)
+                    self.assertEqual(git("rev-parse", "refs/tags/release", cwd=remote), expected)
+                    self.assertNotIn(b"refs/pull", git("show-ref", cwd=remote))
+                    self.assertFalse(list(lane.cache.glob("cross-*")))
             dispatch.assert_not_called()
 
     def test_bad_config(self):

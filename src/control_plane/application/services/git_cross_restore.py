@@ -74,7 +74,7 @@ class GitCrossRestore:
                 if set(body) != {"provider", "repository", "secret_id"}:
                     raise ValueError
                 provider, repo, secret_id = body["provider"], body["repository"], body["secret_id"]
-            target = destination(reader.source.provider, provider, repo)
+            target = destination(reader.source, provider, repo)
             if not isinstance(secret_id, str):
                 raise ValueError
             secret = self.service.get_secret(secret_id)

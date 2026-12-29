@@ -9800,32 +9800,22 @@ docker compose up -d
 
       function crossRestore(row, ref, url, query) {
         if (!admin) return;
-        const azure = row.provider === "github";
-        const provider = azure ? "azure" : "github";
-        const destination = azure ? "Azure DevOps" : "GitHub";
-        const aliases = (catalog.restore_credentials || []).filter(item => item.provider === provider);
         const dialog = document.createElement("dialog");
         dialog.className = "git-transfer";
         dialog.setAttribute("aria-labelledby", "scmTitle");
         dialog.innerHTML = `
           <div class="card">
-            <div class="git-line"><strong id="scmTitle">Restaurar en ${destination}</strong>
+            <div class="git-line"><strong id="scmTitle">Restaurar en otro repositorio</strong>
               <button class="btn ghost sm" id="scmClose">Cerrar</button></div>
-            <div class="meta">Origen · ${azure ? "GitHub" : "Azure DevOps"} · ${escapeHtml(row.repository)}</div>
+            <div class="meta">Origen · ${row.provider === "github" ? "GitHub" : "Azure DevOps"} · ${escapeHtml(row.repository)}</div>
             <div class="support">Copia · ${ref === "latest" ? "Última disponible al validar" : escapeHtml(ref.slice(0, 12))}</div>
-            <p class="support">Crea primero un repositorio vacío en ${destination}, sin README ni archivos iniciales.
+            <p class="support">Crea primero otro repositorio vacío, sin README ni archivos iniciales.
               Comprueba su visibilidad y sus automatizaciones. No se modificará el origen.</p>
             <form id="scmForm">
               <fieldset id="scmInputs">
-                <div class="field"><label for="scmOwner">${azure ? "Organización" : "Usuario u organización"}</label>
-                  <input id="scmOwner" required maxlength="150" autocomplete="off"></div>
-                ${azure ? '<div class="field"><label for="scmProject">Proyecto</label><input id="scmProject" required maxlength="150" autocomplete="off"></div>' : ""}
-                <div class="field"><label for="scmRepo">Repositorio de destino</label>
-                  <input id="scmRepo" required maxlength="150" placeholder="Nombre sin URL ni sufijo .git" autocomplete="off"></div>
-                <div class="field"><label for="scmSecret">Credencial de escritura · ${destination}</label>
-                  <select id="scmSecret" required><option value="">Selecciona un secreto</option></select></div>
-                ${aliases.length ? "" : `<div class="helper">Crea un secreto de tipo «Restauración Git · ${destination}» en <a href="#/secrets">Secretos</a>.</div>`}
-                <button class="btn primary" id="scmValidate" ${aliases.length ? "" : "disabled"}>Validar destino</button>
+                <div class="field"><label for="scmProvider">Proveedor de destino</label>
+                  <select id="scmProvider"><option value="github">GitHub</option><option value="azure">Azure DevOps</option></select></div>
+                <div id="scmFields"></div>
               </fieldset>
             </form>
             <div id="scmStatus" role="status" aria-live="polite"></div>
@@ -9834,7 +9824,26 @@ docker compose up -d
         root.append(dialog);
         const field = id => dialog.querySelector("#scm" + id);
         const status = text => { field("Status").textContent = text; };
-        for (const item of aliases) field("Secret").add(new Option(item.name, item.id));
+        const selector = field("Provider");
+        function renderTarget() {
+          const azure = selector.value === "azure";
+          const destination = selector.selectedOptions[0].text;
+          const aliases = (catalog.restore_credentials || []).filter(item => item.provider === selector.value);
+          status("");
+          field("Fields").innerHTML = `
+                <div class="field"><label for="scmOwner">${azure ? "Organización" : "Usuario u organización"}</label>
+                  <input id="scmOwner" required maxlength="150" autocomplete="off"></div>
+                ${azure ? '<div class="field"><label for="scmProject">Proyecto</label><input id="scmProject" required maxlength="150" autocomplete="off"></div>' : ""}
+                <div class="field"><label for="scmRepo">Repositorio de destino</label>
+                  <input id="scmRepo" required maxlength="150" placeholder="Nombre sin URL ni sufijo .git" autocomplete="off"></div>
+                <div class="field"><label for="scmSecret">Credencial de escritura · ${destination}</label>
+                  <select id="scmSecret" required><option value="">Selecciona un secreto</option></select></div>
+                ${aliases.length ? "" : `<div class="helper">Crea un secreto de tipo «Restauración Git · ${destination}» en <a href="#/secrets">Secretos</a>.</div>`}
+                <button class="btn primary" id="scmValidate" ${aliases.length ? "" : "disabled"}>Validar destino</button>`;
+          for (const item of aliases) field("Secret").add(new Option(item.name, item.id));
+        }
+        selector.onchange = renderTarget;
+        renderTarget();
         field("Close").onclick = () => dialog.close();
         dialog.onclose = () => dialog.remove();
         dialog.oncancel = event => { if (field("Close").disabled) event.preventDefault(); };
@@ -9842,10 +9851,14 @@ docker compose up -d
         field("Form").onsubmit = async event => {
           event.preventDefault();
           if (field("Inputs").disabled) return;
-          const ids = azure ? ["Owner", "Project", "Repo"] : ["Owner", "Repo"];
+          const provider = selector.value;
+          const destination = selector.selectedOptions[0].text;
+          const ids = provider === "azure" ? ["Owner", "Project", "Repo"] : ["Owner", "Repo"];
           const parts = ids.map(id => field(id).value.trim());
           if (parts.some(part => !part || part.includes("/"))) return status("Usa nombres individuales, no una URL.");
           const repository = parts.join("/");
+          if (provider === row.provider && repository.toLowerCase() === row.repository.toLowerCase())
+            return status("Elige un repositorio distinto del origen.");
           const secret_id = field("Secret").value;
           field("Inputs").disabled = true;
           status("Verificando la copia, el acceso y el repositorio vacío…");
@@ -9924,21 +9937,31 @@ docker compose up -d
         const actions = ref => canRun ? `<div class="git-actions">
           <a class="btn secondary sm" download href="${url}/${ref}/code${query}">Código ZIP</a>
           <a class="btn secondary sm" download href="${url}/${ref}/mirror${query}">Mirror ZIP + LFS</a>
-          ${admin ? `<button class="btn secondary sm" data-restore="${ref}">Restaurar en ${row.provider === "github" ? "Azure DevOps" : "GitHub"}</button>` : ""}</div>` : "";
+          ${admin ? `<button class="btn primary sm" data-restore="${ref}">Restaurar</button>` : ""}</div>` : "";
         try {
           const data = await apiGet(url + query + "&offset=" + offset);
           if (!valid()) return;
           status.textContent = data.total ? `${data.total} copias · Más recientes primero` : "No hay copias en este destino.";
           const end = offset + data.items.length;
           versions.innerHTML = `
-            ${data.total && canRun ? `<div class="git-line git-latest"><strong>Última copia disponible</strong>${actions("latest")}</div>` : ""}
-            ${data.items.map(item => `<div class="git-line git-version">
-              <div>${escapeHtml(fmtDate(item.time))} · <code title="${escapeHtml(item.id)}">${escapeHtml(item.id.slice(0,12))}</code></div>
-              ${actions(encodeURIComponent(item.id))}</div>`).join("")}
+            ${data.items.length ? `<div class="git-line git-selection">
+              <div class="field"><label for="gitSnapshot">Copia de seguridad</label>
+                <select id="gitSnapshot">
+                  ${!offset && canRun ? '<option value="latest">Última copia disponible</option>' : ""}
+                  ${data.items.map(item => `<option value="${encodeURIComponent(item.id)}">${escapeHtml(fmtDate(item.time))} · ${escapeHtml(item.id.slice(0,12))}</option>`).join("")}
+                </select>
+              </div>
+              <div id="gitSnapshotActions"></div>
+            </div>` : ""}
             ${data.total > 25 ? `<div class="git-actions">
               <button class="btn secondary sm" data-offset="${offset-25}" ${offset === 0 ? "disabled" : ""}>Anterior</button>
               <span>${offset+1}–${end} de ${data.total}</span>
               <button class="btn secondary sm" data-offset="${end}" ${end >= data.total ? "disabled" : ""}>Siguiente</button></div>` : ""}`;
+          const snapshot = el("Snapshot");
+          if (snapshot) {
+            snapshot.onchange = () => { el("SnapshotActions").innerHTML = actions(snapshot.value); };
+            snapshot.onchange();
+          }
           versions.onclick = async event => {
             const button = event.target.closest("button");
             if (!button || button.disabled) return;

@@ -11,14 +11,19 @@ from src.control_plane.infrastructure.git_transfer import GitTransfer, Occupied,
 
 
 class GitTransferTests(unittest.TestCase):
-    def test_only_opposite_cloud_and_canonical_names(self):
-        self.assertEqual(destination("github", "azure", "team/Project One/repo").url,
+    def test_both_clouds_and_canonical_names(self):
+        self.assertEqual(destination(GitSource("github", "org/site"), "azure", "team/Project One/repo").url,
                          "https://dev.azure.com/team/Project%20One/_git/repo")
-        self.assertEqual(destination("azure", "github", "owner/site").url,
+        self.assertEqual(destination(GitSource("azure", "org/prj/site"), "github", "owner/site").url,
                          "https://github.com/owner/site.git")
-        for provider, target in [("github", "team/site"), ("azure", "https://evil"), ("azure", "org/../x")]:
+        for provider, source, other in [("github", "team/site", "team/new"), ("azure", "org/p/site", "org/p/new")]:
+            origin = GitSource(provider, source)
+            self.assertEqual(destination(origin, provider, other).provider, provider)
             with self.assertRaises(ValueError):
-                destination("github", provider, target)
+                destination(origin, provider, source.upper())
+        for provider, target in [("github", "org/site"), ("azure", "https://evil"), ("azure", "org/../x")]:
+            with self.assertRaises(ValueError):
+                destination(GitSource("github", "org/site"), provider, target)
 
     @unittest.skipUnless(shutil.which("git-lfs"), "Git LFS required")
     def test_portable_refs_and_lfs_without_access_to_origin(self):

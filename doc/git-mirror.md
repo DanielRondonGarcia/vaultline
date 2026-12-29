@@ -123,11 +123,11 @@ periodic logical-size checks are not a filesystem hard limit.
 
 ## Recovery
 
-### Cross-provider recovery
+### Git recovery within or across providers
 
 Create an **empty** GitHub or Azure Repos Git repository first. Do not
-initialize it with a README, license or .gitignore. Select the opposite
-provider from the backup. A new, empty destination is required; Vaultline
+initialize it with a README, license or .gitignore. Either provider is
+supported regardless of the source. Choose a different repository. Vaultline
 does not create provider projects or repositories, overwrite existing refs,
 or modify the source. Review the destination visibility and disable unwanted
 CI triggers before restoring code.
@@ -147,7 +147,9 @@ back by deleting remote data. A successful push requires matching remote refs.
 Only administrators can initiate this workflow. In **Secretos → Crear secreto**
 choose **Restauración Git · GitHub** or **Restauración Git · Azure DevOps**.
 Then open **Backups Git → Historial y copias**, select a snapshot or the
-latest copy, and click **Restaurar en Azure DevOps** or **Restaurar en GitHub**.
+latest copy, and click **Restaurar**. Choose GitHub or Azure DevOps.
+History shows 25 snapshots per page with one set of actions for the selection.
+The first page defaults to latest; other pages select their first snapshot by ID.
 Provide the owner or organization, Azure project when applicable, repository
 name and credential. Check the verified snapshot, branch count and tag count
 before typing the exact displayed path and publishing. Use a separate destination

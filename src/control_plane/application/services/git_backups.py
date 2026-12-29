@@ -11,6 +11,7 @@ from threading import Event, RLock
 from src.control_plane.infrastructure.git_mirror import BackupError, Budget, GitSource
 from src.control_plane.infrastructure.git_snapshot import snapshot
 from .scheduler_service import cron_matches, _parse_cron_expression
+from .git_storage import GitStorage
 
 
 def absolute(value):
@@ -31,18 +32,22 @@ def utc_now():
 
 class GitBackups:
     @classmethod
-    def load(cls, path):
+    def load(cls, path, service=None):
         if not path:
             return None
-        return cls(json.loads(absolute(path).read_text(encoding="utf-8-sig")))
+        return cls(json.loads(absolute(path).read_text(encoding="utf-8-sig")), service)
 
-    def __init__(self, config):
+    def __init__(self, config, service=None):
         self.cache = absolute(config["cache"])
-        dest = absolute(config["repository"])
-        password = absolute(config["password_file"])
-        if self.cache.is_relative_to(dest) or dest.is_relative_to(self.cache) or password.is_relative_to(self.cache):
-            raise ValueError("Git cache must be separate from credentials and destination")
-        self.destination = {"RESTIC_REPOSITORY": str(dest), "RESTIC_PASSWORD_FILE": str(password)}
+        dest = password = self.destination = None
+        if "repository" in config or "password_file" in config:
+            dest = absolute(config.get("repository"))
+            password = absolute(config.get("password_file"))
+            if self.cache.is_relative_to(dest) or dest.is_relative_to(self.cache) or password.is_relative_to(self.cache):
+                raise ValueError("Git cache must be separate from credentials and destination")
+            self.destination = {"RESTIC_REPOSITORY": str(dest), "RESTIC_PASSWORD_FILE": str(password)}
+        self.storage = GitStorage(service, self.cache, self.destination)
+        self.bindings = {}
         self.seconds = positive(config.get("timeout_seconds", 1800))
         self.limit = positive(config.get("max_cache_bytes", 10 * 1024**3))
         self.sources = {}
@@ -53,7 +58,7 @@ class GitBackups:
         self.managed = {}
         if "catalog_dir" in config:
             directory = absolute(config["catalog_dir"])
-            if directory.is_relative_to(self.cache) or directory.is_relative_to(dest):
+            if directory.is_relative_to(self.cache) or (dest and directory.is_relative_to(dest)):
                 raise ValueError("Catalog must be outside cache and backup storage")
             self.catalog_path = directory / "git-sources.json"
             for alias, entry in config.get("credentials", {}).items():
@@ -81,6 +86,7 @@ class GitBackups:
             if item["provider"] == "azure" and not token:
                 raise ValueError("Azure Repos requires a read-only token file")
             self.sources[name] = source, token, cron
+            self.bindings[name] = self._binding(item)
             self.status[name] = self._idle(item)
         if self.catalog_path and self.catalog_path.exists():
             for item in json.loads(self.catalog_path.read_text(encoding="utf-8")):
@@ -99,7 +105,8 @@ class GitBackups:
                 "cron": item.get("cron"), "state": "idle"}
 
     def _validate(self, item):
-        if set(item) != {"id", "provider", "repository", "cron", "credential"}:
+        fields = {"id", "provider", "repository", "cron", "credential"}
+        if set(item) - {"storage_profile_id", "retention_policy_id"} != fields:
             raise ValueError("Invalid fields")
         if not all(isinstance(item[key], str) for key in ("id", "provider", "repository", "credential")):
             raise ValueError("Invalid fields")
@@ -119,15 +126,27 @@ class GitBackups:
             token = credential[1]
         return source, token, cron
 
+    def _binding(self, item):
+        fields = ("storage_profile_id", "retention_policy_id")
+        if any(item.get(k) is not None and (not isinstance(item[k], str) or not item[k]) for k in fields):
+            raise ValueError("Invalid Git binding")
+        if not item.get("storage_profile_id") and not self.destination:
+            raise ValueError("Missing Git storage profile")
+        return tuple(item.get(k) for k in fields)
+
     def _install(self, item, source):
         name = item["id"]
+        self.bindings[name] = self._binding(item)
         self.managed[name] = dict(item)
         self.sources[name] = source
         self.status[name] = self._idle(item)
 
     def catalog(self):
+        profiles, policies = self.storage.options()
         with self.lock:
             return {"enabled": bool(self.catalog_path), "items": list(self.managed.values()),
+                    "storage_profiles": profiles, "retention_policies": policies,
+                    "legacy": bool(self.destination),
                     "credentials": [{"alias": key, "provider": value[0]}
                                     for key, value in self.credentials.items()]}
 
@@ -152,6 +171,9 @@ class GitBackups:
                 del updated[name]
             else:
                 source = self._validate(item)
+                profile, policy = self._binding(item)
+                self.storage.resolve(profile, source[0].key)
+                self.storage.retention(policy, source[0].key)
                 updated[name] = item
             folder = self.catalog_path.parent
             folder.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -166,14 +188,24 @@ class GitBackups:
                 Path(temp.name).unlink(missing_ok=True)
             if action == "delete":
                 del self.managed[name], self.sources[name], self.status[name]
+                del self.bindings[name]
                 self.last.pop(name, None)
             else:
                 self._install(item, source)
             return True
 
     def listing(self):
+        profiles, policies = self.storage.options()
+        stores = {p["id"]: p["name"] for p in profiles}
+        rules = {p["id"]: p["name"] for p in policies}
         with self.lock:
-            return [dict(row) for row in self.status.values()]
+            result = []
+            for name, row in self.status.items():
+                profile, policy = self.bindings[name]
+                result.append(dict(row, storage_name=stores.get(profile, "Local" if not profile else None),
+                                   policy_name=rules.get(policy, "—" if not policy else None),
+                                   has_profile=bool(profile), legacy_available=bool(profile and self.destination)))
+            return result
 
     def submit(self, name, scheduled_at=None):
         with self.lock:
@@ -204,7 +236,18 @@ class GitBackups:
                 raise BackupError("empty credential")
             self.cache.mkdir(parents=True, exist_ok=True, mode=0o700)
             budget = Budget(self.cache, self.seconds, self.limit, self.cancel)
-            result = snapshot(source, token, budget, self.destination)
+            profile, policy = self.bindings[name]
+            command = self.storage.retention(policy, source.key)
+            with self.storage.destination(profile, source.key) as destination:
+                result = snapshot(source, token, budget, destination)
+                if command:
+                    try:
+                        self.storage.forget(budget, destination, command)
+                    except Exception:
+                        with self.lock:
+                            self.status[name].update(state="failed", snapshot_id=result,
+                                error="Snapshot saved; retention failed", updated_at=utc_now())
+                        return
         except BackupError as exc:
             outcome = {"state": "failed", "error": str(exc)}
         except Exception:

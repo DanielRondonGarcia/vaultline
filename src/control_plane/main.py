@@ -2649,7 +2649,7 @@ def build_application() -> ControlPlaneApplication:
     control_plane_service = _build_service()
     scheduler_interval = int(os.environ.get("SCHEDULER_INTERVAL_SECONDS", "60"))
     scheduler_timezone = os.environ.get(SCHEDULER_TIMEZONE_ENV, DEFAULT_SCHEDULER_TIMEZONE)
-    git_backups = GitBackups.load(os.environ.get("CONTROL_PLANE_GIT_CONFIG"))
+    git_backups = GitBackups.load(os.environ.get("CONTROL_PLANE_GIT_CONFIG"), control_plane_service)
     scheduler = SchedulerService(
         control_plane_service,
         git_backups=git_backups,

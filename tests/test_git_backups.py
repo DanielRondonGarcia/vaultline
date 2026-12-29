@@ -2,6 +2,8 @@ import base64
 import http.client
 import json
 import os
+import shutil
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -152,6 +154,54 @@ class AgentlessTests(unittest.TestCase):
         _, data = self.request("viewer")
         self.assertEqual(data[1]["state"], "failed")
         self.assertNotIn("dummy-secret", str(data))
+
+    def profile_item(self):
+        cp = self.app.control_plane_service
+        self.remote = self.root / "remote"
+        password = cp.create_secret("restic", "storage_profiles", "generic", "lab-secret")
+        conf = cp.create_secret("rclone.conf", "storage_profiles", "file", "[lab]\ntype = local\n")
+        profile = cp.create_storage_profile(
+            "Git lab", "rclone", environment={"RESTIC_REPOSITORY": "rclone:lab:" + self.remote.as_posix()},
+            secret_refs={"RESTIC_PASSWORD": password.id},
+            file_secret_refs={"/run/secrets/rclone.conf": conf.id})
+        policy = cp.create_retention_policy("Last only", keep_last=1, prune=False)
+        return dict(id="web", provider="github", repository="org/web", credential="", cron=None,
+                    storage_profile_id=profile.id, retention_policy_id=policy.id)
+
+    def test_profiles_require_valid_references_and_never_publish_secrets(self):
+        item = self.profile_item()
+        for key in ("storage_profile_id", "retention_policy_id"):
+            bad = dict(item, action="create", **{key: "missing"})
+            self.assertEqual(self.request("admin", catalog=True, body=bad)[0], 400)
+        self.assertEqual(self.request("admin", catalog=True, body=dict(item, action="create"))[0], 200)
+        catalog = self.request("admin", catalog=True)[1]
+        self.assertEqual(catalog["storage_profiles"], [{"id": item["storage_profile_id"], "name": "Git lab"}])
+        self.assertEqual(catalog["retention_policies"][0]["name"], "Last only")
+        self.assertNotIn("lab-secret", str(catalog))
+        self.assertNotIn("rclone:lab", str(catalog))
+        self.assertEqual(self.request("viewer")[1][-1]["storage_name"], "Git lab")
+
+    @unittest.skipUnless(shutil.which("rclone") and shutil.which("restic"), "rclone and Restic required")
+    def test_real_profile_retention_is_scoped(self):
+        item = self.profile_item()
+        lane = self.app.git_backups
+        self.assertTrue(lane.change(dict(item, action="create")))
+        run = ["restic", "--no-cache", "-r", str(self.remote)]
+        env = dict(os.environ, RESTIC_PASSWORD="lab-secret")
+        subprocess.check_call(run + ["init"], env=env)
+        for label in ("git:other", "git:other"):
+            subprocess.check_call(run + ["backup", "--host", "vaultline-git", "--tag", label,
+                                         str(self.token)], env=env)
+        mirror = lane.cache / (lane.sources["web"][0].key + ".git")
+        mirror.mkdir(parents=True)
+        with patch("src.control_plane.infrastructure.git_snapshot.acquire", return_value=mirror):
+            for value in ("one", "two"):
+                (mirror / "file").write_text(value)
+                lane._execute("web")
+                self.assertEqual(lane.status["web"]["state"], "success", lane.status["web"])
+        records = json.loads(subprocess.check_output(run + ["snapshots", "--json"], env=env))
+        self.assertEqual(sum("git:other" in r["tags"] for r in records), 2)
+        self.assertEqual(len(records), 3)
 
     def test_bad_config(self):
         for key, value in [("max_cache_bytes", 0), ("timeout_seconds", -1),

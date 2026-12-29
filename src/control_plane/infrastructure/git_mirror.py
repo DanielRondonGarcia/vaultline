@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, unquote, urlsplit
 
 from .git_access import access, generic_url
 
@@ -24,9 +24,30 @@ def child_environment():
             if key in os.environ}
 
 
+def _clone_name(provider, value):
+    if not isinstance(value, str) or len(value) > 2048:
+        raise ValueError("Invalid Git address")
+    if provider == "generic" or "://" not in value:
+        return value
+    if any(c in value for c in "\r\n\t?#") or not value.startswith("https://"):
+        raise ValueError("Expected a clean HTTPS clone URL")
+    url = urlsplit(value)
+    parts = [unquote(p, errors="strict") for p in url.path.removesuffix("/").split("/")[1:]]
+    if any("/" in part for part in parts):
+        raise ValueError("Invalid path component")
+    if provider == "github" and url.netloc.lower() == "github.com" and len(parts) == 2:
+        return "/".join(parts).removesuffix(".git")
+    if provider == "azure" and len(parts) == 4 and parts[2] == "_git":
+        org, project, _, repo = parts
+        if url.netloc.lower() in ("dev.azure.com", org.lower() + "@dev.azure.com"):
+            return "/".join((org, project, repo))
+    raise ValueError("Unexpected clone URL for provider")
+
+
 class GitSource:
     def __init__(self, provider: str, repository: str):
-        parts = repository.split("/") if isinstance(repository, str) else []
+        self.repository = repository = _clone_name(provider, repository)
+        parts = repository.split("/")
         if provider == "generic":
             self.url = generic_url(repository)
         elif not all(re.fullmatch(r"[A-Za-z0-9_. -]{1,150}", part)

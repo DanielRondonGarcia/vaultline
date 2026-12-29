@@ -9,13 +9,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from threading import Event, Lock, RLock
 
-from src.control_plane.infrastructure.git_access import bound_fields
+from src.control_plane.infrastructure.git_access import access, bound_fields
 from src.control_plane.infrastructure.git_mirror import BackupError, Budget, GitSource
 from src.control_plane.infrastructure.git_snapshot import snapshot
 from src.control_plane.infrastructure.git_recovery import GitRecovery
 from .scheduler_service import cron_matches, _parse_cron_expression
 from .git_storage import GitStorage
-from .git_cross_restore import GitCrossRestore
+from .git_cross_restore import GitCrossRestore, READ_SCOPES
 
 
 def absolute(value):
@@ -126,6 +126,7 @@ class GitBackups:
         if not re.fullmatch("[A-Za-z0-9_-]{1,64}", item["id"]):
             raise ValueError("Invalid identifier")
         source = GitSource(item["provider"], item["repository"])
+        item["repository"] = source.repository
         source.snapshot_scope = source.key + ":" + item["id"]
         cron = item["cron"]
         if cron is not None:
@@ -137,6 +138,8 @@ class GitBackups:
             if not item["credential"]:
                 raise ValueError("Missing Git secret")
             token = item["credential"]
+        elif item["credential"].startswith("secret:"):
+            token = item["credential"].removeprefix("secret:")
         elif item["credential"] or item["provider"] == "azure":
             credential = self.credentials.get(item["credential"])
             if not credential or credential[0] != item["provider"]:
@@ -148,10 +151,15 @@ class GitBackups:
         if not self.service:
             raise ValueError("Missing secret service")
         secret = self.service.get_secret(secret_id)
-        if secret.secret_type != "generic" or secret.scope != "git-read:generic":
+        if secret.secret_type != "generic" or READ_SCOPES.get(secret.scope) != source.provider:
             raise ValueError("Invalid Git read secret")
         value = self.service.secret_codec.decrypt(secret.ciphertext)
-        bound_fields(source, value)
+        if source.provider == "generic":
+            bound_fields(source, value)
+        else:
+            value = value.strip()
+            if not value or any(c.isspace() for c in value):
+                raise ValueError("Invalid Git token")
         return value
 
     def _binding(self, item):
@@ -173,8 +181,9 @@ class GitBackups:
         profiles, policies = self.storage.options()
         secrets = self.service.list_secrets() if self.service else []
         restore_credentials = self.cross.credentials(secrets)
-        readers = [{"alias": s.id, "name": s.name, "provider": "generic"} for s in secrets
-                   if s.secret_type == "generic" and s.scope == "git-read:generic"]
+        readers = [{"alias": s.id if READ_SCOPES[s.scope] == "generic" else "secret:" + s.id,
+                    "name": s.name, "provider": READ_SCOPES[s.scope]} for s in secrets
+                   if s.secret_type == "generic" and s.scope in READ_SCOPES]
         with self.lock:
             return {"enabled": bool(self.catalog_path), "items": list(self.managed.values()),
                     "restore_credentials": restore_credentials,
@@ -204,7 +213,7 @@ class GitBackups:
                 del updated[name]
             else:
                 source = self._validate(item)
-                if source[0].provider == "generic":
+                if isinstance(source[1], str):
                     self._read_secret(source[0], source[1])
                 profile, policy = self._binding(item)
                 self.storage.resolve(profile, source[0].key)
@@ -289,17 +298,37 @@ class GitBackups:
         with self.io:
             self._backup(name)
 
+    def _token(self, source, reference):
+        if isinstance(reference, str):
+            return self._read_secret(source, reference)
+        if reference is None:
+            return ""
+        token = reference.read_text(encoding="utf-8").strip()
+        if not token:
+            raise BackupError("empty credential")
+        return token
+
+    def check_connection(self, body):
+        if not isinstance(body, dict) or set(body) != {"provider", "repository", "credential"}:
+            raise ValueError("Invalid fields")
+        source, reference, _ = self._validate(dict(body, id="probe", cron=None))
+        if not self.io.acquire(blocking=False):
+            raise BlockingIOError
+        try:
+            token = self._token(source, reference)
+            with tempfile.TemporaryDirectory(prefix="git-check-") as work, access(source, token) as env:
+                budget = Budget(Path(work), min(self.seconds, 20), self.limit, self.cancel)
+                budget.run(["git", "ls-remote", "--", source.url, "HEAD"], env)
+            return {"repository": source.repository}
+        finally:
+            self.io.release()
+
     def _backup(self, name):
-        source, token_file, _ = self.sources[name]
+        source, reference, _ = self.sources[name]
         with self.lock:
             self.status[name].update(state="running", updated_at=utc_now())
         try:
-            if source.provider == "generic":
-                token = self._read_secret(source, token_file)
-            else:
-                token = token_file.read_text(encoding="utf-8").strip() if token_file else ""
-            if token_file and not token:
-                raise BackupError("empty credential")
+            token = self._token(source, reference)
             self.cache.mkdir(parents=True, exist_ok=True, mode=0o700)
             budget = Budget(self.cache, self.seconds, self.limit, self.cancel)
             profile, policy = self.bindings[name]

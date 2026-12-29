@@ -30,7 +30,7 @@ class SnapshotTests(unittest.TestCase):
             def run(*args, cwd=checkout):
                 return subprocess.check_output(args, cwd=cwd, env=env, text=True).strip()
 
-            run("git", "init", "-b", "main")
+            run("git", "init", "-b", "master")
             run("git", "lfs", "install", "--local")
             run("git", "lfs", "track", "*.bin")
             (checkout / "data.bin").write_bytes(b"real large file content")
@@ -48,6 +48,7 @@ class SnapshotTests(unittest.TestCase):
             with patch.object(source, "environment", return_value=environment):
                 first = snapshot(source, "", Budget(cache, 60, 10**8), destination)
                 run("git", "branch", "-D", "old")
+                run("git", "branch", "-m", "main")
                 second = snapshot(source, "", Budget(cache, 60, 10**8), destination)
             self.assertNotEqual(first, second)
             current = cache / (source.key + ".git")
@@ -60,3 +61,11 @@ class SnapshotTests(unittest.TestCase):
             objects = [p.read_bytes() for p in (mirror / "lfs/objects").rglob("*") if p.is_file()]
             self.assertIn(b"real large file content", objects)
             self.assertNotIn("not-a-real-token", (mirror / "config").read_text())
+            latest = root / "latest"
+            run("restic", "restore", second, "--target", str(latest))
+            refreshed = next(latest.rglob(source.key + ".git"))
+            self.assertEqual(run("git", "symbolic-ref", "HEAD", cwd=refreshed), "refs/heads/main")
+            clone = root / "clone"
+            run("git", "clone", str(refreshed), str(clone))
+            self.assertEqual(run("git", "rev-parse", "HEAD", cwd=clone), head)
+            self.assertTrue((clone / "data.bin").is_file())

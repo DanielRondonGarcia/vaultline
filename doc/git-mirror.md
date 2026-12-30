@@ -131,7 +131,11 @@ Public GitHub needs no token. For managed sources choose a provider secret
 (the cloud catalog returns `secret:<id>` as its alias). Existing file aliases
 and GitHub/Azure restoration PATs remain selectable. No token file is needed.
 
-Use **+ Crear secreto** in either form to save and select a provider secret.
+With one GitHub or Azure DevOps secret, the backup and restore forms use it
+automatically. Existing backups retain their selection, including anonymous
+GitHub access. Choose **GitHub público · sin token** to opt out for a public
+source. Multiple credentials keep the selector visible; generic Git secrets
+remain bound to their exact URL. Use **+ Crear secreto** when none exists.
 **Probar conexión** (admin POST `/api/v1/git-backups/check` with `provider`,
 `repository`, `credential`) probes read access without saving a source.
 It does not verify LFS, write access or Restic. Use **Validar destino** for recovery.

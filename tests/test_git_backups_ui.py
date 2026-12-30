@@ -24,6 +24,7 @@ class GitView(unittest.TestCase):
             page.on("pageerror", lambda error: errors.append(str(error)))
             role = "admin"
             state = "idle"
+            configured = False
 
             def respond(route):
                 nonlocal state
@@ -49,8 +50,11 @@ class GitView(unittest.TestCase):
                         posts.append(body.copy())
                         action = body.pop("action")
                         items[:] = [] if action == "delete" else [body]
-                    data = {"enabled": True, "items": items, "credentials": [{"alias": "team", "provider": "azure"},
-                             {"alias": "read", "provider": "generic", "name": "SCM read"}],
+                    data = {"enabled": True, "items": items, "credentials": [
+                             {"alias": "secret:gh-write", "provider": "github", "name": "GitHub DR"},
+                             {"alias": "team", "provider": "azure"},
+                             {"alias": "other", "provider": "azure"},
+                             {"alias": "read", "provider": "generic", "name": "SCM read"}] if configured else [],
                             "restore_credentials": [{"id": "gh-write", "provider": "github", "name": "GitHub DR"},
                                                     {"id": "az-write", "provider": "azure", "name": "Azure DR"},
                                                     {"id": "write", "provider": "generic", "name": "SCM write"}],
@@ -80,8 +84,25 @@ class GitView(unittest.TestCase):
             page.route("**/*", respond)
             page.goto("http://vaultline.test/#/gitbackups")
             page.locator("#gitAdd").click()
-            page.locator("#gitId").fill("api")
+            self.assertFalse(page.locator("#gitCredential").is_visible())
+            self.assertEqual(page.locator("#gitCredential").input_value(), "")
+            self.assertTrue(page.locator("#gitSave").is_enabled())
             page.locator("#gitProvider").select_option("azure")
+            self.assertTrue(page.locator("#gitSave").is_disabled())
+            self.assertTrue(page.locator("#gitCheck").is_disabled())
+            self.assertTrue(page.locator("#gitCreateSecret").is_visible())
+            configured = True
+            page.reload()
+            page.locator("#gitAdd").click()
+            page.locator("#gitId").fill("api")
+            self.assertFalse(page.locator("#gitCredential").is_visible())
+            self.assertEqual(page.locator("#gitCredential").input_value(), "secret:gh-write")
+            self.assertFalse(page.locator("#gitCreateSecret").is_visible())
+            page.locator("#gitPublic").check()
+            self.assertEqual(page.locator("#gitCredential").input_value(), "")
+            page.locator("#gitProvider").select_option("azure")
+            self.assertTrue(page.locator("#gitCredential").is_visible())
+            self.assertEqual(page.locator("#gitCredential").input_value(), "")
             page.locator("#gitRepository").fill("https://org@dev.azure.com/org/Team%20Project/_git/api")
             page.locator("#gitCreateSecret").click()
             page.locator("#inlineName").fill("Azure")
@@ -142,13 +163,14 @@ class GitView(unittest.TestCase):
             page.locator('#gitHistory a[href*="/latest/code"]').wait_for()
             page.locator("#gitHistory [data-restore]").first.click()
             page.locator("#scmProvider").select_option("azure")
-            page.locator("#scmSecret").select_option("az-write")
+            self.assertFalse(page.locator("#scmSecret").is_visible())
+            self.assertEqual(page.locator("#scmSecret").input_value(), "az-write")
             page.locator("#scmProvider").select_option("github")
-            self.assertEqual(page.locator("#scmSecret").input_value(), "")
+            self.assertEqual(page.locator("#scmSecret").input_value(), "gh-write")
+            self.assertFalse(page.locator("#scmSecret").is_visible())
             page.locator("#scmRepo").fill("example/api-backup")
             self.assertEqual(page.locator("#scmProject").count(), 0)
             self.assertEqual(page.locator("#scmSecret option").count(), 2)
-            page.locator("#scmSecret").select_option("gh-write")
             page.locator("#scmValidate").click()
             page.locator("#scmConfirm").wait_for()
             self.assertTrue(page.locator("#scmPublish").is_disabled())
@@ -164,11 +186,21 @@ class GitView(unittest.TestCase):
             self.assertEqual([post["action"] for post in posts], ["create", "update", "delete"])
             page.locator("#gitAdd").click()
             page.locator("#gitId").fill("web-site")
+            page.locator("#gitPublic").check()
             page.locator("#gitRepository").fill("example/web")
             page.locator("#gitSave").click()
             page.get_by_text("example/web", exact=True).wait_for()
             self.assertEqual(posts[-1]["provider"], "github")
             self.assertEqual(posts[-1]["credential"], "")
+            page.locator('[data-git="edit"]').click()
+            self.assertTrue(page.locator("#gitPublic").is_checked())
+            self.assertEqual(page.locator("#gitCredential").input_value(), "")
+            page.locator("#gitProvider").select_option("azure")
+            page.locator("#gitProvider").select_option("github")
+            with page.expect_request(lambda r: r.url.endswith("/catalog") and r.method == "POST") as update:
+                page.locator("#gitSave").click()
+            self.assertEqual(update.value.post_data_json["credential"], "")
+            page.locator("#gitForm").wait_for(state="detached")
             page.locator("#gitFilter").select_option("azure")
             page.get_by_text("No hay coincidencias.", exact=True).wait_for()
             page.locator("#gitFilter").select_option("")
@@ -177,13 +209,11 @@ class GitView(unittest.TestCase):
             page.locator("[data-history]").click()
             page.locator("#gitHistory [data-restore]").last.click()
             page.locator("#scmProvider").select_option("github")
-            page.locator("#scmSecret").select_option("gh-write")
             page.locator("#scmRepo").fill("EXAMPLE/web")
             page.locator("#scmValidate").click()
             page.get_by_text("Elige un repositorio distinto del origen.").wait_for()
             page.locator("#scmProvider").select_option("azure")
             page.locator("#scmRepo").fill("org/New Project/api")
-            page.locator("#scmSecret").select_option("az-write")
             page.locator("#scmClose").click()
             self.assertEqual(len(transfers), 2)
             page.locator("#gitSearch").fill("")

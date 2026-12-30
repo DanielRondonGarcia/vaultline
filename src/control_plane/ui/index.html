@@ -9806,6 +9806,23 @@ docker compose up -d
         }
       }
 
+      function providerSecret(provider, select, create, saved) {
+        const count = select.options.length - 1;
+        const missing = saved && !Array.from(select.options).some(option => option.value === saved);
+        const automatic = provider !== "generic" && count === 1 && !missing;
+        select.value = saved ?? (automatic ? select.options[1].value : "");
+        const label = select.labels[0];
+        const picker = provider === "generic" || count > 1 || missing;
+        select.style.display = picker ? "" : "none";
+        label.style.display = picker ? "" : "none";
+        create.style.display = automatic ? "none" : "";
+        if (missing) {
+          select.required = true;
+          select.options[0].text = "Secreto no disponible · selecciona otro";
+        }
+        return automatic;
+      }
+
       function createGitSecret(provider, repository, selected) {
         if (!admin) return;
         const modal = document.createElement("dialog");
@@ -9895,6 +9912,9 @@ docker compose up -d
               <select id="scmSecret" required><option value="">Selecciona un secreto</option></select></div>
             <button class="btn primary" id="scmValidate" ${aliases.length ? "" : "disabled"}>Validar destino</button>`;
           for (const item of aliases) field("Secret").add(new Option(item.name, item.id));
+          if (providerSecret(provider, field("Secret"), field("CreateSecret"))) {
+            field("Secret").after("Secreto del proveedor: " + field("Secret").selectedOptions[0].text);
+          }
           field("CreateSecret").onclick = () => createGitSecret(provider, field("Repo").value.trim(), (_, id) => {
             const repo = field("Repo").value;
             renderTarget();
@@ -9927,7 +9947,7 @@ docker compose up -d
           } catch (error) {
             field("Inputs").disabled = false;
             status(error.status === 409 ? "El destino no está vacío o hay otra operación en curso." :
-              "No se pudo validar. Revisa el destino, el secreto de escritura y la copia.");
+              "No se pudo validar. Revisa el destino, los permisos del secreto y la copia.");
             return;
           }
           if (!dialog.open) return;
@@ -10056,7 +10076,12 @@ docker compose up -d
               <div class="field"><label for="gitId">ID único</label><input id="gitId" required maxlength="64" pattern="[a-zA-Z0-9_\\-]+" ${editing ? "readonly" : ""} placeholder="equipo-api"></div>
               <div class="field"><label for="gitProvider">Proveedor</label><select id="gitProvider"><option value="github">GitHub</option><option value="azure">Azure DevOps</option><option value="generic">Otro · Git genérico</option></select></div>
               <div class="field"><label for="gitRepository">Repositorio</label><input id="gitRepository" required aria-describedby="gitHint"><span class="hint" id="gitHint"></span></div>
-              <div class="field"><label for="gitCredential">Credencial de lectura</label><select id="gitCredential"></select><button type="button" class="btn ghost sm" id="gitCreateSecret">+ Crear secreto</button></div>
+              <div class="field">
+                <label for="gitCredential">Secreto del proveedor</label><select id="gitCredential"></select>
+                <span class="hint" id="gitSecretInfo"></span>
+                <label id="gitPublicLabel"><input type="checkbox" id="gitPublic"> GitHub público · sin token</label>
+                <button type="button" class="btn ghost sm" id="gitCreateSecret">+ Crear secreto</button>
+              </div>
               <div class="field"><label for="gitStorage">Destino · Storage Profile</label><select id="gitStorage"></select>
                 <span class="hint">Repositorio Restic inicializado y accesible desde el Control Plane. <a href="#/storage">Storage</a></span></div>
               <div class="field"><label for="gitPolicy">Política de retención</label><select id="gitPolicy"></select>
@@ -10081,7 +10106,7 @@ docker compose up -d
         }
         options(el("Storage"), catalog.storage_profiles, catalog.legacy ? "Destino local configurado" : "Selecciona un perfil", item.storage_profile_id, !catalog.legacy);
         options(el("Policy"), catalog.retention_policies, "Sin retención automática", item.retention_policy_id, false);
-        function providerChanged() {
+        function providerChanged(saved) {
           const provider = el("Provider").value;
           const azure = provider === "azure";
           const generic = provider === "generic";
@@ -10094,15 +10119,31 @@ docker compose up -d
           for (const entry of catalog.credentials) {
             if (entry.provider === provider) select.add(new Option(entry.name || entry.alias, entry.alias));
           }
+          const automatic = providerSecret(provider, select, el("CreateSecret"), saved);
+          const info = el("SecretInfo");
+          info.textContent = automatic ? "Secreto del proveedor: " + select.options[1].text :
+            select.length > 1 || generic ? "" : azure ? "Crea el secreto de Azure DevOps para continuar." : "GitHub público · sin token";
+          el("PublicLabel").style.display = automatic && provider === "github" ? "" : "none";
+          el("Public").checked = automatic && provider === "github" && !select.value;
+          el("Public").onchange = () => {
+            select.selectedIndex = el("Public").checked ? 0 : 1;
+            info.hidden = el("Public").checked;
+          };
+          info.hidden = el("Public").checked;
+          const blocked = azure && select.length === 1;
+          el("Check").disabled = el("Save").disabled = blocked;
         }
-        el("Provider").onchange = providerChanged;
-        providerChanged();
-        el("Credential").value = item.credential || "";
-        if (item.credential && !el("Credential").value) el("Credential").required = true;
+        const choices = new Map();
+        let previousProvider = el("Provider").value;
+        el("Provider").onchange = () => {
+          if (el("Credential").selectedIndex >= 0) choices.set(previousProvider, el("Credential").value);
+          previousProvider = el("Provider").value;
+          providerChanged(choices.get(previousProvider) ?? (previousProvider === item.provider ? item.credential : undefined));
+        };
+        providerChanged(editing ? item.credential || "" : undefined);
         el("CreateSecret").onclick = () => createGitSecret(el("Provider").value, el("Repository").value.trim(), alias => {
           revision++;
-          providerChanged();
-          el("Credential").value = alias;
+          providerChanged(alias);
         });
         const check = el("Check"), result = el("CheckResult");
         let revision = 0;
@@ -10121,7 +10162,7 @@ docker compose up -d
           } catch (error) {
             if (current === revision) result.textContent = error.message;
           } finally {
-            check.disabled = false;
+            check.disabled = el("Save").disabled;
           }
         };
         el("Cancel").onclick = () => el("Editor").replaceChildren();
